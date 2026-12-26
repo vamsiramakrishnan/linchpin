@@ -426,6 +426,45 @@ async fn post_refs(
     }
 }
 
+#[derive(Deserialize)]
+struct CapsuleBody {
+    view: String,
+    focus: String,
+    #[serde(default = "default_radius")]
+    radius_hops: usize,
+    #[serde(default = "default_max_tokens")]
+    max_tokens: usize,
+    #[serde(default)]
+    include: Option<Vec<String>>,
+}
+
+fn default_radius() -> usize {
+    2
+}
+fn default_max_tokens() -> usize {
+    3500
+}
+
+async fn post_capsule(
+    State(state): State<AppState>,
+    Extension(caller): Extension<CallerContext>,
+    Json(body): Json<CapsuleBody>,
+) -> Response {
+    let opts = crate::primitives::CapsuleOptions {
+        view: &body.view,
+        focus: &body.focus,
+        radius_hops: body.radius_hops,
+        max_tokens: body.max_tokens,
+        include: body.include.as_deref(),
+        workspace_root: None,
+        presubmit_policy: None,
+    };
+    match crate::primitives::capsule(state.store.as_ref(), &opts, &caller.scope) {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
 pub fn create_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
@@ -435,6 +474,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/v1/diff", post(post_diff))
         .route("/v1/search", post(post_search))
         .route("/v1/refs", post(post_refs))
+        .route("/v1/capsule", post(post_capsule))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard_middleware,

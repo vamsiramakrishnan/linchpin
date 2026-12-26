@@ -1,3 +1,610 @@
-fn main() {
-    println!("linchpin 0.3.0");
+//! Linchpin 0.3.0 CLI: single JSON document on stdout.
+//! Exit 0 success, 1 failure/I/O, 2 usage, 3 incomplete evidence or presubmit fallback.
+
+use clap::{Parser, Subcommand};
+use linchpin::api::{create_router, AppState};
+use linchpin::auth::{AuthorizedScope, GrantPolicy, MetricsRegistry, WeightedFairQueue};
+use linchpin::checks::{load_plan, read_results, run_selected};
+use linchpin::engine::{diff, open_store, query, QueryRequest};
+use linchpin::ingestion::ingest;
+use linchpin::mcp::run_stdio_mcp;
+use linchpin::model::{env_get, LinchpinError, Operation, Result};
+use linchpin::presubmit::{run_presubmit, PresubmitRequest};
+use linchpin::primitives::{
+    bisect, capsule, overlay, wave, CapsuleOptions, OverlayOptions, WaveOptions,
+};
+use linchpin::ratchet;
+use linchpin::search::{run_refs, run_search, run_zoekt_search, RefsRequest};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::str::FromStr;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(
+    name = "linchpin",
+    version,
+    about = "Cross-Repository Symbol, Build-Pin & Delivery Verification (0.3.0 Rust)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Commands,
+}
+
+#[derive(Subcommand)]
+enum PointerAction {
+    /// Atomically set or CAS-advance a view pointer
+    Set {
+        alias: String,
+        target_view: String,
+        #[arg(long)]
+        expect: Option<String>,
+    },
+    /// Show the current view pointer target
+    Get { alias: String },
+    /// Atomically roll back a pointer to a prior immutable view
+    Rollback {
+        alias: String,
+        #[arg(long)]
+        to: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Discover SCIP definition candidates or Zoekt text matches
+    Search {
+        text: String,
+        #[arg(long)]
+        view: String,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        zoekt: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        require_complete: bool,
+    },
+    /// Resolve an exact 1-based source position and show pin-verified references
+    Refs {
+        #[arg(long)]
+        view: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        file: String,
+        #[arg(long)]
+        line: usize,
+        #[arg(long)]
+        column: usize,
+        #[arg(long)]
+        encoding: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        require_complete: bool,
+    },
+    /// Traverse a pinned cross-repository graph from a canonical ID
+    Query {
+        op: String,
+        node: String,
+        #[arg(long)]
+        view: String,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long = "kind")]
+        kinds: Vec<String>,
+        #[arg(long, default_value_t = 6)]
+        depth: usize,
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
+        #[arg(long)]
+        require_complete: bool,
+    },
+    /// Compute cross-repository PR impact across two pinned views
+    Diff {
+        base: String,
+        head: String,
+        repo: String,
+        #[arg(long)]
+        brief: bool,
+        #[arg(long, default_value_t = 6)]
+        depth: usize,
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
+        #[arg(long)]
+        require_complete: bool,
+    },
+    /// Publish an immutable view from a trusted JSON manifest
+    Ingest {
+        manifest: PathBuf,
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Show an immutable view manifest (or resolve a view pointer)
+    View { name: String },
+    /// Manage atomic view pointers (CAS and O(1) rollback)
+    Pointer {
+        #[command(subcommand)]
+        action: PointerAction,
+    },
+    /// Run named checks from a protected TOML plan
+    Check {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[arg(long, default_value = "quality.toml")]
+        plan: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Read stored results for a local check run
+    Results {
+        run_id: String,
+        #[arg(long = "check")]
+        names: Vec<String>,
+    },
+    /// Preview or execute two-axis presubmit selection
+    Presubmit {
+        base: String,
+        head: String,
+        repo: String,
+        #[arg(long, default_value = "presubmit.toml")]
+        policy: PathBuf,
+        #[arg(long, default_value = "quality.toml")]
+        plan: PathBuf,
+        #[arg(long)]
+        run: bool,
+    },
+    /// Enforce monotonic multiset violation ratchets
+    Ratchet {
+        tool: String,
+        report: PathBuf,
+        trusted_base: PathBuf,
+        #[arg(long)]
+        proposed: Option<PathBuf>,
+    },
+    /// Assemble a deterministic, token-budgeted cross-repo context capsule
+    Capsule {
+        #[arg(long)]
+        view: String,
+        #[arg(long)]
+        focus: String,
+        #[arg(long, default_value_t = 2)]
+        radius_hops: usize,
+        #[arg(long, default_value_t = 3500)]
+        max_tokens: usize,
+        #[arg(long)]
+        workspace_root: Option<PathBuf>,
+        #[arg(long, default_value = "presubmit.toml")]
+        policy: PathBuf,
+        #[arg(long)]
+        require_complete: bool,
+    },
+    /// Evaluate dirty uncommitted files against an immutable base view
+    Overlay {
+        #[arg(long)]
+        base_view: String,
+        #[arg(long)]
+        workspace_root: PathBuf,
+        #[arg(long = "dirty", required = true)]
+        dirty_paths: Vec<String>,
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Synthesize a compatibility-ordered multi-repo PR migration wave plan
+    Wave {
+        #[arg(long)]
+        view: String,
+        #[arg(long)]
+        symbol: String,
+        #[arg(long, default_value = "change_signature")]
+        intent: String,
+        #[arg(long, default_value_t = 100)]
+        max_lines: usize,
+        #[arg(long, default_value_t = 2)]
+        design_doc_threshold: usize,
+    },
+    /// Trace a runtime service or fault span to changed repo pins and rollback target
+    Bisect {
+        base_view: String,
+        head_view: String,
+        service: String,
+        #[arg(long)]
+        fault_span: Option<String>,
+        #[arg(long, default_value_t = 6)]
+        depth: usize,
+    },
+    /// Serve the stateless read-only HTTP API
+    Serve {
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+    },
+    /// Start the persistent warm stdio MCP server (9 read-only tools)
+    Mcp,
+}
+
+fn brief_diff(result: &Value) -> Value {
+    let take20 = |key: &str| {
+        let arr = result[key].as_array().cloned().unwrap_or_default();
+        let count = arr.len();
+        (arr.into_iter().take(20).collect::<Vec<_>>(), count)
+    };
+    let (changed, changed_count) = take20("changed");
+    let (impacted, impacted_count) = take20("impacted_repos");
+    let side_brief = |side: &str| {
+        let gaps = result[side]["gaps"].as_array().cloned().unwrap_or_default();
+        let gc = gaps.len();
+        json!({
+            "view": result[side]["view"],
+            "coverage": result[side]["coverage"],
+            "gaps": gaps.into_iter().take(10).collect::<Vec<_>>(),
+            "gap_count": gc,
+        })
+    };
+    json!({
+        "repo": result["repo"],
+        "coverage": result["coverage"],
+        "truncated": result["truncated"],
+        "changed": changed,
+        "changed_count": changed_count,
+        "impacted_repos": impacted,
+        "impacted_repos_count": impacted_count,
+        "base": side_brief("base"),
+        "head": side_brief("head"),
+    })
+}
+
+async fn run_command(cmd: Commands) -> Result<(Value, bool, bool)> {
+    let scope = AuthorizedScope::unrestricted_local();
+    let mut strict = false;
+    let mut is_check = false;
+    let mut is_presubmit = false;
+    let value = match cmd {
+        Commands::Search {
+            text,
+            view,
+            repo,
+            zoekt,
+            limit,
+            require_complete,
+        } => {
+            strict = require_complete;
+            let store = open_store()?;
+            if zoekt {
+                run_zoekt_search(store.as_ref(), &view, &text, repo.as_deref(), limit, &scope)
+                    .await?
+            } else {
+                run_search(store.as_ref(), &view, &text, repo.as_deref(), limit, &scope)?
+            }
+        }
+        Commands::Refs {
+            view,
+            repo,
+            file,
+            line,
+            column,
+            encoding,
+            limit,
+            require_complete,
+        } => {
+            strict = require_complete;
+            let store = open_store()?;
+            run_refs(
+                store.as_ref(),
+                &RefsRequest {
+                    view: &view,
+                    repo: &repo,
+                    file: &file,
+                    line,
+                    column,
+                    encoding: encoding.as_deref(),
+                    limit,
+                },
+                &scope,
+            )?
+        }
+        Commands::Query {
+            op,
+            node,
+            view,
+            to,
+            kinds,
+            depth,
+            limit,
+            require_complete,
+        } => {
+            strict = require_complete;
+            let store = open_store()?;
+            let krefs: Vec<&str> = kinds.iter().map(String::as_str).collect();
+            query(
+                store.as_ref(),
+                &QueryRequest {
+                    view: &view,
+                    op: Operation::from_str(&op)?,
+                    node: &node,
+                    to: to.as_deref(),
+                    depth,
+                    limit,
+                    kinds: if krefs.is_empty() { None } else { Some(&krefs) },
+                },
+                &scope,
+            )?
+        }
+        Commands::Diff {
+            base,
+            head,
+            repo,
+            brief,
+            depth,
+            limit,
+            require_complete,
+        } => {
+            strict = require_complete;
+            let store = open_store()?;
+            let res = diff(store.as_ref(), &base, &head, &repo, depth, limit, &scope)?;
+            if brief {
+                brief_diff(&res)
+            } else {
+                res
+            }
+        }
+        Commands::Ingest { manifest, base } => {
+            let store = open_store()?;
+            ingest(store.as_ref(), &manifest, base.as_deref())?
+        }
+        Commands::View { name } => open_store()?.view(&name)?,
+        Commands::Pointer { action } => {
+            let store = open_store()?;
+            let info = match action {
+                PointerAction::Set {
+                    alias,
+                    target_view,
+                    expect,
+                } => store.set_pointer(&alias, &target_view, expect.as_deref())?,
+                PointerAction::Get { alias } => store.get_pointer(&alias)?,
+                PointerAction::Rollback { alias, to } => {
+                    store.rollback_pointer(&alias, to.as_deref())?
+                }
+            };
+            serde_json::to_value(info)?
+        }
+        Commands::Check {
+            names,
+            plan,
+            dry_run,
+        } => {
+            is_check = true;
+            let (sha, specs) = load_plan(&plan, &names)?;
+            run_selected(&names, &sha, &specs, dry_run)?
+        }
+        Commands::Results { run_id, names } => read_results(&run_id, &names)?,
+        Commands::Presubmit {
+            base,
+            head,
+            repo,
+            policy,
+            plan,
+            run,
+        } => {
+            is_presubmit = true;
+            let store = open_store()?;
+            run_presubmit(
+                store.as_ref(),
+                &PresubmitRequest {
+                    base: &base,
+                    head: &head,
+                    repo: &repo,
+                    policy_path: &policy,
+                    plan_path: &plan,
+                    execute: run,
+                },
+                &scope,
+            )?
+        }
+        Commands::Ratchet {
+            tool,
+            report,
+            trusted_base,
+            proposed,
+        } => {
+            let doc: Value = serde_json::from_slice(&std::fs::read(report)?)?;
+            let out = ratchet::check(&tool, &doc, &trusted_base, proposed.as_deref())?;
+            serde_json::to_value(out)?
+        }
+        Commands::Capsule {
+            view,
+            focus,
+            radius_hops,
+            max_tokens,
+            workspace_root,
+            policy,
+            require_complete,
+        } => {
+            strict = require_complete;
+            let store = open_store()?;
+            capsule(
+                store.as_ref(),
+                &CapsuleOptions {
+                    view: &view,
+                    focus: &focus,
+                    radius_hops,
+                    max_tokens,
+                    include: None,
+                    workspace_root: workspace_root.as_deref(),
+                    presubmit_policy: Some(&policy),
+                },
+                &scope,
+            )?
+        }
+        Commands::Overlay {
+            base_view,
+            workspace_root,
+            dirty_paths,
+            repo,
+        } => {
+            let store = open_store()?;
+            overlay(
+                store.as_ref(),
+                &OverlayOptions {
+                    base_view: &base_view,
+                    workspace_root: &workspace_root,
+                    dirty_paths: &dirty_paths,
+                    repo: repo.as_deref(),
+                    check_contracts: true,
+                },
+                &scope,
+            )?
+        }
+        Commands::Wave {
+            view,
+            symbol,
+            intent,
+            max_lines,
+            design_doc_threshold,
+        } => {
+            let store = open_store()?;
+            wave(
+                store.as_ref(),
+                &WaveOptions {
+                    view: &view,
+                    target_symbol: &symbol,
+                    intent: &intent,
+                    max_lines_per_pr: max_lines,
+                    design_doc_threshold,
+                },
+                &scope,
+            )?
+        }
+        Commands::Bisect {
+            base_view,
+            head_view,
+            service,
+            fault_span,
+            depth,
+        } => {
+            let store = open_store()?;
+            bisect(
+                store.as_ref(),
+                &base_view,
+                &head_view,
+                &service,
+                fault_span.as_deref(),
+                depth,
+                &scope,
+            )?
+        }
+        Commands::Serve { .. } | Commands::Mcp => unreachable!("handled directly"),
+    };
+    let _ = (is_check, is_presubmit);
+    Ok((value, strict, is_presubmit || is_check))
+}
+
+fn exit_status(val: &Value, strict: bool, check: bool, presubmit: bool) -> u8 {
+    if presubmit {
+        if val.pointer("/run/status").and_then(Value::as_str) == Some("fail") {
+            return 1;
+        }
+        return if val
+            .get("fallback_reasons")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            3
+        } else {
+            0
+        };
+    }
+    let incomplete = strict && val.get("coverage").and_then(Value::as_str) != Some("indexed_scope");
+    let unindexed = val
+        .get("unindexed")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if incomplete || unindexed {
+        return 3;
+    }
+    if check && val.get("status").and_then(Value::as_str) == Some("fail") {
+        1
+    } else {
+        0
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Commands::Serve { port } => {
+            let store = match open_store() {
+                Ok(s) => Arc::from(s),
+                Err(e) => {
+                    eprintln!("linchpin: {e}");
+                    return ExitCode::from(e.exit_code() as u8);
+                }
+            };
+            let policy = match env_get("AUTH_POLICY") {
+                Some(p) => match GrantPolicy::from_file(std::path::Path::new(&p)) {
+                    Ok(g) => Some(Arc::new(g)),
+                    Err(e) => {
+                        eprintln!("linchpin: {e}");
+                        return ExitCode::from(e.exit_code() as u8);
+                    }
+                },
+                None => None,
+            };
+            let app = create_router(AppState {
+                store,
+                policy,
+                fair_queue: Some(Arc::new(WeightedFairQueue::default_fleet())),
+                metrics: Arc::new(MetricsRegistry::default()),
+            });
+            let addr = format!("127.0.0.1:{port}");
+            let listener = match tokio::net::TcpListener::bind(&addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("linchpin: bind {addr}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            if let Err(e) = axum::serve(listener, app).await {
+                eprintln!("linchpin: serve error: {e}");
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Mcp => {
+            let store = match open_store() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("linchpin: {e}");
+                    return ExitCode::from(e.exit_code() as u8);
+                }
+            };
+            let scope = AuthorizedScope::unrestricted_local();
+            if let Err(e) = run_stdio_mcp(store.as_ref(), &scope).await {
+                eprintln!("linchpin: {e}");
+                return ExitCode::from(e.exit_code() as u8);
+            }
+            ExitCode::SUCCESS
+        }
+        other => {
+            let is_check = matches!(&other, Commands::Check { .. });
+            let is_presubmit = matches!(&other, Commands::Presubmit { .. });
+            match run_command(other).await {
+                Ok((val, strict, _)) => {
+                    println!("{}", serde_json::to_string(&val).unwrap_or_default());
+                    ExitCode::from(exit_status(&val, strict, is_check, is_presubmit))
+                }
+                Err(err) => {
+                    let code = match err {
+                        LinchpinError::Io(_) | LinchpinError::Storage(_) => 1,
+                        _ => err.exit_code(),
+                    };
+                    eprintln!("linchpin: {err}");
+                    ExitCode::from(code as u8)
+                }
+            }
+        }
+    }
 }
