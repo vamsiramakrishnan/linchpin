@@ -442,9 +442,15 @@ fn part_validation_and_percent_encoding_contract() {
 
 #[test]
 fn relative_path_validation_contract() {
+    for bad in ["", "/abs", "/", "a\\b"] {
+        let err = relative(bad).unwrap_err();
+        assert!(
+            matches!(err, LinchpinError::Usage(ref msg) if msg.contains("invalid relative path")),
+            "expected invalid relative path Usage for {bad:?}, got {err:?}"
+        );
+    }
     for bad in [
-        "", "/abs", "/", "a\\b", "../up", "a/../b", "..", ".", "a/./b", "a//b", "a\0b", "a/\x1f/b",
-        "a/\x7f/b",
+        "../up", "a/../b", "..", ".", "a/./b", "a//b", "a\0b", "a/\x1f/b", "a/\x7f/b",
     ] {
         let err = relative(bad).unwrap_err();
         assert!(
@@ -497,6 +503,24 @@ fn validate_edge_signature_accepts_valid_and_rejects_invalid() {
             assert!(
                 validate_edge_signature(&edge).is_ok(),
                 "expected valid signature for {kind} ({src_prefix} -> {dst_prefix})"
+            );
+            let wrong_dst = sample_node_for_prefix(if dst_prefix == "advisory" {
+                "repo"
+            } else {
+                "advisory"
+            });
+            assert!(
+                validate_edge_signature(&Edge::new(src, kind, wrong_dst, json!({}))).is_err(),
+                "expected wrong dst prefix to fail for {kind}"
+            );
+            let wrong_src = sample_node_for_prefix(if src_prefix == "advisory" {
+                "repo"
+            } else {
+                "advisory"
+            });
+            assert!(
+                validate_edge_signature(&Edge::new(wrong_src, kind, dst, json!({}))).is_err(),
+                "expected wrong src prefix to fail for {kind}"
             );
             if src_prefix != dst_prefix {
                 let reversed = Edge::new(dst, kind, src, json!({}));
