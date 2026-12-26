@@ -1,0 +1,512 @@
+//! Immutable view ingestion from trusted CI manifests with explicit UNINDEXED tombstones.
+
+use crate::model::{
+    canonical, digest, file_id, part, repo_id, safe_join, service_id, sha256_hex,
+    validate_edge_signature, validate_sha, Batch, Edge, Gap, LinchpinError, Result,
+};
+use crate::runtime::read_runtime;
+use crate::scip::{documents, read_scip};
+use crate::store::Store;
+use crate::supply::{read_supply, require_purl};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+fn attach_build_identities(row: &Value, batch: &mut Batch) -> Result<()> {
+    let repo = row["repo"].as_str().unwrap_or("");
+    let purl = row.get("purl").and_then(Value::as_str);
+    if let Some(p) = purl {
+        if require_purl(Some(p), None)? != p {
+            return Err(LinchpinError::Usage(
+                "expected a canonical, versioned PURL".to_string(),
+            ));
+        }
+        batch.edges.push(Edge::new(
+            p,
+            "built_from",
+            repo_id(repo)?,
+            json!({"source": "build"}),
+        ));
+    }
+    if let Some(props) = row.get("service").and_then(Value::as_object) {
+        let ns = props
+            .get("service.namespace")
+            .and_then(Value::as_str)
+            .ok_or_else(|| LinchpinError::Usage("service missing namespace".to_string()))?;
+        let name = props
+            .get("service.name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| LinchpinError::Usage("service missing name".to_string()))?;
+        let env = props
+            .get("deployment.environment.name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| LinchpinError::Usage("service missing environment".to_string()))?;
+        let ver = props
+            .get("service.version")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                LinchpinError::Usage("service mapping needs service.version".to_string())
+            })?;
+        let p = purl.ok_or_else(|| {
+            LinchpinError::Usage("service mapping needs service.version and build PURL".to_string())
+        })?;
+        let sid = service_id(ns, name, env)?;
+        batch.edges.push(Edge::new(
+            sid,
+            "runs",
+            p,
+            json!({"source": "deployment", "version": ver}),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn freeze_target(row: &mut Value, batch: &mut Batch) -> Result<()> {
+    for e in &batch.edges {
+        validate_edge_signature(e)?;
+    }
+    let mut unique: BTreeMap<String, Edge> = BTreeMap::new();
+    for e in batch.edges.drain(..) {
+        unique.insert(canonical(&e), e);
+    }
+    let edge_keys: Vec<String> = unique.keys().cloned().collect();
+    batch.edges = unique.into_values().collect();
+    let mut gap_set: BTreeSet<Gap> = batch.gaps.drain(..).collect();
+    let gaps_vec: Vec<Gap> = gap_set.iter().cloned().collect();
+    batch.gaps = gaps_vec.clone();
+    row["gaps"] = serde_json::to_value(&gaps_vec)?;
+    let bid = digest(&json!([1, row["repo"], row["target"], edge_keys, gaps_vec]));
+    row["batch"] = json!(bid);
+    gap_set.clear();
+    Ok(())
+}
+
+fn unindexed_target(
+    mut row: Value,
+    repo: &str,
+    target: &str,
+    why: impl Into<String>,
+) -> Result<(Value, Batch)> {
+    let mut batch = Batch {
+        edges: vec![],
+        gaps: vec![Gap::new("UNINDEXED", format!("{repo}:{target}"), why)],
+    };
+    freeze_target(&mut row, &mut batch)?;
+    Ok((row, batch))
+}
+
+pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(Value, Batch)> {
+    let repo = raw
+        .get("repo")
+        .and_then(Value::as_str)
+        .ok_or_else(|| LinchpinError::Usage("target missing repo".to_string()))?;
+    if repo.starts_with('@') {
+        return Err(LinchpinError::Usage("reserved evidence source".to_string()));
+    }
+    repo_id(repo)?;
+    if repo.split('/').count() != 2 {
+        return Err(LinchpinError::Usage(
+            "use a unique namespace/repository identifier".to_string(),
+        ));
+    }
+    let target = raw
+        .get("target")
+        .and_then(Value::as_str)
+        .ok_or_else(|| LinchpinError::Usage("target missing target name".to_string()))?;
+    part(target)?;
+    let commit = raw
+        .get("commit")
+        .and_then(Value::as_str)
+        .ok_or_else(|| LinchpinError::Usage("target missing commit".to_string()))?;
+    validate_sha(commit, true)?;
+    if let Some(inputs) = raw.get("inputs").and_then(Value::as_str) {
+        validate_sha(inputs, false)?;
+    }
+    if let Some(pins) = raw.get("pins").and_then(Value::as_object) {
+        for (name, rev) in pins {
+            repo_id(name)?;
+            validate_sha(rev.as_str().unwrap_or(""), true)?;
+        }
+    }
+    let mut row_map = Map::new();
+    for key in [
+        "repo", "commit", "target", "indexer", "inputs", "purl", "service", "pins",
+    ] {
+        if let Some(v) = raw.get(key) {
+            row_map.insert(key.to_string(), v.clone());
+        }
+    }
+    row_map.insert("status".to_string(), json!("unindexed"));
+    row_map.insert("files".to_string(), json!({}));
+    let mut row = Value::Object(row_map);
+
+    let scip_rel = raw.get("scip").and_then(Value::as_str);
+    let indexer = raw.get("indexer").and_then(Value::as_str);
+    let sha_expected = raw.get("sha256").and_then(Value::as_str);
+    if raw.get("status").and_then(Value::as_str) != Some("indexed")
+        || raw.get("verified").and_then(Value::as_bool) != Some(true)
+        || scip_rel.is_none()
+        || indexer.is_none()
+        || sha_expected.is_none()
+    {
+        let reason = raw
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("build check, indexer or artifact missing");
+        return unindexed_target(row, repo, target, reason);
+    }
+    let scip_path = safe_join(root, scip_rel.unwrap())?;
+    if !scip_path.is_file() {
+        return unindexed_target(row, repo, target, "SCIP file absent");
+    }
+    let expected_sha = sha_expected.unwrap();
+    if preview {
+        if let Some(checksums) = raw.get("checksums").and_then(Value::as_object) {
+            let mut files = Map::new();
+            for (p, v) in checksums {
+                let s = v.as_str().unwrap_or("");
+                validate_sha(s, false)?;
+                files.insert(file_id(repo, p)?, json!(s));
+            }
+            validate_sha(expected_sha, false)?;
+            row["files"] = Value::Object(files);
+            row["artifact"] = json!(expected_sha);
+            row["status"] = json!("indexed");
+            let mut empty = Batch::default();
+            freeze_target(&mut row, &mut empty)?;
+            return Ok((row, empty));
+        }
+    }
+    let actual_sha = sha256_hex(&fs::read(&scip_path)?);
+    row["artifact"] = json!(actual_sha);
+    if actual_sha != expected_sha {
+        return unindexed_target(row, repo, target, "SCIP digest mismatch");
+    }
+    let mut batch = match read_scip(&scip_path, repo) {
+        Ok(b) => b,
+        Err(e) => return unindexed_target(row, repo, target, e.to_string()),
+    };
+    let docs = match documents(&scip_path) {
+        Ok(d) => d,
+        Err(e) => return unindexed_target(row, repo, target, e.to_string()),
+    };
+    if docs.is_empty() {
+        return unindexed_target(
+            row,
+            repo,
+            target,
+            "empty index, missing tool metadata or compiler diagnostic",
+        );
+    }
+    if batch.edges.is_empty() && !batch.gaps.is_empty() {
+        let mut fallback = Batch {
+            edges: vec![],
+            gaps: vec![Gap::new(
+                "UNINDEXED",
+                format!("{repo}:{target}"),
+                "no eligible global occurrences",
+            )],
+        };
+        fallback.gaps.extend(batch.gaps);
+        freeze_target(&mut row, &mut fallback)?;
+        return Ok((row, fallback));
+    }
+    let expected_tool = raw
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or(indexer.unwrap());
+    if batch
+        .edges
+        .iter()
+        .any(|e| e.proof.get("indexer").and_then(Value::as_str) != Some(expected_tool))
+    {
+        return unindexed_target(row, repo, target, "SCIP producer mismatch");
+    }
+    let mut hashes: BTreeMap<String, String> = raw
+        .get("checksums")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+        .collect();
+    if let Some(sources_rel) = raw.get("sources").and_then(Value::as_str) {
+        let src_dir = safe_join(root, sources_rel)?;
+        for doc in &docs {
+            let f = safe_join(&src_dir, doc)?;
+            if !f.is_file() {
+                return unindexed_target(
+                    row,
+                    repo,
+                    target,
+                    format!("missing indexed source: {doc}"),
+                );
+            }
+            let val = sha256_hex(&fs::read(&f)?);
+            if let Some(prev) = hashes.get(doc) {
+                if prev != &val {
+                    return unindexed_target(
+                        row,
+                        repo,
+                        target,
+                        format!("source checksum mismatch: {doc}"),
+                    );
+                }
+            }
+            hashes.insert(doc.clone(), val);
+        }
+    }
+    let doc_set: BTreeSet<String> = docs.iter().cloned().collect();
+    let hash_keys: BTreeSet<String> = hashes.keys().cloned().collect();
+    if hash_keys != doc_set {
+        return unindexed_target(
+            row,
+            repo,
+            target,
+            "indexed document inventory differs from build checksums",
+        );
+    }
+    let mut files = Map::new();
+    for doc in &docs {
+        let sha = &hashes[doc];
+        validate_sha(sha, false)?;
+        let node = file_id(repo, doc)?;
+        files.insert(node.clone(), json!(sha));
+        batch.edges.push(Edge::new(
+            repo_id(repo)?,
+            "includes",
+            node,
+            json!({"path": doc}),
+        ));
+    }
+    row["files"] = Value::Object(files);
+    attach_build_identities(&row, &mut batch)?;
+    row["status"] = json!("indexed");
+    freeze_target(&mut row, &mut batch)?;
+    Ok((row, batch))
+}
+
+fn build_aux(layer: &str, cfg: &Value, root: &Path) -> Result<(Value, Batch)> {
+    let mut batch = match layer {
+        "runtime" => read_runtime(cfg, root)?,
+        _ => read_supply(cfg, root)?,
+    };
+    let mut row = json!({
+        "repo": format!("@{layer}"),
+        "target": layer,
+        "commit": Value::Null,
+        "status": "evidence",
+        "files": {},
+    });
+    freeze_target(&mut row, &mut batch)?;
+    Ok((row, batch))
+}
+
+pub(crate) fn validate_targets(targets: &mut [Value]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut commits: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut files: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut providers: BTreeMap<String, String> = BTreeMap::new();
+    let mut deployments: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for t in targets.iter() {
+        let repo = t["repo"].as_str().unwrap_or("").to_string();
+        let target = t["target"].as_str().unwrap_or("").to_string();
+        let commit = t.get("commit").and_then(Value::as_str).map(String::from);
+        if t.get("status").and_then(Value::as_str) == Some("indexed") {
+            let purl = t.get("purl").and_then(Value::as_str);
+            if let Some(p) = purl {
+                if let Some(prev) = providers.insert(p.to_string(), repo.clone()) {
+                    if prev != repo {
+                        return Err(LinchpinError::Usage(format!("multiple providers for {p}")));
+                    }
+                }
+            }
+            if let Some(props) = t.get("service").and_then(Value::as_object) {
+                let sid = service_id(
+                    props["service.namespace"].as_str().unwrap_or(""),
+                    props["service.name"].as_str().unwrap_or(""),
+                    props["deployment.environment.name"].as_str().unwrap_or(""),
+                )?;
+                let binding = (
+                    props["service.version"].as_str().unwrap_or("").to_string(),
+                    purl.unwrap_or("").to_string(),
+                );
+                if let Some(prev) = deployments.insert(sid.clone(), binding.clone()) {
+                    if prev != binding {
+                        return Err(LinchpinError::Usage(format!(
+                            "multiple deployments for {sid}, use separate views"
+                        )));
+                    }
+                }
+            }
+        }
+        if !seen.insert((repo.clone(), target)) {
+            return Err(LinchpinError::Usage(
+                "duplicate target or inconsistent repository commits".to_string(),
+            ));
+        }
+        if let Some(prev) = commits.insert(repo.clone(), commit.clone()) {
+            if prev != commit {
+                return Err(LinchpinError::Usage(
+                    "duplicate target or inconsistent repository commits".to_string(),
+                ));
+            }
+        }
+        if let Some(fmap) = t.get("files").and_then(Value::as_object) {
+            for (f, sha) in fmap {
+                let pair = (repo.clone(), sha.as_str().unwrap_or("").to_string());
+                if let Some(prev) = files.insert(f.clone(), pair.clone()) {
+                    if prev != pair {
+                        return Err(LinchpinError::Usage(
+                            "conflicting file identities".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    targets.sort_by(|a, b| {
+        (
+            a["repo"].as_str().unwrap_or(""),
+            a["target"].as_str().unwrap_or(""),
+        )
+            .cmp(&(
+                b["repo"].as_str().unwrap_or(""),
+                b["target"].as_str().unwrap_or(""),
+            ))
+    });
+    Ok(())
+}
+
+/// Publish an immutable view from a trusted JSON manifest, optionally inheriting from `base`.
+pub fn ingest(store: &dyn Store, manifest_path: &Path, base: Option<&str>) -> Result<Value> {
+    let doc: Value = serde_json::from_slice(&fs::read(manifest_path)?)?;
+    let name = doc
+        .get("view")
+        .and_then(Value::as_str)
+        .ok_or_else(|| LinchpinError::Usage("manifest missing view name".to_string()))?;
+    part(name)?;
+    let parent: Vec<Value> = match base {
+        Some(b) => store.view(b)?["targets"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let root = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let items = doc
+        .get("targets")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut updates: BTreeSet<String> = items
+        .iter()
+        .filter_map(|r| r.get("repo").and_then(Value::as_str).map(String::from))
+        .collect();
+    let aux: Vec<&str> = ["supply", "runtime"]
+        .into_iter()
+        .filter(|l| doc.get(*l).is_some())
+        .collect();
+    for l in &aux {
+        updates.insert(format!("@{l}"));
+    }
+    if updates.is_empty() {
+        return Err(LinchpinError::Usage("empty update".to_string()));
+    }
+    let mut targets: Vec<Value> = parent
+        .iter()
+        .filter(|r| !updates.contains(r["repo"].as_str().unwrap_or("")))
+        .cloned()
+        .collect();
+    let old_batches: BTreeSet<String> = parent
+        .iter()
+        .filter_map(|r| r.get("batch").and_then(Value::as_str).map(String::from))
+        .collect();
+    let mut new_batches: BTreeMap<String, Batch> = BTreeMap::new();
+
+    let mut append = |row: Value, batch: Batch| {
+        let bid = row["batch"].as_str().unwrap_or("").to_string();
+        if !old_batches.contains(&bid) {
+            new_batches.insert(bid, batch);
+        }
+        targets.push(row);
+    };
+
+    let incoming: BTreeSet<(String, String)> = items
+        .iter()
+        .map(|r| {
+            (
+                r["repo"].as_str().unwrap_or("").to_string(),
+                r["target"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    let revisions: BTreeMap<String, Value> = items
+        .iter()
+        .map(|r| {
+            (
+                r["repo"].as_str().unwrap_or("").to_string(),
+                r["commit"].clone(),
+            )
+        })
+        .collect();
+    for old in &parent {
+        let repo = old["repo"].as_str().unwrap_or("");
+        let target = old["target"].as_str().unwrap_or("");
+        if let Some(rev) = revisions.get(repo) {
+            if !incoming.contains(&(repo.to_string(), target.to_string())) {
+                let omitted = json!({
+                    "repo": repo,
+                    "commit": rev,
+                    "target": target,
+                    "reason": "target omitted from replacement manifest",
+                });
+                let (r, b) = build_target(&omitted, root, false)?;
+                append(r, b);
+            }
+        }
+    }
+    for raw in &items {
+        let (r, b) = build_target(raw, root, false)?;
+        append(r, b);
+    }
+    for layer in aux {
+        if let Some(cfg) = doc.get(layer) {
+            if !cfg.is_null() {
+                let (r, b) = build_aux(layer, cfg, root)?;
+                append(r, b);
+            }
+        }
+    }
+    validate_targets(&mut targets)?;
+    let manifest = json!({"version": 1, "view": name, "targets": targets});
+    store.publish(name, &manifest, &new_batches)?;
+    let updated_count = targets
+        .iter()
+        .filter(|r| updates.contains(r["repo"].as_str().unwrap_or("")))
+        .count();
+    let unindexed: Vec<String> = targets
+        .iter()
+        .filter(|r| r["status"].as_str() == Some("unindexed"))
+        .map(|r| {
+            format!(
+                "{}:{}",
+                r["repo"].as_str().unwrap_or(""),
+                r["target"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    let gaps: Vec<Value> = targets
+        .iter()
+        .flat_map(|r| r["gaps"].as_array().cloned().unwrap_or_default())
+        .collect();
+    Ok(json!({
+        "view": name,
+        "targets": targets.len(),
+        "updated": updates.into_iter().collect::<Vec<_>>(),
+        "inherited": targets.len() - updated_count,
+        "new_to_base": new_batches.len(),
+        "unindexed": unindexed,
+        "gaps": gaps,
+    }))
+}

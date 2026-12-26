@@ -1,0 +1,829 @@
+//! Query-time scoped graph investigation engine (Invariants B1, B2, B5, B7).
+//! All intermediate maps, including repository dependency projections, die with each query.
+
+use crate::auth::AuthorizedScope;
+use crate::model::{
+    env_get, is_valid_edge_kind, repo_id, service_id, Edge, EpistemicCoverage, Gap, LinchpinError,
+    Operation, Result,
+};
+use crate::store::{ArtifactStore, SQLiteStore, Store};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+pub fn open_store() -> Result<Box<dyn Store>> {
+    if let Some(manifest) = env_get("MANIFEST") {
+        return Ok(Box::new(ArtifactStore::open(Path::new(&manifest))?));
+    }
+    let db = env_get("DB").unwrap_or_else(|| "linchpin.sqlite".to_string());
+    Ok(Box::new(SQLiteStore::open(&db)?))
+}
+
+fn check_bounds(depth: usize, limit: usize) -> Result<()> {
+    if !(1..=32).contains(&depth) || !(1..=5000).contains(&limit) {
+        return Err(LinchpinError::Usage(
+            "depth must be 1..32 and limit must be 1..5000".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn target_identities(row: &Value) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    if let Some(p) = row.get("purl").and_then(Value::as_str) {
+        ids.insert(p.to_string());
+    }
+    if let Some(props) = row.get("service").and_then(Value::as_object) {
+        if let (Some(ns), Some(name), Some(env)) = (
+            props.get("service.namespace").and_then(Value::as_str),
+            props.get("service.name").and_then(Value::as_str),
+            props
+                .get("deployment.environment.name")
+                .and_then(Value::as_str),
+        ) {
+            if let Ok(sid) = service_id(ns, name, env) {
+                ids.insert(sid);
+            }
+        }
+    }
+    ids
+}
+
+pub fn node_allowed(node: &str, scope: &AuthorizedScope, denied_nodes: &BTreeSet<String>) -> bool {
+    if scope.is_unrestricted() {
+        return true;
+    }
+    if denied_nodes.contains(node) {
+        return false;
+    }
+    if let Some(allowed) = scope.allowed_repos() {
+        if node.starts_with("repo:") {
+            return allowed
+                .iter()
+                .any(|r| repo_id(r).ok().as_deref() == Some(node));
+        }
+        if node.starts_with("file:") {
+            return allowed.iter().any(|r| {
+                repo_id(r)
+                    .ok()
+                    .map(|rid| format!("{}/", rid.replacen("repo:", "file:", 1)))
+                    .is_some_and(|prefix| node.starts_with(&prefix))
+            });
+        }
+    }
+    true
+}
+
+fn edge_allowed(edge: &Edge, scope: &AuthorizedScope, denied_nodes: &BTreeSet<String>) -> bool {
+    node_allowed(&edge.src, scope, denied_nodes) && node_allowed(&edge.dst, scope, denied_nodes)
+}
+
+pub fn edge_to_json(bid: &str, e: &Edge, row: &Value) -> Value {
+    json!({
+        "src": e.src,
+        "kind": e.kind,
+        "dst": e.dst,
+        "proof": e.proof,
+        "batch": bid,
+        "repo": row["repo"],
+        "commit": row["commit"],
+        "target": row["target"],
+    })
+}
+
+pub struct Investigation<'a> {
+    pub store: &'a dyn Store,
+    pub name: String,
+    pub limit: usize,
+    pub scope: &'a AuthorizedScope,
+    pub truncated: bool,
+    pub gaps: BTreeSet<Gap>,
+    pub definitions: BTreeMap<String, Option<(String, Edge)>>,
+    pub rows: BTreeMap<String, Value>,
+    pub repos: BTreeMap<String, Vec<Value>>,
+    pub batches: Vec<String>,
+    pub scip_batches: Vec<String>,
+    pub denied_nodes: BTreeSet<String>,
+    max_scan: usize,
+    deployment_versions: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl<'a> Investigation<'a> {
+    /// Requires a verified `AuthorizedScope` (compile-time Invariant B5).
+    pub fn open(
+        store: &'a dyn Store,
+        name: &str,
+        limit: usize,
+        scope: &'a AuthorizedScope,
+    ) -> Result<Self> {
+        let view = store.view(name)?;
+        let raw_targets = view
+            .get("targets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut rows = BTreeMap::new();
+        let mut denied_nodes = BTreeSet::new();
+        for r in raw_targets {
+            let is_evidence = r.get("status").and_then(Value::as_str) == Some("evidence");
+            let repo_name = r.get("repo").and_then(Value::as_str).unwrap_or("");
+            if scope.is_unrestricted() || is_evidence || scope.allows_repo(repo_name) {
+                if let Some(bid) = r.get("batch").and_then(Value::as_str) {
+                    rows.insert(bid.to_string(), r);
+                }
+            } else {
+                denied_nodes.extend(target_identities(&r));
+            }
+        }
+        let mut repos: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut batches = Vec::new();
+        let mut scip_batches = Vec::new();
+        let mut owners: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut gaps = BTreeSet::new();
+
+        for (bid, r) in &rows {
+            batches.push(bid.clone());
+            for g in r
+                .get("gaps")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(gap) = serde_json::from_value::<Gap>(g.clone()) {
+                    if node_allowed(&gap.target, scope, &denied_nodes) {
+                        gaps.insert(gap);
+                    }
+                }
+            }
+            if r.get("status").and_then(Value::as_str) == Some("evidence") {
+                continue;
+            }
+            let rname = r.get("repo").and_then(Value::as_str).unwrap_or("");
+            repos.entry(repo_id(rname)?).or_default().push(r.clone());
+            owners.insert(
+                rname.to_string(),
+                r.get("commit").and_then(Value::as_str).map(String::from),
+            );
+            if r.get("status").and_then(Value::as_str) == Some("indexed") {
+                scip_batches.push(bid.clone());
+            }
+        }
+        for r in rows.values() {
+            let src_repo = r.get("repo").and_then(Value::as_str).unwrap_or("");
+            if let Some(pins) = r.get("pins").and_then(Value::as_object) {
+                for (provider, sha_val) in pins {
+                    let sha = sha_val.as_str().unwrap_or("");
+                    if !scope.allows_repo(provider) {
+                        gaps.insert(Gap::new(
+                            "UNVERIFIED_BINDING",
+                            src_repo,
+                            "external dependency outside caller grant scope",
+                        ));
+                    } else if owners.get(provider).and_then(|o| o.as_deref()) != Some(sha) {
+                        gaps.insert(Gap::new(
+                            "PIN_MISMATCH",
+                            src_repo,
+                            format!("requires {provider}@{sha}"),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            store,
+            name: name.to_string(),
+            limit,
+            scope,
+            truncated: false,
+            gaps,
+            definitions: BTreeMap::new(),
+            rows,
+            repos,
+            batches,
+            scip_batches,
+            denied_nodes,
+            max_scan: (limit.saturating_mul(10)).max(1000),
+            deployment_versions: BTreeMap::new(),
+        })
+    }
+
+    pub fn take(
+        &mut self,
+        nodes: &[String],
+        reverse: bool,
+        kinds: Option<&[&str]>,
+        bids: Option<&[String]>,
+        count: Option<usize>,
+    ) -> Result<Vec<(String, Edge)>> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n = count.unwrap_or(self.max_scan);
+        let mut sorted_nodes = nodes.to_vec();
+        sorted_nodes.sort();
+        let target_batches = bids.unwrap_or(&self.batches);
+        let mut rows = self
+            .store
+            .lookup(target_batches, &sorted_nodes, reverse, kinds, n + 1)?;
+        if rows.len() > n {
+            self.truncated = true;
+            rows.truncate(n);
+        }
+        Ok(rows)
+    }
+
+    /// Roaring-bitmap-accelerated lookup for inbound `references` edges to `symbol`,
+    /// always followed by full SCIP descriptor byte post-check via `checked`.
+    pub fn take_symbol_refs(
+        &mut self,
+        symbol: &str,
+        count: Option<usize>,
+    ) -> Result<Vec<(String, Edge)>> {
+        let cand = self
+            .store
+            .candidate_ref_batches(&self.scip_batches, symbol)?;
+        if cand.is_empty() {
+            return Ok(Vec::new());
+        }
+        let nodes = vec![symbol.to_string()];
+        let rows = self.take(&nodes, true, Some(&["references"]), Some(&cand), count)?;
+        // Explicit full-descriptor post-check against hash collisions.
+        let exact = rows.into_iter().filter(|(_, e)| e.dst == symbol).collect();
+        Ok(exact)
+    }
+
+    pub fn resolve(&mut self, symbols: &BTreeSet<String>) -> Result<()> {
+        let unseen: Vec<String> = symbols
+            .iter()
+            .filter(|s| !self.definitions.contains_key(*s))
+            .cloned()
+            .collect();
+        if unseen.is_empty() {
+            return Ok(());
+        }
+        // Check ALL matching definitions; never hide a duplicate behind LIMIT.
+        let scip = self.scip_batches.clone();
+        let found = self.store.lookup(
+            &scip,
+            &unseen,
+            false,
+            Some(&["defined_in"]),
+            self.max_scan + 1,
+        )?;
+        if found.len() > self.max_scan {
+            self.truncated = true;
+            self.gaps.insert(Gap::new(
+                "DEFINITION_BUDGET",
+                self.name.clone(),
+                "narrow the query",
+            ));
+            for sym in unseen {
+                self.definitions.insert(sym, None);
+            }
+            return Ok(());
+        }
+        type DefKey = (String, String, String);
+        let mut choices: BTreeMap<String, BTreeMap<DefKey, (String, Edge)>> = BTreeMap::new();
+        for (bid, e) in found {
+            let range_key = e
+                .proof
+                .get("range")
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            choices
+                .entry(e.src.clone())
+                .or_default()
+                .insert((bid.clone(), e.dst.clone(), range_key), (bid, e));
+        }
+        for sym in unseen {
+            let targets = choices.remove(&sym).unwrap_or_default();
+            if targets.len() == 1 {
+                let val = targets.into_values().next().unwrap();
+                self.definitions.insert(sym, Some(val));
+            } else {
+                let code = if targets.is_empty() {
+                    "UNINDEXED_SYMBOL"
+                } else {
+                    "AMBIGUOUS_DEFINITION"
+                };
+                self.gaps.insert(Gap::new(
+                    code,
+                    sym.clone(),
+                    format!("{} definitions in selected targets", targets.len()),
+                ));
+                self.definitions.insert(sym, None);
+            }
+        }
+        Ok(())
+    }
+
+    fn valid(&mut self, bid: &str, e: &Edge) -> Result<bool> {
+        if e.kind == "defined_in" {
+            return Ok(self.definitions.get(&e.src).is_some_and(Option::is_some));
+        }
+        if e.kind == "runs" {
+            if !self.deployment_versions.contains_key(&e.src) {
+                let runtime: Vec<String> = self
+                    .rows
+                    .iter()
+                    .filter(|(_, t)| t.get("repo").and_then(Value::as_str) == Some("@runtime"))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let incoming = self.take(
+                    std::slice::from_ref(&e.src),
+                    true,
+                    Some(&["implemented_by", "observed_rpc", "observed_event"]),
+                    Some(&runtime),
+                    None,
+                )?;
+                let outgoing = self.take(
+                    std::slice::from_ref(&e.src),
+                    false,
+                    Some(&["observed_rpc", "observed_event"]),
+                    Some(&runtime),
+                    None,
+                )?;
+                let mut versions = BTreeSet::new();
+                for (_, x) in incoming {
+                    if let Some(v) = x.proof.get("provider_version").and_then(Value::as_str) {
+                        versions.insert(v.to_string());
+                    }
+                }
+                for (_, x) in outgoing {
+                    if let Some(v) = x.proof.get("consumer_version").and_then(Value::as_str) {
+                        versions.insert(v.to_string());
+                    }
+                }
+                self.deployment_versions.insert(e.src.clone(), versions);
+            }
+            let cur_ver = e.proof.get("version").and_then(Value::as_str).unwrap_or("");
+            if self.deployment_versions[&e.src]
+                .iter()
+                .any(|v| v != cur_ver)
+            {
+                self.gaps.insert(Gap::new(
+                    "DEPLOYMENT_MISMATCH",
+                    e.src.clone(),
+                    "separate observed versions before joining build evidence",
+                ));
+                return Ok(false);
+            }
+        }
+        if e.kind != "references" {
+            return Ok(true);
+        }
+        let Some(Some((owner_bid, _))) = self.definitions.get(&e.dst) else {
+            return Ok(false);
+        };
+        let source = &self.rows[bid];
+        let provider = &self.rows[owner_bid];
+        let src_repo = source.get("repo").and_then(Value::as_str).unwrap_or("");
+        let prov_repo = provider.get("repo").and_then(Value::as_str).unwrap_or("");
+        let prov_commit = provider.get("commit").and_then(Value::as_str).unwrap_or("");
+        if src_repo != prov_repo {
+            let pinned = source
+                .get("pins")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get(prov_repo))
+                .and_then(Value::as_str);
+            if pinned != Some(prov_commit) {
+                self.gaps.insert(Gap::new(
+                    "UNVERIFIED_BINDING",
+                    src_repo,
+                    format!("no matching build pin for {prov_repo}@{prov_commit}"),
+                ));
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn checked(&mut self, facts: Vec<(String, Edge)>) -> Result<Vec<(String, Edge)>> {
+        let filtered: Vec<(String, Edge)> = facts
+            .into_iter()
+            .filter(|(_, e)| edge_allowed(e, self.scope, &self.denied_nodes))
+            .collect();
+        let mut symbols = BTreeSet::new();
+        for (_, e) in &filtered {
+            if e.kind == "references" {
+                symbols.insert(e.dst.clone());
+            } else if e.kind == "defined_in" {
+                symbols.insert(e.src.clone());
+            }
+        }
+        self.resolve(&symbols)?;
+        let mut out = Vec::new();
+        for (bid, e) in filtered {
+            if self.valid(&bid, &e)? {
+                out.push((bid, e));
+            }
+        }
+        Ok(out)
+    }
+
+    fn project(&mut self, nodes: &BTreeSet<String>, reverse: bool) -> Result<Vec<(String, Edge)>> {
+        let mut files = BTreeSet::new();
+        let mut selected = Vec::new();
+        for n in nodes {
+            if let Some(ts) = self.repos.get(n) {
+                for t in ts {
+                    if t.get("status").and_then(Value::as_str) == Some("indexed") {
+                        if let Some(b) = t.get("batch").and_then(Value::as_str) {
+                            selected.push(b.to_string());
+                        }
+                        for f in t
+                            .get("files")
+                            .and_then(Value::as_object)
+                            .into_iter()
+                            .flatten()
+                            .map(|(k, _)| k)
+                        {
+                            files.insert(f.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let fvec: Vec<String> = files.into_iter().collect();
+        let refs = if reverse {
+            let defs = self.take(&fvec, true, Some(&["defined_in"]), Some(&selected), None)?;
+            let symbols: BTreeSet<String> = defs.into_iter().map(|(_, e)| e.src).collect();
+            let mut gathered = Vec::new();
+            for sym in symbols {
+                gathered.extend(self.take_symbol_refs(&sym, None)?);
+            }
+            gathered
+        } else {
+            self.take(&fvec, false, Some(&["references"]), Some(&selected), None)?
+        };
+        let mut pairs: BTreeMap<(String, String), (String, Edge)> = BTreeMap::new();
+        for (bid, e) in self.checked(refs)? {
+            let Some(Some((def_bid, def_edge))) = self.definitions.get(&e.dst) else {
+                continue;
+            };
+            let dep_repo = repo_id(self.rows[&bid]["repo"].as_str().unwrap_or(""))?;
+            let prov_repo = repo_id(self.rows[def_bid]["repo"].as_str().unwrap_or(""))?;
+            let anchor = if reverse { &prov_repo } else { &dep_repo };
+            if prov_repo == dep_repo || !nodes.contains(anchor) {
+                continue;
+            }
+            let proof = json!({
+                "symbol": e.dst,
+                "reference": e.proof,
+                "definition": def_edge.proof,
+                "provider_commit": self.rows[def_bid]["commit"],
+                "provider_batch": def_bid,
+            });
+            pairs
+                .entry((dep_repo.clone(), prov_repo.clone()))
+                .or_insert_with(|| {
+                    (
+                        bid,
+                        Edge::new(dep_repo, "repo_depends_on", prov_repo, proof),
+                    )
+                });
+        }
+        Ok(pairs.into_values().collect())
+    }
+
+    pub fn exists(&mut self, n: &str) -> Result<bool> {
+        if !node_allowed(n, self.scope, &self.denied_nodes) {
+            self.gaps
+                .insert(Gap::new("UNKNOWN_NODE", n, "absent from the selected view"));
+            return Ok(false);
+        }
+        if n.starts_with("scip:") {
+            let mut set = BTreeSet::new();
+            set.insert(n.to_string());
+            self.resolve(&set)?;
+            return Ok(self.definitions.get(n).is_some_and(Option::is_some));
+        }
+        if let Some(rows) = self.repos.get(n) {
+            return Ok(rows
+                .iter()
+                .any(|r| r.get("status").and_then(Value::as_str) == Some("indexed")));
+        }
+        let target = vec![n.to_string()];
+        let out_hit = !self
+            .store
+            .lookup(&self.batches, &target, false, None, 1)?
+            .is_empty();
+        let in_hit = !self
+            .store
+            .lookup(&self.batches, &target, true, None, 1)?
+            .is_empty();
+        if out_hit || in_hit {
+            return Ok(true);
+        }
+        self.gaps
+            .insert(Gap::new("UNKNOWN_NODE", n, "absent from the selected view"));
+        Ok(false)
+    }
+
+    pub fn coverage(&mut self) -> EpistemicCoverage {
+        for g in self.store.extra_gaps() {
+            if node_allowed(&g.target, self.scope, &self.denied_nodes) {
+                self.gaps.insert(g);
+            }
+        }
+        EpistemicCoverage::from_state(self.gaps.is_empty(), self.truncated)
+    }
+
+    pub fn summary(&mut self) -> Value {
+        let cov = self.coverage();
+        let gaps: Vec<&Gap> = self.gaps.iter().collect();
+        let mut obj = json!({
+            "view": self.name,
+            "truncated": self.truncated,
+            "coverage": cov.as_str(),
+            "gaps": gaps,
+        });
+        if let Some(exec) = self.store.execution_stats() {
+            obj["execution"] = exec;
+        }
+        obj
+    }
+
+    pub fn walk(&mut self, roots: &[String], opts: &WalkOptions<'_>) -> Result<Value> {
+        let mut found: BTreeMap<String, Option<String>> =
+            roots.iter().map(|r| (r.clone(), None)).collect();
+        let mut frontier: BTreeSet<String> = roots.iter().cloned().collect();
+        let mut edges: Vec<Value> = Vec::new();
+        let mut edge_pairs: Vec<(String, String)> = Vec::new();
+        let mut bounded = false;
+        let to_hit =
+            |f: &BTreeMap<String, Option<String>>| opts.to.is_some_and(|t| f.contains_key(t));
+
+        for hop in 0..opts.depth {
+            if frontier.is_empty() || to_hit(&found) {
+                break;
+            }
+            let facts = if opts.projection {
+                self.project(&frontier, opts.reverse)?
+            } else {
+                let fvec: Vec<String> = frontier.iter().cloned().collect();
+                let remaining = self.limit.saturating_sub(edges.len());
+                let raw = self.take(&fvec, opts.reverse, opts.kinds, None, Some(remaining))?;
+                self.checked(raw)?
+            };
+            let mut next_nodes = BTreeSet::new();
+            for (bid, e) in facts {
+                if edges.len() >= self.limit {
+                    self.truncated = true;
+                    break;
+                }
+                let row = &self.rows[&bid];
+                edges.push(edge_to_json(&bid, &e, row));
+                edge_pairs.push((e.src.clone(), e.dst.clone()));
+                let (origin, next) = if opts.reverse {
+                    (e.dst, e.src)
+                } else {
+                    (e.src, e.dst)
+                };
+                if !found.contains_key(&next) {
+                    found.insert(next.clone(), Some(origin));
+                    next_nodes.insert(next);
+                }
+            }
+            frontier = next_nodes;
+            if edges.len() >= self.limit
+                && !frontier.is_empty()
+                && hop + 1 < opts.depth
+                && !to_hit(&found)
+            {
+                self.truncated = true;
+                break;
+            }
+        }
+        if !frontier.is_empty() && !to_hit(&found) && !opts.one_hop {
+            bounded = true;
+            self.truncated = true;
+        }
+        let mut path: Option<Vec<String>> = None;
+        if let Some(dest) = opts.to {
+            if found.contains_key(dest) {
+                let mut rev = vec![dest.to_string()];
+                while let Some(Some(parent)) = found.get(rev.last().unwrap()) {
+                    rev.push(parent.clone());
+                }
+                rev.reverse();
+                let pairs: BTreeSet<(String, String)> = rev
+                    .windows(2)
+                    .map(|w| (w[0].clone(), w[1].clone()))
+                    .collect();
+                let mut kept = Vec::new();
+                for (val, pair) in edges.into_iter().zip(edge_pairs) {
+                    if pairs.contains(&pair) {
+                        kept.push(val);
+                    }
+                }
+                edges = kept;
+                path = Some(rev);
+            }
+        }
+        let mut out = self.summary();
+        let nodes: Vec<String> = found.into_keys().collect();
+        out["nodes"] = json!(nodes);
+        out["edges"] = json!(edges);
+        out["path"] = json!(path);
+        out["frontier_remaining"] = json!(bounded);
+        out["depth"] = json!(opts.depth);
+        Ok(out)
+    }
+}
+
+pub struct WalkOptions<'a> {
+    pub reverse: bool,
+    pub depth: usize,
+    pub kinds: Option<&'a [&'a str]>,
+    pub to: Option<&'a str>,
+    pub projection: bool,
+    pub one_hop: bool,
+}
+
+pub struct QueryRequest<'a> {
+    pub view: &'a str,
+    pub op: Operation,
+    pub node: &'a str,
+    pub to: Option<&'a str>,
+    pub depth: usize,
+    pub limit: usize,
+    pub kinds: Option<&'a [&'a str]>,
+}
+
+pub fn query(store: &dyn Store, req: &QueryRequest<'_>, scope: &AuthorizedScope) -> Result<Value> {
+    check_bounds(req.depth, req.limit)?;
+    if (req.op == Operation::Path) != req.to.is_some() {
+        return Err(LinchpinError::Usage(
+            "invalid operation or destination: supply --to exactly for a path query".to_string(),
+        ));
+    }
+    if let Some(ks) = req.kinds {
+        if ks.is_empty() || ks.iter().any(|k| !is_valid_edge_kind(k)) {
+            return Err(LinchpinError::Usage("invalid edge filter".to_string()));
+        }
+    }
+    let mut work = Investigation::open(store, req.view, req.limit, scope)?;
+    let one = req.op.is_one_hop();
+    let projection = req.node.starts_with("repo:")
+        && req.to.is_none_or(|t| t.starts_with("repo:"))
+        && req.kinds.is_none_or(|ks| ks == ["repo_depends_on"]);
+    if req.kinds.is_some_and(|ks| ks.contains(&"repo_depends_on")) && !projection {
+        return Err(LinchpinError::Usage(
+            "use repo_depends_on alone between repository nodes".to_string(),
+        ));
+    }
+    let mut roots = if work.exists(req.node)? {
+        vec![req.node.to_string()]
+    } else {
+        Vec::new()
+    };
+    if let Some(dest) = req.to {
+        if !work.exists(dest)? {
+            roots.clear();
+        }
+    }
+    let opts = WalkOptions {
+        reverse: req.op.is_reverse(),
+        depth: if one { 1 } else { req.depth },
+        kinds: req.kinds,
+        to: req.to,
+        projection,
+        one_hop: one,
+    };
+    let mut result = work.walk(&roots, &opts)?;
+    result["op"] = json!(req.op.as_str());
+    result["node"] = json!(req.node);
+    result["projection"] = json!(if projection { "repository" } else { "evidence" });
+    if req.op == Operation::Blast {
+        let impacted: BTreeSet<String> = result["edges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.get("repo").and_then(Value::as_str))
+            .filter(|r| !r.is_empty() && !r.starts_with('@'))
+            .map(String::from)
+            .collect();
+        result["impacted_repos"] = json!(impacted.into_iter().collect::<Vec<_>>());
+    }
+    Ok(result)
+}
+
+pub fn diff(
+    store: &dyn Store,
+    base_view: &str,
+    head_view: &str,
+    repo: &str,
+    depth: usize,
+    limit: usize,
+    scope: &AuthorizedScope,
+) -> Result<Value> {
+    check_bounds(depth, limit)?;
+    let rid = repo_id(repo)?;
+    let mut before = Investigation::open(store, base_view, limit, scope)?;
+    let mut after = Investigation::open(store, head_view, limit, scope)?;
+
+    let collect_files = |w: &mut Investigation<'_>| -> BTreeMap<String, String> {
+        let Some(rows) = w.repos.get(&rid) else {
+            w.gaps
+                .insert(Gap::new("UNINDEXED", repo, "repository missing from view"));
+            return BTreeMap::new();
+        };
+        let mut files = BTreeMap::new();
+        for t in rows {
+            for (f, sha) in t
+                .get("files")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+            {
+                files.insert(f.clone(), sha.as_str().unwrap_or("").to_string());
+            }
+        }
+        files
+    };
+
+    let a = collect_files(&mut before);
+    let b = collect_files(&mut after);
+    let all_files: BTreeSet<String> = a.keys().chain(b.keys()).cloned().collect();
+    let mut changed: Vec<String> = all_files
+        .iter()
+        .filter(|f| a.get(*f) != b.get(*f))
+        .cloned()
+        .collect();
+
+    let semantic_inputs = |w: &Investigation<'_>| -> BTreeMap<String, (Value, Value, Value)> {
+        w.repos
+            .get(&rid)
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                (
+                    r["target"].as_str().unwrap_or("").to_string(),
+                    (
+                        r["batch"].clone(),
+                        r.get("pins").cloned().unwrap_or_else(|| json!({})),
+                        r.get("inputs").cloned().unwrap_or(Value::Null),
+                    ),
+                )
+            })
+            .collect()
+    };
+    if changed.is_empty() && semantic_inputs(&before) != semantic_inputs(&after) {
+        after.gaps.insert(Gap::new(
+            "INPUTS_CHANGED",
+            repo,
+            "build inputs changed without a source edit, recheck all indexed files",
+        ));
+        changed = all_files.into_iter().collect();
+    }
+
+    let impact = |w: &mut Investigation<'_>, files: &BTreeMap<String, String>| -> Result<Value> {
+        let roots: Vec<String> = changed
+            .iter()
+            .filter(|f| files.contains_key(*f))
+            .cloned()
+            .collect();
+        if roots.len() > limit {
+            w.truncated = true;
+        }
+        let bounded: Vec<String> = roots.into_iter().take(limit).collect();
+        let opts = WalkOptions {
+            reverse: true,
+            depth,
+            kinds: None,
+            to: None,
+            projection: false,
+            one_hop: false,
+        };
+        w.walk(&bounded, &opts)
+    };
+    let pre = impact(&mut before, &a)?;
+    let post = impact(&mut after, &b)?;
+
+    let mut consumers = BTreeSet::new();
+    for res in [&pre, &post] {
+        for e in res["edges"].as_array().into_iter().flatten() {
+            if e.get("kind").and_then(Value::as_str) == Some("references") {
+                if let Some(r) = e.get("repo").and_then(Value::as_str) {
+                    if r != repo {
+                        consumers.insert(r.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let truncated =
+        pre["truncated"].as_bool().unwrap_or(false) || post["truncated"].as_bool().unwrap_or(false);
+    let partial =
+        pre["coverage"].as_str() == Some("partial") || post["coverage"].as_str() == Some("partial");
+    Ok(json!({
+        "repo": repo,
+        "changed": changed,
+        "base": pre,
+        "head": post,
+        "impacted_repos": consumers.into_iter().collect::<Vec<_>>(),
+        "truncated": truncated,
+        "coverage": if partial { "partial" } else { "indexed_scope" },
+    }))
+}
