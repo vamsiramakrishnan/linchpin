@@ -6,7 +6,7 @@ use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use linchpin::api::{create_router, AppState};
 use linchpin::auth::{AuthorizedScope, GrantPolicy, MetricsRegistry, WeightedFairQueue};
-use linchpin::checks::{load_plan, read_results, run_selected};
+use linchpin::checks::{load_plan, read_results_in, run_selected_in};
 use linchpin::engine::{filter_view_for_scope, query, QueryRequest};
 use linchpin::ingestion::ingest;
 use linchpin::model::{part, symbol_id, Operation};
@@ -648,7 +648,6 @@ fn interrogate_oracle_and_checks_regressions() {
 
     // Findings #7, #8, #18: orphan grandchild timeout, full-line secret redaction, read_results escape.
     let runs = dir.path().join("runs");
-    std::env::set_var("LINCHPIN_RUNS", &runs);
     let plan = dir.path().join("b6.toml");
     fs::write(
         &plan,
@@ -665,7 +664,7 @@ timeout = 10
     .unwrap();
     let (sha, specs) = load_plan(&plan, &["orphan".to_string(), "secrets".to_string()]).unwrap();
     let t0 = Instant::now();
-    let orph = run_selected(&["orphan".to_string()], &sha, &specs, false).unwrap();
+    let orph = run_selected_in(&["orphan".to_string()], &sha, &specs, false, &runs).unwrap();
     assert!(
         t0.elapsed() < Duration::from_secs(3),
         "orphan hung {:?}",
@@ -673,9 +672,9 @@ timeout = 10
     );
     assert_eq!(orph["checks"][0]["status"], "timeout");
 
-    let sec = run_selected(&["secrets".to_string()], &sha, &specs, false).unwrap();
+    let sec = run_selected_in(&["secrets".to_string()], &sha, &specs, false, &runs).unwrap();
     let run_id = sec["run_id"].as_str().unwrap();
-    let fetched = read_results(run_id, &["secrets".to_string()]).unwrap();
+    let fetched = read_results_in(run_id, &["secrets".to_string()], &runs).unwrap();
     let tail = fetched["checks"][0]["tail"].as_str().unwrap();
     for leaked in [
         "SSSSS",
@@ -693,7 +692,7 @@ timeout = 10
     let mut rdoc: Value = serde_json::from_str(&fs::read_to_string(&rjson_path).unwrap()).unwrap();
     rdoc["checks"][0]["log"] = json!(outside.to_string_lossy());
     fs::write(&rjson_path, serde_json::to_vec(&rdoc).unwrap()).unwrap();
-    assert!(read_results(run_id, &["secrets".to_string()]).is_err());
+    assert!(read_results_in(run_id, &["secrets".to_string()], &runs).is_err());
 }
 
 /// Findings #11, #15, #16, #17, #19: view/pointer collisions, ratchet strict types,

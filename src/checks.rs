@@ -352,11 +352,12 @@ fn git_checkout_info() -> Value {
     json!({"commit": commit, "dirty": dirty})
 }
 
-pub fn run_selected(
+pub fn run_selected_in(
     names: &[String],
     plan_sha256: &str,
     specs: &BTreeMap<String, CheckSpec>,
     dry_run: bool,
+    runs_root: &Path,
 ) -> Result<Value> {
     validate_names(names, specs)?;
     if dry_run {
@@ -372,7 +373,7 @@ pub fn run_selected(
         }));
     }
     let run_id = Uuid::new_v4().simple().to_string();
-    let dir = runs_dir().join(&run_id);
+    let dir = runs_root.join(&run_id);
     fs::create_dir_all(&dir)?;
     let mut results = Vec::new();
     let mut overall = "pass";
@@ -406,7 +407,16 @@ pub fn run_selected(
     Ok(record)
 }
 
-pub fn read_results(run_id: &str, check_names: &[String]) -> Result<Value> {
+pub fn run_selected(
+    names: &[String],
+    plan_sha256: &str,
+    specs: &BTreeMap<String, CheckSpec>,
+    dry_run: bool,
+) -> Result<Value> {
+    run_selected_in(names, plan_sha256, specs, dry_run, &runs_dir())
+}
+
+pub fn read_results_in(run_id: &str, check_names: &[String], runs_root: &Path) -> Result<Value> {
     if !run_id
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -414,7 +424,7 @@ pub fn read_results(run_id: &str, check_names: &[String]) -> Result<Value> {
     {
         return Err(LinchpinError::Usage(format!("invalid run_id: {run_id:?}")));
     }
-    let dir = runs_dir().join(run_id);
+    let dir = runs_root.join(run_id);
     let confined =
         ConfinedDir::open(&dir).map_err(|_| LinchpinError::NotFound(format!("run {run_id}")))?;
     let raw = confined
@@ -451,4 +461,8 @@ pub fn read_results(run_id: &str, check_names: &[String]) -> Result<Value> {
         }
     }
     Ok(doc)
+}
+
+pub fn read_results(run_id: &str, check_names: &[String]) -> Result<Value> {
+    read_results_in(run_id, check_names, &runs_dir())
 }

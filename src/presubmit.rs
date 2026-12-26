@@ -1,7 +1,7 @@
 //! Two-axis presubmit selection separating check execution health from epistemic coverage.
 
 use crate::auth::AuthorizedScope;
-use crate::checks::{load_plan_bytes, run_selected, CheckSpec};
+use crate::checks::{load_plan_bytes, run_selected_in, runs_dir, CheckSpec};
 use crate::engine::diff;
 use crate::model::{sha256_hex, LinchpinError, Result};
 use crate::store::Store;
@@ -158,7 +158,7 @@ pub struct PresubmitRequest<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_presubmit_from_bytes(
+pub fn run_presubmit_from_bytes_in(
     store: &dyn Store,
     base: &str,
     head: &str,
@@ -167,11 +167,12 @@ pub fn run_presubmit_from_bytes(
     plan_raw: &[u8],
     execute: bool,
     scope: &AuthorizedScope,
+    runs_root: &Path,
 ) -> Result<Value> {
     let (policy, policy_sha, plan_sha, specs) = policy_from_bytes(policy_raw, plan_raw)?;
     let diff_res = diff(store, base, head, repo, 6, 500, scope)?;
     let (selected, reasons, fallback_reasons) = select(&diff_res, &policy);
-    let run_res = run_selected(&selected, &plan_sha, &specs, !execute)?;
+    let run_res = run_selected_in(&selected, &plan_sha, &specs, !execute, runs_root)?;
     let gap_slice = |side: &str| -> (usize, Vec<Value>) {
         let gaps = diff_res
             .pointer(&format!("/{side}/gaps"))
@@ -199,12 +200,37 @@ pub fn run_presubmit_from_bytes(
     }))
 }
 
-pub fn run_presubmit(
+#[allow(clippy::too_many_arguments)]
+pub fn run_presubmit_from_bytes(
+    store: &dyn Store,
+    base: &str,
+    head: &str,
+    repo: &str,
+    policy_raw: &[u8],
+    plan_raw: &[u8],
+    execute: bool,
+    scope: &AuthorizedScope,
+) -> Result<Value> {
+    run_presubmit_from_bytes_in(
+        store,
+        base,
+        head,
+        repo,
+        policy_raw,
+        plan_raw,
+        execute,
+        scope,
+        &runs_dir(),
+    )
+}
+
+pub fn run_presubmit_in(
     store: &dyn Store,
     req: &PresubmitRequest<'_>,
     scope: &AuthorizedScope,
+    runs_root: &Path,
 ) -> Result<Value> {
-    run_presubmit_from_bytes(
+    run_presubmit_from_bytes_in(
         store,
         req.base,
         req.head,
@@ -213,5 +239,14 @@ pub fn run_presubmit(
         &fs::read(req.plan_path)?,
         req.execute,
         scope,
+        runs_root,
     )
+}
+
+pub fn run_presubmit(
+    store: &dyn Store,
+    req: &PresubmitRequest<'_>,
+    scope: &AuthorizedScope,
+) -> Result<Value> {
+    run_presubmit_in(store, req, scope, &runs_dir())
 }

@@ -3,9 +3,9 @@ use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use linchpin::api::{create_router, AppState};
 use linchpin::auth::{GrantPolicy, MetricsRegistry, WeightedFairQueue};
-use linchpin::checks::{load_plan, read_results, run_selected};
+use linchpin::checks::{load_plan, read_results_in, run_selected_in};
 use linchpin::ingestion::ingest;
-use linchpin::presubmit::{run_presubmit, PresubmitRequest};
+use linchpin::presubmit::{run_presubmit_in, PresubmitRequest};
 use linchpin::ratchet;
 use linchpin::store::SQLiteStore;
 use serde_json::{json, Value};
@@ -52,7 +52,6 @@ async fn send_json(
 fn checks_presubmit_and_ratchet_invariants() {
     let dir = TempDir::new().unwrap();
     let runs = dir.path().join("runs");
-    std::env::set_var("LINCHPIN_RUNS", &runs);
 
     let plan_path = dir.path().join("quality.toml");
     std::fs::write(
@@ -83,23 +82,23 @@ fallback = ["ok"]
     .unwrap();
 
     let (sha, specs) = load_plan(&plan_path, &["ok".to_string(), "slow".to_string()]).unwrap();
-    let res = run_selected(&["ok".to_string()], &sha, &specs, false).unwrap();
+    let res = run_selected_in(&["ok".to_string()], &sha, &specs, false, &runs).unwrap();
     assert_eq!(res["status"], "pass");
     let run_id = res["run_id"].as_str().unwrap();
-    let fetched = read_results(run_id, &["ok".to_string()]).unwrap();
+    let fetched = read_results_in(run_id, &["ok".to_string()], &runs).unwrap();
     let tail = fetched["checks"][0]["tail"].as_str().unwrap();
     assert!(tail.contains("hello"));
     assert!(tail.contains("[REDACTED]"));
     assert!(!tail.contains("abc123"));
 
-    let timed = run_selected(&["slow".to_string()], &sha, &specs, false).unwrap();
+    let timed = run_selected_in(&["slow".to_string()], &sha, &specs, false, &runs).unwrap();
     assert_eq!(timed["status"], "fail");
     assert_eq!(timed["checks"][0]["status"], "timeout");
 
     // Two-axis presubmit: all checks pass, yet PIN_MISMATCH forces fallback_reasons non-empty!
     let (_sdir, store) = setup_store();
     let scope = linchpin::auth::AuthorizedScope::unrestricted_local();
-    let pre = run_presubmit(
+    let pre = run_presubmit_in(
         store.as_ref(),
         &PresubmitRequest {
             base: "demo",
@@ -110,6 +109,7 @@ fallback = ["ok"]
             execute: true,
         },
         &scope,
+        &runs,
     )
     .unwrap();
     assert_eq!(pre["run"]["status"], "pass");
