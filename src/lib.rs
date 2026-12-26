@@ -1,9 +1,13 @@
 #![deny(unsafe_code)]
 
+pub mod api;
 pub mod auth;
+pub mod checks;
 pub mod engine;
 pub mod ingestion;
 pub mod model;
+pub mod presubmit;
+pub mod ratchet;
 pub mod runtime;
 pub mod scip;
 pub mod search;
