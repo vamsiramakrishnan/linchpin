@@ -7,6 +7,7 @@ use crate::model::{
     Operation, Result,
 };
 use crate::store::{ArtifactStore, SQLiteStore, Store};
+use percent_encoding::percent_decode_str;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -52,6 +53,25 @@ pub fn open_store_readonly() -> Result<Box<dyn Store>> {
     open_store_mode(true)
 }
 
+fn decode_fixed(s: &str) -> String {
+    let mut cur = s.to_string();
+    for _ in 0..4 {
+        let next = percent_decode_str(&cur).decode_utf8_lossy().into_owned();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn is_evidence_row(r: &Value) -> bool {
+    r.get("status").and_then(Value::as_str) == Some("evidence")
+        && r.get("repo")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with('@'))
+}
+
 fn denied_from_targets(
     raw_targets: &[Value],
     scope: &AuthorizedScope,
@@ -59,9 +79,8 @@ fn denied_from_targets(
     let mut denied_nodes = BTreeSet::new();
     let mut denied_repos = BTreeSet::new();
     for r in raw_targets {
-        let is_evidence = r.get("status").and_then(Value::as_str) == Some("evidence");
         let repo_name = r.get("repo").and_then(Value::as_str).unwrap_or("");
-        if !scope.is_unrestricted() && !is_evidence && !scope.allows_repo(repo_name) {
+        if !scope.is_unrestricted() && !is_evidence_row(r) && !scope.allows_repo(repo_name) {
             if !repo_name.is_empty() {
                 denied_repos.insert(repo_name.to_string());
                 if let Ok(rid) = repo_id(repo_name) {
@@ -74,7 +93,8 @@ fn denied_from_targets(
     (denied_nodes, denied_repos)
 }
 
-/// Removes unauthorized targets, unauthorized provider entries in `pins`, and denied-referencing gaps (Invariant B5).
+/// Removes unauthorized targets, unauthorized provider entries in `pins`, denied `files`,
+/// and denied-referencing or malformed gaps (Invariant B5).
 pub fn filter_view_for_scope(mut data: Value, scope: &AuthorizedScope) -> Value {
     if scope.is_unrestricted() {
         return data;
@@ -82,23 +102,20 @@ pub fn filter_view_for_scope(mut data: Value, scope: &AuthorizedScope) -> Value 
     if let Some(targets) = data.get_mut("targets").and_then(Value::as_array_mut) {
         let (denied_nodes, denied_repos) = denied_from_targets(targets, scope);
         targets.retain(|t| {
-            t.get("status").and_then(Value::as_str) == Some("evidence")
+            is_evidence_row(t)
                 || scope.allows_repo(t.get("repo").and_then(Value::as_str).unwrap_or(""))
         });
         for t in targets.iter_mut() {
             if let Some(pins) = t.get_mut("pins").and_then(Value::as_object_mut) {
                 pins.retain(|provider, _| scope.allows_repo(provider));
             }
+            if let Some(files) = t.get_mut("files").and_then(Value::as_object_mut) {
+                files.retain(|k, _| node_allowed(k, scope, &denied_nodes));
+            }
             if let Some(gaps) = t.get_mut("gaps").and_then(Value::as_array_mut) {
-                gaps.retain(|g| match serde_json::from_value::<Gap>(g.clone()) {
-                    Ok(gap) => gap_allowed(&gap, scope, &denied_nodes, &denied_repos),
-                    Err(_) => {
-                        let s = g.to_string();
-                        !denied_nodes
-                            .iter()
-                            .chain(denied_repos.iter())
-                            .any(|d| !d.is_empty() && s.contains(d.as_str()))
-                    }
+                gaps.retain(|g| {
+                    serde_json::from_value::<Gap>(g.clone())
+                        .is_ok_and(|gap| gap_allowed(&gap, scope, &denied_nodes, &denied_repos))
                 });
             }
         }
@@ -133,12 +150,19 @@ fn target_identities(row: &Value) -> BTreeSet<String> {
     ids
 }
 
+fn is_denied_node(id: &str, denied_nodes: &BTreeSet<String>) -> bool {
+    let dec = decode_fixed(id);
+    denied_nodes
+        .iter()
+        .any(|d| d == id || decode_fixed(d) == dec)
+}
+
 pub fn node_allowed(node: &str, scope: &AuthorizedScope, denied_nodes: &BTreeSet<String>) -> bool {
     use crate::model::NodeId;
     if scope.is_unrestricted() {
         return true;
     }
-    if denied_nodes.contains(node) {
+    if is_denied_node(node, denied_nodes) {
         return false;
     }
     match NodeId::parse(node) {
@@ -156,10 +180,43 @@ pub fn node_allowed(node: &str, scope: &AuthorizedScope, denied_nodes: &BTreeSet
         }),
         NodeId::Contract {
             provider_service, ..
-        } => !denied_nodes.contains(&provider_service),
-        NodeId::Package(p) | NodeId::Service(p) => !denied_nodes.contains(&p),
+        } => {
+            let Some(rest) = provider_service.strip_prefix("service:") else {
+                return false;
+            };
+            let parts: Vec<&str> = rest.split('/').collect();
+            parts.len() == 3
+                && parts.iter().all(|p| !p.is_empty())
+                && node_allowed(&provider_service, scope, denied_nodes)
+        }
+        NodeId::Package(p) | NodeId::Service(p) => !is_denied_node(&p, denied_nodes),
         NodeId::Scip(_) | NodeId::Advisory(_) | NodeId::Other(_) => true,
     }
+}
+
+fn detail_tokens_allowed(
+    text: &str,
+    scope: &AuthorizedScope,
+    denied_nodes: &BTreeSet<String>,
+) -> bool {
+    let is_end = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>' | '{' | '}' | '"' | '\'' | '=' | '`'
+            )
+    };
+    for prefix in ["service:", "repo:", "file:", "pkg:", "contract:"] {
+        for (idx, _) in text.match_indices(prefix) {
+            let tail = &text[idx..];
+            let end = tail.find(is_end).unwrap_or(tail.len());
+            let tok = &tail[..end];
+            if !node_allowed(tok, scope, denied_nodes) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn gap_allowed(
@@ -171,24 +228,23 @@ fn gap_allowed(
     if scope.is_unrestricted() {
         return true;
     }
-    if denied_repos.contains(&gap.target) || !node_allowed(&gap.target, scope, denied_nodes) {
-        return false;
-    }
-    if denied_nodes
+    let target_dec = decode_fixed(&gap.target);
+    if denied_repos
         .iter()
-        .chain(denied_repos.iter())
-        .any(|d| !d.is_empty() && gap.detail.contains(d.as_str()))
+        .any(|r| r == &gap.target || decode_fixed(r) == target_dec)
+        || !node_allowed(&gap.target, scope, denied_nodes)
+        || !node_allowed(&target_dec, scope, denied_nodes)
     {
         return false;
     }
-    gap.detail
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '"' | '\''))
-        .filter(|tok| {
-            ["service:", "repo:", "file:", "pkg:", "contract:"]
-                .iter()
-                .any(|p| tok.starts_with(p))
-        })
-        .all(|tok| node_allowed(tok, scope, denied_nodes))
+    let detail_dec = decode_fixed(&gap.detail);
+    if denied_nodes.iter().chain(denied_repos.iter()).any(|d| {
+        !d.is_empty() && (gap.detail.contains(d.as_str()) || detail_dec.contains(&decode_fixed(d)))
+    }) {
+        return false;
+    }
+    detail_tokens_allowed(&gap.detail, scope, denied_nodes)
+        && detail_tokens_allowed(&detail_dec, scope, denied_nodes)
 }
 
 fn edge_allowed(edge: &Edge, scope: &AuthorizedScope, denied_nodes: &BTreeSet<String>) -> bool {
@@ -241,14 +297,15 @@ impl<'a> Investigation<'a> {
             .cloned()
             .unwrap_or_default();
         let (denied_nodes, denied_repos) = denied_from_targets(&raw_targets, scope);
+        let mut kept = Vec::new();
         let mut rows = BTreeMap::new();
         for r in raw_targets {
-            let is_evidence = r.get("status").and_then(Value::as_str) == Some("evidence");
             let repo_name = r.get("repo").and_then(Value::as_str).unwrap_or("");
-            if scope.is_unrestricted() || is_evidence || scope.allows_repo(repo_name) {
+            if scope.is_unrestricted() || is_evidence_row(&r) || scope.allows_repo(repo_name) {
                 if let Some(bid) = r.get("batch").and_then(Value::as_str) {
-                    rows.insert(bid.to_string(), r);
+                    rows.insert(bid.to_string(), r.clone());
                 }
+                kept.push(r);
             }
         }
         let mut repos: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -257,8 +314,11 @@ impl<'a> Investigation<'a> {
         let mut owners: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut gaps = BTreeSet::new();
 
-        for (bid, r) in &rows {
-            batches.push(bid.clone());
+        for r in &kept {
+            let bid_opt = r.get("batch").and_then(Value::as_str);
+            if let Some(bid) = bid_opt {
+                batches.push(bid.to_string());
+            }
             for g in r
                 .get("gaps")
                 .and_then(Value::as_array)
@@ -271,20 +331,23 @@ impl<'a> Investigation<'a> {
                     }
                 }
             }
-            if r.get("status").and_then(Value::as_str) == Some("evidence") {
+            if is_evidence_row(r) {
                 continue;
             }
             let rname = r.get("repo").and_then(Value::as_str).unwrap_or("");
             repos.entry(repo_id(rname)?).or_default().push(r.clone());
-            owners.insert(
-                rname.to_string(),
-                r.get("commit").and_then(Value::as_str).map(String::from),
-            );
+            if let Some(commit) = r.get("commit").and_then(Value::as_str) {
+                owners.insert(rname.to_string(), Some(commit.to_string()));
+            } else {
+                owners.entry(rname.to_string()).or_insert(None);
+            }
             if r.get("status").and_then(Value::as_str) == Some("indexed") {
-                scip_batches.push(bid.clone());
+                if let Some(bid) = bid_opt {
+                    scip_batches.push(bid.to_string());
+                }
             }
         }
-        for r in rows.values() {
+        for r in &kept {
             let src_repo = r.get("repo").and_then(Value::as_str).unwrap_or("");
             if let Some(pins) = r.get("pins").and_then(Value::as_object) {
                 for (provider, sha_val) in pins {
@@ -339,14 +402,30 @@ impl<'a> Investigation<'a> {
         let mut sorted_nodes = nodes.to_vec();
         sorted_nodes.sort();
         let target_batches = bids.unwrap_or(&self.batches);
-        let mut rows = self
-            .store
-            .lookup(target_batches, &sorted_nodes, reverse, kinds, n + 1)?;
-        if rows.len() > n {
-            self.truncated = true;
-            rows.truncate(n);
+        const MAX_FETCH: usize = 1_000_000;
+        let mut fetch = (n.saturating_add(1)).min(MAX_FETCH);
+        loop {
+            let raw = self
+                .store
+                .lookup(target_batches, &sorted_nodes, reverse, kinds, fetch)?;
+            let exhausted = raw.len() < fetch;
+            let mut allowed: Vec<(String, Edge)> = raw
+                .into_iter()
+                .filter(|(_, e)| edge_allowed(e, self.scope, &self.denied_nodes))
+                .collect();
+            if allowed.len() > n {
+                self.truncated = true;
+                allowed.truncate(n);
+                return Ok(allowed);
+            }
+            if exhausted || fetch >= MAX_FETCH {
+                if !exhausted {
+                    self.truncated = true;
+                }
+                return Ok(allowed);
+            }
+            fetch = fetch.saturating_mul(4).min(MAX_FETCH);
         }
-        Ok(rows)
     }
 
     /// Roaring-bitmap-accelerated lookup for inbound `references` edges to `symbol`,
@@ -607,6 +686,31 @@ impl<'a> Investigation<'a> {
         Ok(pairs.into_values().collect())
     }
 
+    fn has_allowed_edge(&mut self, node: &str, reverse: bool) -> Result<bool> {
+        const MAX_FETCH: usize = 1_000_000;
+        let target = vec![node.to_string()];
+        let mut fetch = 64usize;
+        loop {
+            let raw = self
+                .store
+                .lookup(&self.batches, &target, reverse, None, fetch)?;
+            let exhausted = raw.len() < fetch;
+            if raw
+                .into_iter()
+                .any(|(_, e)| edge_allowed(&e, self.scope, &self.denied_nodes))
+            {
+                return Ok(true);
+            }
+            if exhausted || fetch >= MAX_FETCH {
+                if !exhausted {
+                    self.truncated = true;
+                }
+                return Ok(false);
+            }
+            fetch = fetch.saturating_mul(4).min(MAX_FETCH);
+        }
+    }
+
     pub fn exists(&mut self, n: &str) -> Result<bool> {
         if !node_allowed(n, self.scope, &self.denied_nodes) {
             self.gaps
@@ -624,18 +728,7 @@ impl<'a> Investigation<'a> {
                 .iter()
                 .any(|r| r.get("status").and_then(Value::as_str) == Some("indexed")));
         }
-        let target = vec![n.to_string()];
-        let out_hit = self
-            .store
-            .lookup(&self.batches, &target, false, None, self.max_scan + 1)?
-            .into_iter()
-            .any(|(_, e)| edge_allowed(&e, self.scope, &self.denied_nodes));
-        let in_hit = self
-            .store
-            .lookup(&self.batches, &target, true, None, self.max_scan + 1)?
-            .into_iter()
-            .any(|(_, e)| edge_allowed(&e, self.scope, &self.denied_nodes));
-        if out_hit || in_hit {
+        if self.has_allowed_edge(n, false)? || self.has_allowed_edge(n, true)? {
             return Ok(true);
         }
         self.gaps

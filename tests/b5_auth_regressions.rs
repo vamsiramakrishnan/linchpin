@@ -1,9 +1,12 @@
 use linchpin::auth::AuthorizedScope;
-use linchpin::engine::{filter_view_for_scope, Investigation};
-use linchpin::model::{Batch, Edge, Gap};
+use linchpin::engine::{filter_view_for_scope, query, Investigation, QueryRequest};
+use linchpin::model::{Batch, Edge, Gap, Operation};
+use linchpin::primitives::{capsule, CapsuleOptions};
+use linchpin::search::run_search;
 use linchpin::store::{SQLiteStore, Store};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use tempfile::TempDir;
 
 fn bob_scope() -> AuthorizedScope {
     AuthorizedScope::from_repos(BTreeSet::from(["demo/pricing".to_string()]))
@@ -300,4 +303,492 @@ fn runtime_deployment_mismatch_ignores_denied_service_edges() {
         "denied service edge caused DEPLOYMENT_MISMATCH oracle: {:?}",
         inv.gaps
     );
+}
+
+#[test]
+fn b5_blocks_percent_encoded_raw_at_unencoded_contract_and_delimiter_leaks() {
+    let view = json!({
+        "targets": [
+            {
+                "repo": "demo/pricing",
+                "target": "pricing/lib",
+                "batch": "b-pricing",
+                "status": "indexed",
+                "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "service": {"service.namespace": "ns", "service.name": "pricing", "deployment.environment.name": "prod"},
+                "files": {},
+                "gaps": []
+            },
+            {
+                "repo": "demo/shop",
+                "target": "shop/app",
+                "batch": "b-shop",
+                "status": "indexed",
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "service": {"service.namespace": "ns", "service.name": "shop", "deployment.environment.name": "prod"},
+                "files": {},
+                "gaps": []
+            },
+            {
+                "repo": "@org/secret",
+                "target": "org/secret",
+                "batch": "b-org",
+                "status": "indexed",
+                "commit": "cccccccccccccccccccccccccccccccccccccccc",
+                "files": {},
+                "gaps": []
+            },
+            {
+                "repo": "demo/at-shop",
+                "target": "at-shop/app",
+                "batch": "b-at-shop",
+                "status": "indexed",
+                "commit": "dddddddddddddddddddddddddddddddddddddddd",
+                "service": {"service.namespace": "ns", "service.name": "@shop", "deployment.environment.name": "prod"},
+                "files": {},
+                "gaps": []
+            },
+            {
+                "repo": "@runtime",
+                "target": "rt",
+                "batch": "b-rt",
+                "status": "evidence",
+                "gaps": [
+                    {"code": "UNVERIFIED_BINDING", "target": "demo%2Fshop", "detail": "encoded target"},
+                    {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "blocked by demo%2Fshop"},
+                    {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "blocked by %40org/secret"},
+                    {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "blocked by @org%2Fsecret"},
+                    {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "see [repo:unlisted/secret]"},
+                    {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "ref=repo:unlisted/secret"},
+                    {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "at:file:unlisted/secret/a.ts"},
+                    {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "span<repo:unlisted/secret>"},
+                    {"code": "UNVERIFIED_BINDING", "target": "service:prod/ns/%73hop", "detail": "pct svc"},
+                    {"code": "UNVERIFIED_BINDING", "target": "service:prod/ns/@shop", "detail": "raw @ svc"},
+                    {"code": "UNVERIFIED_BINDING", "target": "contract:service:prod/ns/shop/GetPrice", "detail": "unencoded contract"},
+                    {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "allowed control gap"}
+                ]
+            }
+        ]
+    });
+
+    // Note: `@org/secret` starts with `@` so mark it as a real non-evidence repo check using a regular name too.
+    let scope = bob_scope();
+    let filtered = filter_view_for_scope(view.clone(), &scope);
+    let rt = filtered["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["repo"] == "@runtime")
+        .unwrap();
+    let gaps = rt["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1, "leaked gaps in filtered view: {gaps:?}");
+    assert_eq!(gaps[0]["detail"], "allowed control gap");
+
+    // Also verify query & capsule blind_spots against a DB containing %73hop, @shop, and unencoded contract edges.
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("f1.sqlite");
+    let store = SQLiteStore::open(db.to_str().unwrap()).unwrap();
+    let mut manifest = view;
+    manifest["targets"][2]["repo"] = json!("org/secret");
+    // Ensure @org/secret gap still tests encoded non-`@` repo name via repo:org/secret denial.
+    manifest["targets"][4]["gaps"] = json!([
+        {"code": "UNVERIFIED_BINDING", "target": "demo%2Fshop", "detail": "encoded target"},
+        {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "blocked by demo%2Fshop"},
+        {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "blocked by org%2Fsecret"},
+        {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "see [repo:unlisted/secret]"},
+        {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "ref=repo:unlisted/secret"},
+        {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "at:file:unlisted/secret/a.ts"},
+        {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "span<repo:unlisted/secret>"},
+        {"code": "UNVERIFIED_BINDING", "target": "service:prod/ns/%73hop", "detail": "pct svc"},
+        {"code": "UNVERIFIED_BINDING", "target": "service:prod/ns/@shop", "detail": "raw @ svc"},
+        {"code": "UNVERIFIED_BINDING", "target": "contract:service:prod/ns/shop/GetPrice", "detail": "unencoded contract"},
+        {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "allowed control gap"}
+    ]);
+    let batches = BTreeMap::from([
+        ("b-pricing".to_string(), Batch::default()),
+        ("b-shop".to_string(), Batch::default()),
+        ("b-org".to_string(), Batch::default()),
+        ("b-at-shop".to_string(), Batch::default()),
+        (
+            "b-rt".to_string(),
+            Batch {
+                edges: vec![
+                    Edge::new(
+                        "service:prod/ns/%73hop",
+                        "observed_rpc",
+                        "service:prod/ns/pricing",
+                        json!({}),
+                    ),
+                    Edge::new(
+                        "service:prod/ns/@shop",
+                        "observed_rpc",
+                        "service:prod/ns/pricing",
+                        json!({}),
+                    ),
+                ],
+                gaps: vec![],
+            },
+        ),
+    ]);
+    store.publish("v1", &manifest, &batches).unwrap();
+    // Insert unencoded malformed contract edge directly as in the auditor's repro.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO facts (batch, src, kind, dst, proof) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            "b-rt",
+            "contract:service:prod/ns/shop/GetPrice",
+            "implemented_by",
+            "service:prod/ns/pricing",
+            "{}"
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let q = query(
+        &store,
+        &QueryRequest {
+            view: "v1",
+            op: Operation::Reverse,
+            node: "service:prod/ns/pricing",
+            to: None,
+            depth: 2,
+            limit: 50,
+            kinds: None,
+        },
+        &scope,
+    )
+    .unwrap();
+    let qt = q.to_string();
+    for forbidden in [
+        "demo%2Fshop",
+        "org%2Fsecret",
+        "unlisted/secret",
+        "%73hop",
+        "service:prod/ns/@shop",
+        "contract:service:prod/ns/shop/GetPrice",
+    ] {
+        assert!(!qt.contains(forbidden), "query leaked {forbidden}: {qt}");
+    }
+
+    let cap = capsule(
+        &store,
+        &CapsuleOptions {
+            view: "v1",
+            focus: "demo/pricing/index.ts#quote",
+            radius_hops: 2,
+            max_tokens: 3500,
+            include: None,
+            workspace_root: None,
+            presubmit_policy: None,
+        },
+        &scope,
+    )
+    .unwrap();
+    let ct = cap["blind_spots"].to_string();
+    for forbidden in [
+        "demo%2Fshop",
+        "service:prod/ns/%73hop",
+        "service:prod/ns/@shop",
+        "contract:service:prod/ns/shop/GetPrice",
+    ] {
+        assert!(
+            !ct.contains(forbidden),
+            "capsule blind_spots leaked {forbidden}: {ct}"
+        );
+    }
+}
+
+#[test]
+fn b5_filter_view_drops_malformed_gaps_scrubs_files_and_restricts_evidence_status() {
+    let view = json!({
+        "targets": [
+            pricing_row(),
+            shop_row(),
+            {
+                "repo": "demo/quoted\"repo",
+                "target": "q",
+                "batch": "b-q",
+                "status": "indexed",
+                "files": {},
+                "gaps": []
+            },
+            {
+                "repo": "demo/spoof-ev",
+                "target": "spoof",
+                "batch": "b-spoof",
+                "status": "evidence",
+                "commit": "2222222222222222222222222222222222222222",
+                "files": {"file:demo/spoof-ev/secret.ts": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                "gaps": []
+            },
+            {
+                "repo": "@supply",
+                "target": "supply/sbom",
+                "batch": "b-supply",
+                "status": "evidence",
+                "files": {
+                    "file:demo/pricing/index.ts": "1111111111111111111111111111111111111111111111111111111111111111",
+                    "file:demo/shop/secret-file.ts": "2222222222222222222222222222222222222222222222222222222222222222"
+                },
+                "gaps": [
+                    {"detail": "missing code field", "target": "demo/quoted\"repo"},
+                    {"detail": "missing code field", "target": "repo:unlisted/secret"},
+                    {"detail": "missing code field", "target": "demo%2Fshop"},
+                    {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "keep valid"}
+                ]
+            }
+        ]
+    });
+
+    let filtered = filter_view_for_scope(view, &bob_scope());
+    let serialized = filtered.to_string();
+    for forbidden in [
+        "demo/spoof-ev",
+        "secret-file.ts",
+        "unlisted/secret",
+        "demo%2Fshop",
+        "quoted",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "filtered view leaked {forbidden}: {serialized}"
+        );
+    }
+    let supply = filtered["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["repo"] == "@supply")
+        .unwrap();
+    assert!(supply["files"]
+        .as_object()
+        .unwrap()
+        .contains_key("file:demo/pricing/index.ts"));
+    let gaps = supply["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0]["detail"], "keep valid");
+}
+
+#[test]
+fn b5_walk_and_runtime_runs_do_not_leak_truncation_from_denied_edges() {
+    let store = SQLiteStore::open_memory().unwrap();
+    let manifest = json!({
+        "targets": [
+            pricing_row(),
+            shop_row(),
+            {
+                "repo": "@supply",
+                "target": "supply/sbom",
+                "batch": "b-supply",
+                "status": "evidence",
+                "gaps": []
+            },
+            {
+                "repo": "@runtime",
+                "target": "rt",
+                "batch": "b-rt",
+                "status": "evidence",
+                "gaps": []
+            }
+        ]
+    });
+    let mut supply_edges = vec![Edge::new(
+        "pkg:npm/@demo/shop@1.0.0",
+        "depends_on",
+        "pkg:npm/shared@1.0.0",
+        json!({}),
+    )];
+    supply_edges.push(Edge::new(
+        "pkg:npm/@demo/pricing@1.0.0",
+        "depends_on",
+        "pkg:npm/shared@1.0.0",
+        json!({}),
+    ));
+    let mut rt_edges = vec![Edge::new(
+        "service:prod/pricing/api",
+        "runs",
+        "pkg:npm/@demo/pricing@1.0.0",
+        json!({"version": "v1"}),
+    )];
+    for i in 0..1001 {
+        rt_edges.push(Edge::new(
+            "service:prod/shop/api",
+            "observed_rpc",
+            "service:prod/pricing/api",
+            json!({"seq": i, "provider_version": "v1"}),
+        ));
+    }
+    let batches = BTreeMap::from([
+        ("b-pricing".to_string(), Batch::default()),
+        ("b-shop".to_string(), Batch::default()),
+        (
+            "b-supply".to_string(),
+            Batch {
+                edges: supply_edges,
+                gaps: vec![],
+            },
+        ),
+        (
+            "b-rt".to_string(),
+            Batch {
+                edges: rt_edges,
+                gaps: vec![],
+            },
+        ),
+    ]);
+    store.publish("v1", &manifest, &batches).unwrap();
+
+    let scope = bob_scope();
+    let walk_res = query(
+        &store,
+        &QueryRequest {
+            view: "v1",
+            op: Operation::Reverse,
+            node: "pkg:npm/shared@1.0.0",
+            to: None,
+            depth: 1,
+            limit: 1,
+            kinds: Some(&["depends_on"]),
+        },
+        &scope,
+    )
+    .unwrap();
+    assert_eq!(walk_res["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        walk_res["truncated"], false,
+        "walk leaked truncation: {walk_res}"
+    );
+    assert_eq!(walk_res["coverage"], "indexed_scope", "{walk_res}");
+
+    let rt_res = query(
+        &store,
+        &QueryRequest {
+            view: "v1",
+            op: Operation::Direct,
+            node: "service:prod/pricing/api",
+            to: None,
+            depth: 1,
+            limit: 5,
+            kinds: Some(&["runs"]),
+        },
+        &scope,
+    )
+    .unwrap();
+    assert_eq!(rt_res["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rt_res["truncated"], false,
+        "runtime runs leaked truncation: {rt_res}"
+    );
+    assert_eq!(rt_res["coverage"], "indexed_scope", "{rt_res}");
+}
+
+#[test]
+fn b5_exists_finds_allowed_edge_behind_1001_denied_edges() {
+    let store = SQLiteStore::open_memory().unwrap();
+    let manifest = json!({
+        "targets": [
+            pricing_row(),
+            shop_row(),
+            {
+                "repo": "@supply",
+                "target": "supply/sbom",
+                "batch": "b-supply",
+                "status": "evidence",
+                "gaps": []
+            }
+        ]
+    });
+    let mut edges = Vec::new();
+    for i in 0..1001 {
+        edges.push(Edge::new(
+            "pkg:npm/@demo/shop@1.0.0",
+            "depends_on",
+            "pkg:npm/shared@1.0.0",
+            json!({"seq": i}),
+        ));
+    }
+    edges.push(Edge::new(
+        "pkg:npm/z-allowed@1.0.0",
+        "depends_on",
+        "pkg:npm/shared@1.0.0",
+        json!({}),
+    ));
+    let batches = BTreeMap::from([
+        ("b-pricing".to_string(), Batch::default()),
+        ("b-shop".to_string(), Batch::default()),
+        (
+            "b-supply".to_string(),
+            Batch {
+                edges,
+                gaps: vec![],
+            },
+        ),
+    ]);
+    store.publish("v1", &manifest, &batches).unwrap();
+
+    let scope = bob_scope();
+    let mut inv = Investigation::open(&store, "v1", 1, &scope).unwrap();
+    assert!(
+        inv.exists("pkg:npm/shared@1.0.0").unwrap(),
+        "exists() hid allowed edge behind 1001 denied edges"
+    );
+    assert!(!inv.truncated);
+}
+
+#[test]
+fn b2_batchless_unindexed_target_gaps_are_not_swallowed() {
+    let store = SQLiteStore::open_memory().unwrap();
+    let manifest = json!({
+        "targets": [
+            pricing_row(),
+            {
+                "repo": "demo/pricing",
+                "target": "missing-ts",
+                "status": "unindexed",
+                "gaps": [
+                    {"code": "UNINDEXED", "target": "demo/pricing", "detail": "missing batch artifact"}
+                ]
+            }
+        ]
+    });
+    let batches = BTreeMap::from([("b-pricing".to_string(), Batch::default())]);
+    store.publish("v1", &manifest, &batches).unwrap();
+
+    let scope = AuthorizedScope::unrestricted_local();
+    let q = query(
+        &store,
+        &QueryRequest {
+            view: "v1",
+            op: Operation::Direct,
+            node: "repo:demo/pricing",
+            to: None,
+            depth: 1,
+            limit: 50,
+            kinds: None,
+        },
+        &scope,
+    )
+    .unwrap();
+    assert_eq!(
+        q["coverage"], "partial",
+        "query swallowed batchless gap: {q}"
+    );
+    assert!(q["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["code"] == "UNINDEXED" && g["detail"] == "missing batch artifact"));
+
+    let s = run_search(&store, "v1", "quote", None, 20, &scope).unwrap();
+    assert_eq!(
+        s["coverage"], "partial",
+        "search swallowed batchless gap: {s}"
+    );
+    assert!(s["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["code"] == "UNINDEXED" && g["detail"] == "missing batch artifact"));
 }
