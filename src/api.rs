@@ -335,7 +335,7 @@ fn apply_pagination(
             "cursor pagination requires an active GrantPolicy".to_string(),
         ));
     };
-    let (epoch, secret) = pol.epoch_and_secret();
+    let (epoch, secret) = pol.try_epoch_and_secret()?;
     if principal.epoch != epoch {
         return Err(LinchpinError::Forbidden(
             "principal authorization epoch is stale".to_string(),

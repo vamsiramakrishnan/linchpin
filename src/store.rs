@@ -565,15 +565,25 @@ impl Store for SQLiteStore {
         let all_ids: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?;
-        {
-            let postings = self.postings.read().unwrap_or_else(|e| e.into_inner());
+        if let Ok(postings) = self.postings.read() {
             if all_ids.iter().all(|b| postings.loaded_batches.contains(b)) {
                 return Ok(postings.intersect(selected_batches, symbol));
             }
         }
-        let mut postings = self.postings.write().unwrap_or_else(|e| e.into_inner());
+        let (mut postings, was_poisoned) = match self.postings.write() {
+            Ok(g) => (g, false),
+            Err(poisoned) => (poisoned.into_inner(), true),
+        };
+        if was_poisoned {
+            *postings = RoaringPostings::default();
+        }
         postings.sync(&conn)?;
-        Ok(postings.intersect(selected_batches, symbol))
+        let out = postings.intersect(selected_batches, symbol);
+        drop(postings);
+        if was_poisoned {
+            self.postings.clear_poison();
+        }
+        Ok(out)
     }
 }
 
@@ -646,7 +656,10 @@ impl ArtifactStore {
     }
 
     fn read_batch(&self, bid: &str) -> Result<Batch> {
-        let mut mat = self.materialized.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mat = self
+            .materialized
+            .lock()
+            .map_err(|_| LinchpinError::Storage("artifact store lock poisoned".to_string()))?;
         if let Some(b) = mat.get(bid) {
             return Ok(b.clone());
         }
@@ -660,7 +673,7 @@ impl ArtifactStore {
         };
         self.gaps
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .map_err(|_| LinchpinError::Storage("artifact store lock poisoned".to_string()))?
             .extend(batch.gaps.iter().cloned());
         mat.insert(bid.to_string(), batch.clone());
         Ok(batch)
@@ -770,16 +783,22 @@ impl Store for ArtifactStore {
     }
 
     fn extra_gaps(&self) -> Vec<Gap> {
-        self.gaps
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect()
+        match self.gaps.lock() {
+            Ok(gaps) => gaps.iter().cloned().collect(),
+            Err(poisoned) => {
+                let mut out: Vec<Gap> = poisoned.into_inner().iter().cloned().collect();
+                out.push(Gap::new(
+                    "INTERNAL_LOCK_POISONED",
+                    &self.name,
+                    "artifact store gap tracker lock poisoned",
+                ));
+                out
+            }
+        }
     }
 
     fn execution_stats(&self) -> Option<Value> {
-        let mat = self.materialized.lock().unwrap_or_else(|e| e.into_inner());
+        let mat = self.materialized.lock().ok()?;
         let decoded: Vec<Value> = self
             .info
             .iter()
@@ -791,5 +810,79 @@ impl Store for ArtifactStore {
             .map(|r| json!([r["repo"], r["target"]]))
             .collect();
         Some(json!({"decoded_targets": decoded, "durable_graph": false}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_sqlite_postings_rebuilds_from_sqlite_and_clears_poison() {
+        let store = SQLiteStore::open_memory().unwrap();
+        let sym = "scip:test pkg 1.0 a().";
+        let batch = Batch {
+            edges: vec![Edge::new(
+                "file:demo/a/index.ts",
+                "references",
+                sym,
+                json!({}),
+            )],
+            gaps: vec![],
+        };
+        let manifest = json!({"targets": [{"batch": "b1", "repo": "demo/a", "target": "ts"}]});
+        store
+            .publish(
+                "v1",
+                &manifest,
+                &BTreeMap::from([("b1".to_string(), batch)]),
+            )
+            .unwrap();
+
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut g = store.postings.write().unwrap();
+                // Insert bogus loaded batch entry without populating postings to simulate torn state.
+                g.loaded_batches.insert("b1".to_string());
+                panic!("intentional postings poison");
+            })
+            .join()
+        });
+        assert!(store.postings.is_poisoned());
+
+        let got = store
+            .candidate_ref_batches(&["b1".to_string()], sym)
+            .unwrap();
+        assert_eq!(got, vec!["b1".to_string()]);
+        assert!(!store.postings.is_poisoned());
+    }
+
+    #[test]
+    fn poisoned_artifact_store_locks_fail_closed_and_emit_gap() {
+        let store = ArtifactStore::open(Path::new("examples/demo.json")).unwrap();
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = store.materialized.lock().unwrap();
+                panic!("poison materialized");
+            })
+            .join()
+        });
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = store.gaps.lock().unwrap();
+                panic!("poison gaps");
+            })
+            .join()
+        });
+        assert!(matches!(
+            store.read_batch("b-missing"),
+            Err(LinchpinError::Storage(_))
+        ));
+        assert!(store.execution_stats().is_none());
+        let gaps = store.extra_gaps();
+        assert!(
+            gaps.iter().any(|g| g.code == "INTERNAL_LOCK_POISONED"),
+            "expected INTERNAL_LOCK_POISONED gap, got {gaps:?}"
+        );
     }
 }

@@ -168,21 +168,37 @@ impl GrantPolicy {
         self.epoch_and_secret().1
     }
 
+    pub fn try_epoch_and_secret(&self) -> Result<(String, Vec<u8>)> {
+        let g = self.inner.read().map_err(|_| {
+            LinchpinError::Storage("authorization policy lock poisoned".to_string())
+        })?;
+        Ok((g.epoch.clone(), g.hmac_secret.clone()))
+    }
+
     pub fn epoch_and_secret(&self) -> (String, Vec<u8>) {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        (g.epoch.clone(), g.hmac_secret.clone())
+        match self.inner.read() {
+            Ok(g) => (g.epoch.clone(), g.hmac_secret.clone()),
+            Err(_) => (String::new(), Vec::new()),
+        }
     }
 
     pub fn lanes(&self) -> BTreeMap<String, usize> {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .lanes
-            .clone()
+        match self.inner.read() {
+            Ok(g) => g.lanes.clone(),
+            Err(_) => BTreeMap::new(),
+        }
     }
 
     pub fn authorize(&self, user: &str, workload: &str, lane: &str) -> Principal {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Ok(guard) = self.inner.read() else {
+            return Principal {
+                user: user.to_string(),
+                workload: workload.to_string(),
+                lane: "unknown".to_string(),
+                epoch: "\0poisoned".to_string(),
+                allowed_repos: BTreeSet::new(),
+            };
+        };
         let allowed_repos = match (guard.users.get(user), guard.workloads.get(workload)) {
             (Some(u), Some(w)) => u.intersection(w).cloned().collect(),
             _ => BTreeSet::new(), // Fail closed.
@@ -211,14 +227,17 @@ impl GrantPolicy {
         if ep.is_empty() {
             return Err(LinchpinError::Usage("epoch must be non-empty".to_string()));
         }
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        guard.epoch = ep;
-        if let Some(u) = users {
-            guard.users = u;
-        }
-        if let Some(w) = workloads {
-            guard.workloads = w;
-        }
+        let mut guard = self.inner.write().map_err(|_| {
+            LinchpinError::Storage("authorization policy lock poisoned".to_string())
+        })?;
+        let next = PolicyInner {
+            epoch: ep,
+            hmac_secret: guard.hmac_secret.clone(),
+            users: users.unwrap_or_else(|| guard.users.clone()),
+            workloads: workloads.unwrap_or_else(|| guard.workloads.clone()),
+            lanes: guard.lanes.clone(),
+        };
+        *guard = next;
         Ok(())
     }
 }
@@ -445,5 +464,38 @@ mod tests {
             fq.lane_names(),
             BTreeSet::from(["agent".to_string(), "ci".to_string(), "human".to_string()])
         );
+    }
+
+    #[test]
+    fn poisoned_grant_policy_fails_closed() {
+        let policy = GrantPolicy::new(
+            "ep-1",
+            b"secret".to_vec(),
+            BTreeMap::from([(
+                "alice".to_string(),
+                BTreeSet::from(["demo/pricing".to_string()]),
+            )]),
+            BTreeMap::from([(
+                "bot".to_string(),
+                BTreeSet::from(["demo/pricing".to_string()]),
+            )]),
+            None,
+        )
+        .unwrap();
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = policy.inner.write().unwrap();
+                panic!("intentional poison");
+            })
+            .join()
+        });
+        assert!(policy.inner.is_poisoned());
+        let principal = policy.authorize("alice", "bot", "human");
+        assert!(principal.allowed_repos.is_empty());
+        assert_eq!(principal.lane, "unknown");
+        assert!(policy.lanes().is_empty());
+        assert!(policy.try_epoch_and_secret().is_err());
+        assert!(policy.rotate_epoch("ep-2", None, None).is_err());
+        assert_ne!(principal.epoch, policy.epoch_and_secret().0);
     }
 }
