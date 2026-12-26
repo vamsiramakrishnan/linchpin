@@ -9,13 +9,16 @@ use linchpin::engine::{diff, open_store, query, QueryRequest};
 use linchpin::ingestion::ingest;
 use linchpin::mcp::run_stdio_mcp;
 use linchpin::model::{env_get, LinchpinError, Operation, Result};
+use linchpin::oracle::{run_oracle, OracleOptions};
 use linchpin::presubmit::{run_presubmit, PresubmitRequest};
 use linchpin::primitives::{
     bisect, capsule, overlay, wave, CapsuleOptions, OverlayOptions, WaveOptions,
 };
 use linchpin::ratchet;
+use linchpin::release::{replay, verify_argo_rollout, verify_pr, VerifyPrOptions};
 use linchpin::search::{run_refs, run_search, run_zoekt_search, RefsRequest};
 use serde_json::{json, Value};
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -216,6 +219,58 @@ enum Commands {
         #[arg(long, default_value_t = 6)]
         depth: usize,
     },
+    /// Run changed-line mutation oracle (B4) in an isolated temp copy
+    Oracle {
+        #[arg(long)]
+        work_dir: PathBuf,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        base_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 16)]
+        max_mutants: usize,
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Produce a signed 3-axis VerdictEnvelope (B3) for a PR
+    VerifyPr {
+        base: String,
+        head: String,
+        repo: String,
+        #[arg(long, default_value = "presubmit.toml")]
+        policy: PathBuf,
+        #[arg(long, default_value = "quality.toml")]
+        plan: PathBuf,
+        #[arg(long)]
+        run: bool,
+        #[arg(long)]
+        receipts_dir: Option<PathBuf>,
+    },
+    /// Deterministically replay a signed VerdictEnvelope receipt
+    Replay {
+        receipt_id: String,
+        #[arg(long)]
+        receipts_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_run: bool,
+    },
+    /// Validate a single-source Argo CD Application rollout and optional B8 envelope
+    VerifyRollout {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        image: String,
+        #[arg(long)]
+        envelope: Option<PathBuf>,
+        #[arg(long)]
+        app_file: Option<PathBuf>,
+    },
     /// Serve the stateless read-only HTTP API
     Serve {
         #[arg(long, default_value_t = 8765)]
@@ -256,11 +311,14 @@ fn brief_diff(result: &Value) -> Value {
     })
 }
 
-async fn run_command(cmd: Commands) -> Result<(Value, bool, bool)> {
+async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
     let scope = AuthorizedScope::unrestricted_local();
     let mut strict = false;
     let mut is_check = false;
     let mut is_presubmit = false;
+    let mut is_oracle = false;
+    let mut is_verify_pr = false;
+    let mut is_replay = false;
     let value = match cmd {
         Commands::Search {
             text,
@@ -495,10 +553,150 @@ async fn run_command(cmd: Commands) -> Result<(Value, bool, bool)> {
                 &scope,
             )?
         }
+        Commands::Oracle {
+            work_dir,
+            target,
+            base_file,
+            max_mutants,
+            timeout,
+            cmd,
+        } => {
+            is_oracle = true;
+            run_oracle(&OracleOptions {
+                work_dir: &work_dir,
+                target_rel: &target,
+                cmd: &cmd,
+                base_file: base_file.as_deref(),
+                explicit_lines: None,
+                max_mutants,
+                timeout_secs: timeout,
+            })?
+        }
+        Commands::VerifyPr {
+            base,
+            head,
+            repo,
+            policy,
+            plan,
+            run,
+            receipts_dir,
+        } => {
+            is_verify_pr = true;
+            let store = open_store()?;
+            verify_pr(
+                store.as_ref(),
+                &VerifyPrOptions {
+                    base: &base,
+                    head: &head,
+                    repo: &repo,
+                    policy_path: &policy,
+                    plan_path: &plan,
+                    execute: run,
+                    oracle_result: None,
+                    fresh_reviewers: None,
+                    receipts_dir: receipts_dir.as_deref(),
+                    secret: None,
+                },
+                &scope,
+            )?
+        }
+        Commands::Replay {
+            receipt_id,
+            receipts_dir,
+            no_run,
+        } => {
+            is_replay = true;
+            let store = open_store()?;
+            replay(
+                store.as_ref(),
+                &receipt_id,
+                receipts_dir.as_deref(),
+                !no_run,
+                None,
+                &scope,
+            )?
+        }
+        Commands::VerifyRollout {
+            project,
+            name,
+            revision,
+            image,
+            envelope,
+            app_file,
+        } => {
+            let app_raw = match app_file {
+                Some(path) => std::fs::read_to_string(path)?,
+                None => {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                }
+            };
+            let app: Value = serde_json::from_str(&app_raw)
+                .map_err(|e| LinchpinError::Usage(format!("invalid Argo Application JSON: {e}")))?;
+            let env_doc = match envelope {
+                Some(path) => Some(
+                    serde_json::from_str::<Value>(&std::fs::read_to_string(path)?).map_err(
+                        |e| LinchpinError::Usage(format!("invalid VerdictEnvelope JSON: {e}")),
+                    )?,
+                ),
+                None => None,
+            };
+            verify_argo_rollout(
+                &app,
+                &project,
+                &name,
+                &revision,
+                &image,
+                env_doc.as_ref(),
+                None,
+            )?
+        }
         Commands::Serve { .. } | Commands::Mcp => unreachable!("handled directly"),
     };
-    let _ = (is_check, is_presubmit);
-    Ok((value, strict, is_presubmit || is_check))
+    let code = if is_oracle {
+        if value.get("status").and_then(Value::as_str) == Some("pass") {
+            0
+        } else {
+            1
+        }
+    } else if is_verify_pr {
+        if value
+            .pointer("/axes/execution/status")
+            .and_then(Value::as_str)
+            == Some("FAIL")
+        {
+            1
+        } else if value
+            .pointer("/axes/epistemic_coverage/status")
+            .and_then(Value::as_str)
+            != Some("COMPLETE")
+        {
+            3
+        } else {
+            0
+        }
+    } else if is_replay {
+        if value.get("isomorphic").and_then(Value::as_bool) != Some(true)
+            || value
+                .pointer("/replayed/run_status")
+                .and_then(Value::as_str)
+                == Some("fail")
+        {
+            1
+        } else if value
+            .pointer("/replayed/fallback_reasons")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            3
+        } else {
+            0
+        }
+    } else {
+        exit_status(&value, strict, is_check, is_presubmit)
+    };
+    Ok((value, code))
 }
 
 fn exit_status(val: &Value, strict: bool, check: bool, presubmit: bool) -> u8 {
@@ -588,23 +786,19 @@ async fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        other => {
-            let is_check = matches!(&other, Commands::Check { .. });
-            let is_presubmit = matches!(&other, Commands::Presubmit { .. });
-            match run_command(other).await {
-                Ok((val, strict, _)) => {
-                    println!("{}", serde_json::to_string(&val).unwrap_or_default());
-                    ExitCode::from(exit_status(&val, strict, is_check, is_presubmit))
-                }
-                Err(err) => {
-                    let code = match err {
-                        LinchpinError::Io(_) | LinchpinError::Storage(_) => 1,
-                        _ => err.exit_code(),
-                    };
-                    eprintln!("linchpin: {err}");
-                    ExitCode::from(code as u8)
-                }
+        other => match run_command(other).await {
+            Ok((val, code)) => {
+                println!("{}", serde_json::to_string(&val).unwrap_or_default());
+                ExitCode::from(code)
             }
-        }
+            Err(err) => {
+                let code = match err {
+                    LinchpinError::Io(_) | LinchpinError::Storage(_) => 1,
+                    _ => err.exit_code(),
+                };
+                eprintln!("linchpin: {err}");
+                ExitCode::from(code as u8)
+            }
+        },
     }
 }

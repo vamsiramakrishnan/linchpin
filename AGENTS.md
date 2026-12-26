@@ -1,0 +1,19 @@
+# AGENTS.md
+
+Guidelines for agents working in this repository:
+
+- **Pure Rust**: Crate root sets `#![deny(unsafe_code)]`. Do not add `unsafe` outside the single async-signal-safe `setpgid(0, 0)` call in `src/checks.rs`.
+- **No `protoc`, no shell interpolation**: Keep protobuf decoding pure-Rust via `prost` structs matching `vendor/scip/scip.proto`. Pass command argv arrays directly via `std::process::Command::new(&argv[0])` without `sh -c`.
+- **Fixtures are immutable**: Never modify files under `examples/`. Verify with `git diff --exit-code -- examples`.
+- **Epistemic honesty (B2)**: Never swallow gaps (`PIN_MISMATCH`, `UNVERIFIED_BINDING`, `UNINDEXED`, `UNVERSIONED_SYMBOL`). Strict queries return exit `3` (CLI) / HTTP `409` (API).
+- **Zero-oracle auth (B5)**: All graph/search/capsule entrypoints must require `&AuthorizedScope` and filter `denied_nodes` before returning edges, nodes, existence booleans, or gaps.
+- **Verification before commit**:
+  ```bash
+  cargo fmt --check
+  cargo clippy --all-targets -- -D warnings
+  cargo test --all-targets
+  cargo build --release
+  bash ci/rebuild.sh
+  git diff --exit-code -- examples
+  ```
+- **Warm MCP**: Prefer `linchpin mcp` (9 read-only tools) over cold CLI spawns for iterative queries.

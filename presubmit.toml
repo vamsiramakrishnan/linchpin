@@ -1,7 +1,7 @@
-# This sample selects tests for the included Pricing and Shop fixtures only.
+# Presubmit policy mapping demo repositories to checks in quality.toml.
 mandatory = ["lint"]
-fallback = ["smells", "unit", "fuzz"]
+fallback = ["fmt", "unit"]
 
 [repos]
-"demo/pricing" = ["consumer-guard"]
+"demo/pricing" = ["unit"]
 "demo/shop" = ["rebuild"]

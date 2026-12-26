@@ -1,0 +1,15 @@
+[checks.fmt]
+argv = ["cargo", "fmt", "--check"]
+timeout = 60
+
+[checks.lint]
+argv = ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
+timeout = 300
+
+[checks.unit]
+argv = ["cargo", "test", "--all-targets"]
+timeout = 300
+
+[checks.rebuild]
+argv = ["bash", "ci/rebuild.sh"]
+timeout = 300

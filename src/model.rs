@@ -367,7 +367,11 @@ pub fn validate_sha(value: &str, allow_40: bool) -> Result<()> {
 
 /// Validates and joins a relative artifact path strictly within `root` (blocks traversal & escaping symlinks).
 pub fn safe_join(root: &std::path::Path, rel: &str) -> Result<std::path::PathBuf> {
-    if rel.is_empty() || std::path::Path::new(rel).is_absolute() || rel.contains('\\') {
+    if rel.is_empty()
+        || std::path::Path::new(rel).is_absolute()
+        || rel.contains('\\')
+        || rel.contains('\0')
+    {
         return Err(LinchpinError::Usage(format!(
             "artifact path must be relative: {rel:?}"
         )));
@@ -375,6 +379,16 @@ pub fn safe_join(root: &std::path::Path, rel: &str) -> Result<std::path::PathBuf
     let root_canon = root
         .canonicalize()
         .map_err(|e| LinchpinError::Usage(format!("invalid root {root:?}: {e}")))?;
+    for comp in std::path::Path::new(rel).components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir | std::path::Component::RootDir
+        ) {
+            return Err(LinchpinError::Usage(format!(
+                "artifact path escapes trusted root: {rel:?}"
+            )));
+        }
+    }
     let joined = root_canon.join(rel);
     if joined.exists() {
         let resolved = joined
@@ -387,16 +401,24 @@ pub fn safe_join(root: &std::path::Path, rel: &str) -> Result<std::path::PathBuf
         }
         return Ok(resolved);
     }
-    // For nonexistent files, reject `..` components explicitly.
-    for comp in std::path::Path::new(rel).components() {
-        if matches!(
-            comp,
-            std::path::Component::ParentDir | std::path::Component::RootDir
-        ) {
+    let mut ancestor = joined.as_path();
+    while !ancestor.exists() {
+        if ancestor.symlink_metadata().is_ok() {
             return Err(LinchpinError::Usage(format!(
-                "artifact path escapes trusted root: {rel:?}"
+                "artifact path traverses dangling symlink: {rel:?}"
             )));
         }
+        ancestor = ancestor.parent().ok_or_else(|| {
+            LinchpinError::Usage(format!("artifact path escapes trusted root: {rel:?}"))
+        })?;
+    }
+    let anc_canon = ancestor
+        .canonicalize()
+        .map_err(|e| LinchpinError::Usage(format!("cannot resolve {rel:?}: {e}")))?;
+    if !anc_canon.starts_with(&root_canon) {
+        return Err(LinchpinError::Usage(format!(
+            "artifact path escapes trusted root: {rel:?}"
+        )));
     }
     Ok(joined)
 }

@@ -1,0 +1,81 @@
+# Linchpin 0.3.0 (Rust)
+
+Cross-repository symbol, build-pin, and delivery verification engine with epistemic gap tracking, zero-oracle authorization, isolated mutation testing, and signed 3-axis release receipts.
+
+## Build & Verify
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo build --release
+bash ci/rebuild.sh
+```
+
+The release binary is compiled to `target/release/linchpin` with zero `protoc` dependency (pure-Rust `prost` decoders) and bundled C SQLite + Roaring bitmap postings.
+
+## Quickstart
+
+```bash
+export LINCHPIN_DB=/tmp/linchpin.sqlite
+
+# Ingest immutable fixture views
+./target/release/linchpin ingest examples/demo.json
+./target/release/linchpin ingest examples/head.json --base demo
+
+# Pin-verified symbol references (exit 0: complete, 5 exact spans)
+./target/release/linchpin refs --view demo --repo demo/shop \
+  --file checkout.ts --line 4 --column 10 --encoding utf-16 --require-complete
+
+# Cross-repo PR impact across a stale pin (exit 3: partial / PIN_MISMATCH)
+./target/release/linchpin diff demo head demo/pricing --brief --require-complete
+
+# Token-budgeted context capsule
+./target/release/linchpin capsule --view demo --focus demo/pricing/index.ts#quote
+
+# Atomic view pointer CAS & rollback
+./target/release/linchpin pointer set prod demo
+./target/release/linchpin pointer set prod head --expect demo
+./target/release/linchpin pointer rollback prod
+
+# Protected checks, presubmit, and signed 3-axis receipt / replay
+./target/release/linchpin check fmt lint unit
+./target/release/linchpin presubmit demo head demo/pricing --policy presubmit.toml --plan quality.toml --run
+./target/release/linchpin verify-pr demo demo demo/pricing --policy presubmit.toml --plan quality.toml --run
+./target/release/linchpin replay <receipt_id>
+
+# Changed-line mutation oracle (B4)
+./target/release/linchpin oracle --work-dir <dir> --target pricing/index.ts --base-file examples/pricing/index.ts -- node shop/checkout.mjs
+
+# Argo CD single-source rollout & B8 digest continuity gate
+./target/release/linchpin verify-rollout --project core --name pricing-prod --revision <40-hex-sha> --image <repo@sha256:...> --envelope <receipt.json> --app-file <argo.json>
+```
+
+## Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success (or complete `indexed_scope` when `--require-complete` is set) |
+| `1` | Execution failure, check/oracle failure, non-isomorphic replay, or I/O/storage error |
+| `2` | Invalid usage, schema/signature violation, path escape, or B8 rollout rejection |
+| `3` | Incomplete evidence (`partial`, `unindexed`, `PIN_MISMATCH`) or presubmit fallback |
+
+## Warm Stdio MCP Server
+
+Configure an MCP client to spawn `linchpin mcp` against a read-only SQLite URI (`9` read-only tools: `view`, `query`, `diff`, `search`, `refs`, `linchpin_capsule`, `linchpin_overlay`, `linchpin_wave`, `linchpin_bisect`):
+
+```json
+{
+  "mcpServers": {
+    "linchpin": {
+      "command": "/path/to/linchpin",
+      "args": ["mcp"],
+      "env": {
+        "LINCHPIN_DB": "file:/path/to/linchpin.sqlite?mode=ro"
+      }
+    }
+  }
+}
+```
+
+See [docs/designs/linchpin-0.3.0-architecture.md](docs/designs/linchpin-0.3.0-architecture.md) for invariants B1–B8 and Gates 1–4.
