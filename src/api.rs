@@ -85,6 +85,18 @@ fn json_resp(res: crate::model::Result<Value>) -> Response {
     }
 }
 
+fn strict_json_resp(res: crate::model::Result<Value>, require_complete: bool) -> Response {
+    match res {
+        Ok(v)
+            if require_complete
+                && v.get("coverage").and_then(Value::as_str) != Some("indexed_scope") =>
+        {
+            (StatusCode::CONFLICT, Json(v)).into_response()
+        }
+        other => json_resp(other),
+    }
+}
+
 fn valid_port(p: &str) -> bool {
     !p.is_empty()
         && p.bytes().all(|b| b.is_ascii_digit())
@@ -292,6 +304,8 @@ struct QueryBody {
     cursor: Option<String>,
     #[serde(default)]
     page_size: Option<usize>,
+    #[serde(default)]
+    require_complete: bool,
 }
 
 fn def_n<const N: usize>() -> usize {
@@ -397,7 +411,7 @@ async fn post_query(
         limit: body.limit,
         kinds: kind_refs.as_deref(),
     };
-    json_resp(
+    strict_json_resp(
         query(state.store.as_ref(), &req, &caller.scope).and_then(|r| {
             apply_pagination(
                 r,
@@ -409,6 +423,7 @@ async fn post_query(
                 state.policy.as_deref(),
             )
         }),
+        body.require_complete,
     )
 }
 
@@ -421,6 +436,8 @@ struct DiffBody {
     depth: usize,
     #[serde(default = "def_n::<500>")]
     limit: usize,
+    #[serde(default)]
+    require_complete: bool,
 }
 
 async fn post_diff(
@@ -428,15 +445,18 @@ async fn post_diff(
     Extension(caller): Extension<CallerContext>,
     Json(body): Json<DiffBody>,
 ) -> Response {
-    json_resp(diff(
-        state.store.as_ref(),
-        &body.view,
-        &body.head,
-        &body.repo,
-        body.depth,
-        body.limit,
-        &caller.scope,
-    ))
+    strict_json_resp(
+        diff(
+            state.store.as_ref(),
+            &body.view,
+            &body.head,
+            &body.repo,
+            body.depth,
+            body.limit,
+            &caller.scope,
+        ),
+        body.require_complete,
+    )
 }
 
 #[derive(Deserialize)]
@@ -449,6 +469,8 @@ struct SearchBody {
     zoekt: bool,
     #[serde(default = "def_n::<20>")]
     limit: usize,
+    #[serde(default)]
+    require_complete: bool,
 }
 
 async fn post_search(
@@ -476,7 +498,7 @@ async fn post_search(
             &caller.scope,
         )
     };
-    json_resp(res)
+    strict_json_resp(res, body.require_complete)
 }
 
 #[derive(Deserialize)]
@@ -508,15 +530,10 @@ async fn post_refs(
         encoding: body.encoding.as_deref(),
         limit: body.limit,
     };
-    match run_refs(state.store.as_ref(), &req, &caller.scope) {
-        Ok(v)
-            if body.require_complete
-                && v.get("coverage").and_then(Value::as_str) != Some("indexed_scope") =>
-        {
-            (StatusCode::CONFLICT, Json(v)).into_response()
-        }
-        res => json_resp(res),
-    }
+    strict_json_resp(
+        run_refs(state.store.as_ref(), &req, &caller.scope),
+        body.require_complete,
+    )
 }
 
 #[derive(Deserialize)]
@@ -529,6 +546,8 @@ struct CapsuleBody {
     max_tokens: usize,
     #[serde(default)]
     include: Option<Vec<String>>,
+    #[serde(default)]
+    require_complete: bool,
 }
 
 async fn post_capsule(
@@ -545,11 +564,10 @@ async fn post_capsule(
         workspace_root: None,
         presubmit_policy: None,
     };
-    json_resp(crate::primitives::capsule(
-        state.store.as_ref(),
-        &opts,
-        &caller.scope,
-    ))
+    strict_json_resp(
+        crate::primitives::capsule(state.store.as_ref(), &opts, &caller.scope),
+        body.require_complete,
+    )
 }
 
 pub fn create_router(state: AppState) -> Router {

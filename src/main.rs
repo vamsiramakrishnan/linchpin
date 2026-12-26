@@ -5,7 +5,9 @@ use clap::{Parser, Subcommand};
 use linchpin::api::{create_router, AppState};
 use linchpin::auth::{AuthorizedScope, GrantPolicy, MetricsRegistry, WeightedFairQueue};
 use linchpin::checks::{load_plan, read_results, run_selected};
-use linchpin::engine::{diff, open_store, open_store_readonly, query, QueryRequest};
+use linchpin::engine::{
+    diff, filter_view_for_scope, open_store, open_store_readonly, query, QueryRequest,
+};
 use linchpin::ingestion::ingest;
 use linchpin::mcp::run_stdio_mcp;
 use linchpin::model::{env_get, LinchpinError, Operation, Result};
@@ -338,8 +340,25 @@ enum ExitKind {
     Replay,
 }
 
+fn resolve_cli_scope() -> Result<AuthorizedScope> {
+    let Some(policy_path) = env_get("AUTH_POLICY") else {
+        return Ok(AuthorizedScope::unrestricted_local());
+    };
+    let policy = GrantPolicy::from_file(std::path::Path::new(&policy_path))?;
+    let user = env_get("USER").filter(|s| !s.is_empty());
+    let workload = env_get("WORKLOAD").filter(|s| !s.is_empty());
+    let (Some(u), Some(w)) = (user, workload) else {
+        return Err(LinchpinError::Forbidden(
+            "LINCHPIN_USER and LINCHPIN_WORKLOAD required when LINCHPIN_AUTH_POLICY is set"
+                .to_string(),
+        ));
+    };
+    let lane = env_get("LANE").unwrap_or_else(|| "human".to_string());
+    Ok(policy.authorize(&u, &w, &lane).scope())
+}
+
 async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
-    let scope = AuthorizedScope::unrestricted_local();
+    let scope = resolve_cli_scope()?;
     let mut strict = false;
     let mut kind = ExitKind::Default;
     let value = match cmd {
@@ -441,7 +460,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
         Commands::Ingest { manifest, base } => {
             ingest(open_store()?.as_ref(), &manifest, base.as_deref())?
         }
-        Commands::View { name } => open_store()?.view(&name)?,
+        Commands::View { name } => filter_view_for_scope(open_store()?.view(&name)?, &scope),
         Commands::Pointer { action } => {
             let store = open_store()?;
             let info = match action {
@@ -792,14 +811,10 @@ async fn run_serve(port: u16) -> Result<()> {
 }
 
 async fn run_mcp(workspace_root: Option<PathBuf>) -> Result<()> {
+    let scope = resolve_cli_scope()?;
     let store = open_store_readonly()?;
     let ws_root = workspace_root.or_else(|| env_get("WORKSPACE_ROOT").map(PathBuf::from));
-    run_stdio_mcp(
-        store.as_ref(),
-        &AuthorizedScope::unrestricted_local(),
-        ws_root.as_deref(),
-    )
-    .await
+    run_stdio_mcp(store.as_ref(), &scope, ws_root.as_deref()).await
 }
 
 #[tokio::main]
