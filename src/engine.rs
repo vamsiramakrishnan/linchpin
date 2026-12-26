@@ -11,26 +11,45 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub fn open_store() -> Result<Box<dyn Store>> {
+fn open_store_mode(readonly: bool) -> Result<Box<dyn Store>> {
     if let Some(manifest) = env_get("MANIFEST") {
         return Ok(Box::new(ArtifactStore::open(Path::new(&manifest))?));
     }
     let db = env_get("DB").unwrap_or_else(|| "linchpin.sqlite".to_string());
-    Ok(Box::new(SQLiteStore::open(&db)?))
+    if !readonly {
+        return Ok(Box::new(SQLiteStore::open(&db)?));
+    }
+    let uri = if db.starts_with("file:") {
+        let mut parsed = url::Url::parse(&db)
+            .map_err(|e| LinchpinError::Usage(format!("invalid SQLite URI {db:?}: {e}")))?;
+        let kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != "mode")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        parsed
+            .query_pairs_mut()
+            .clear()
+            .extend_pairs(kept)
+            .append_pair("mode", "ro");
+        parsed.to_string()
+    } else {
+        let enc = db
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        format!("file:{enc}?mode=ro")
+    };
+    Ok(Box::new(SQLiteStore::open(&uri)?))
+}
+
+pub fn open_store() -> Result<Box<dyn Store>> {
+    open_store_mode(false)
 }
 
 /// Opens the configured store strictly read-only (never creates an empty SQLite file).
 pub fn open_store_readonly() -> Result<Box<dyn Store>> {
-    if let Some(manifest) = env_get("MANIFEST") {
-        return Ok(Box::new(ArtifactStore::open(Path::new(&manifest))?));
-    }
-    let db = env_get("DB").unwrap_or_else(|| "linchpin.sqlite".to_string());
-    let uri = if db.starts_with("file:") {
-        db
-    } else {
-        format!("file:{db}?mode=ro")
-    };
-    Ok(Box::new(SQLiteStore::open(&uri)?))
+    open_store_mode(true)
 }
 
 /// Removes unauthorized targets and unauthorized provider entries in `pins` (Invariant B5).
@@ -61,57 +80,71 @@ fn check_bounds(depth: usize, limit: usize) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn row_service_id(row: &Value) -> Option<String> {
+    let props = row.get("service")?.as_object()?;
+    let get = |k: &str| props.get(k).and_then(Value::as_str);
+    service_id(
+        get("service.namespace")?,
+        get("service.name")?,
+        get("deployment.environment.name")?,
+    )
+    .ok()
+}
+
 fn target_identities(row: &Value) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
-    if let Some(p) = row.get("purl").and_then(Value::as_str) {
-        ids.insert(p.to_string());
-    }
-    if let Some(props) = row.get("service").and_then(Value::as_object) {
-        if let (Some(ns), Some(name), Some(env)) = (
-            props.get("service.namespace").and_then(Value::as_str),
-            props.get("service.name").and_then(Value::as_str),
-            props
-                .get("deployment.environment.name")
-                .and_then(Value::as_str),
-        ) {
-            if let Ok(sid) = service_id(ns, name, env) {
-                ids.insert(sid);
-            }
-        }
-    }
+    ids.extend(row.get("purl").and_then(Value::as_str).map(String::from));
+    ids.extend(row_service_id(row));
     ids
 }
 
 pub fn node_allowed(node: &str, scope: &AuthorizedScope, denied_nodes: &BTreeSet<String>) -> bool {
+    use crate::model::NodeId;
     if scope.is_unrestricted() {
         return true;
     }
     if denied_nodes.contains(node) {
         return false;
     }
-    if let Some(rest) = node.strip_prefix("contract:") {
-        let first = rest.split('/').next().unwrap_or(rest);
-        let decoded = percent_encoding::percent_decode_str(first).decode_utf8_lossy();
-        if denied_nodes.contains(decoded.as_ref()) {
-            return false;
-        }
-    }
-    if let Some(allowed) = scope.allowed_repos() {
-        if node.starts_with("repo:") {
-            return allowed
+    match NodeId::parse(node) {
+        NodeId::Repo(r) => scope.allowed_repos().is_some_and(|allowed| {
+            allowed
                 .iter()
-                .any(|r| repo_id(r).ok().as_deref() == Some(node));
-        }
-        if node.starts_with("file:") {
-            return allowed.iter().any(|r| {
-                repo_id(r)
-                    .ok()
-                    .map(|rid| format!("{}/", rid.replacen("repo:", "file:", 1)))
-                    .is_some_and(|prefix| node.starts_with(&prefix))
-            });
-        }
+                .any(|a| repo_id(a).ok().as_deref() == Some(r.as_str()))
+        }),
+        NodeId::File(f) => scope.allowed_repos().is_some_and(|allowed| {
+            allowed.iter().any(|r| {
+                repo_id(r).ok().is_some_and(|rid| {
+                    f.starts_with(&format!("{}/", rid.replacen("repo:", "file:", 1)))
+                })
+            })
+        }),
+        NodeId::Contract {
+            provider_service, ..
+        } => !denied_nodes.contains(&provider_service),
+        NodeId::Package(p) | NodeId::Service(p) => !denied_nodes.contains(&p),
+        NodeId::Scip(_) | NodeId::Advisory(_) | NodeId::Other(_) => true,
     }
-    true
+}
+
+fn gap_allowed(gap: &Gap, scope: &AuthorizedScope, denied_nodes: &BTreeSet<String>) -> bool {
+    if scope.is_unrestricted() {
+        return true;
+    }
+    if !node_allowed(&gap.target, scope, denied_nodes) {
+        return false;
+    }
+    if denied_nodes.iter().any(|d| gap.detail.contains(d.as_str())) {
+        return false;
+    }
+    gap.detail
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '"' | '\''))
+        .filter(|tok| {
+            ["service:", "repo:", "file:", "pkg:", "contract:"]
+                .iter()
+                .any(|p| tok.starts_with(p))
+        })
+        .all(|tok| node_allowed(tok, scope, denied_nodes))
 }
 
 fn edge_allowed(edge: &Edge, scope: &AuthorizedScope, denied_nodes: &BTreeSet<String>) -> bool {
@@ -190,7 +223,7 @@ impl<'a> Investigation<'a> {
                 .flatten()
             {
                 if let Ok(gap) = serde_json::from_value::<Gap>(g.clone()) {
-                    if node_allowed(&gap.target, scope, &denied_nodes) {
+                    if gap_allowed(&gap, scope, &denied_nodes) {
                         gaps.insert(gap);
                     }
                 }
@@ -562,7 +595,7 @@ impl<'a> Investigation<'a> {
 
     pub fn coverage(&mut self) -> EpistemicCoverage {
         for g in self.store.extra_gaps() {
-            if node_allowed(&g.target, self.scope, &self.denied_nodes) {
+            if gap_allowed(&g, self.scope, &self.denied_nodes) {
                 self.gaps.insert(g);
             }
         }

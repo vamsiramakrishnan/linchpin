@@ -1,0 +1,710 @@
+//! Unified `tree-sitter` concrete syntax tree engine for TypeScript/JavaScript, TSX/JSX,
+//! Rust, Python, and Go. Replaces hand-rolled regexes for export extraction, behavioral
+//! guard detection, byte-span mutation generation, and algebraic equivalence proving.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use tree_sitter::{Language, Node, Parser};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mutant {
+    pub id: String,
+    pub file: String,
+    pub line: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub replacement: String,
+    pub operator: String,
+    pub original: String,
+    pub mutated: String,
+    pub description: String,
+    pub equivalent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub equivalence_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Ts,
+    Tsx,
+    Rust,
+    Python,
+    Go,
+}
+
+fn detect_lang(path: &str) -> Option<Lang> {
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" => Some(Lang::Ts),
+        "tsx" | "jsx" => Some(Lang::Tsx),
+        "rs" => Some(Lang::Rust),
+        "py" => Some(Lang::Python),
+        "go" => Some(Lang::Go),
+        _ => None,
+    }
+}
+
+fn ts_language(lang: Lang) -> Language {
+    match lang {
+        Lang::Ts => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
+        Lang::Python => tree_sitter_python::LANGUAGE.into(),
+        Lang::Go => tree_sitter_go::LANGUAGE.into(),
+    }
+}
+
+fn parse(lang: Lang, source: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = Parser::new();
+    parser.set_language(&ts_language(lang)).ok()?;
+    parser.parse(source, None)
+}
+
+fn text_of<'a>(node: Node<'_>, src: &'a str) -> &'a str {
+    node.utf8_text(src.as_bytes()).unwrap_or("")
+}
+
+const STR_KINDS: &[&str] = &[
+    "string",
+    "string_literal",
+    "raw_string_literal",
+    "interpreted_string_literal",
+    "template_string",
+    "char_literal",
+];
+
+fn is_comment_or_string(kind: &str) -> bool {
+    matches!(kind, "comment" | "line_comment" | "block_comment" | "regex")
+        || STR_KINDS.contains(&kind)
+}
+
+fn extract_param_name(param: Node<'_>, src: &str, lang: Lang) -> Option<String> {
+    let mut cur = param;
+    if cur.kind() == "comment" || cur.kind() == "," || cur.kind() == "(" || cur.kind() == ")" {
+        return None;
+    }
+    let name_node = match lang {
+        Lang::Ts | Lang::Tsx => match cur.kind() {
+            "required_parameter" | "optional_parameter" => cur.child_by_field_name("pattern"),
+            "assignment_pattern" => cur.child_by_field_name("left"),
+            "rest_pattern" => cur.named_child(0),
+            _ => Some(cur),
+        },
+        Lang::Rust => match cur.kind() {
+            "self_parameter" => return None,
+            "parameter" => cur.child_by_field_name("pattern"),
+            _ => None,
+        },
+        Lang::Python => match cur.kind() {
+            "identifier" => Some(cur),
+            "typed_parameter" | "default_parameter" | "typed_default_parameter" => cur
+                .child_by_field_name("name")
+                .or_else(|| cur.named_child(0)),
+            "list_splat_pattern" | "dictionary_splat_pattern" => cur.named_child(0),
+            _ => None,
+        },
+        Lang::Go => {
+            if cur.kind() == "parameter_declaration" {
+                return cur
+                    .child_by_field_name("name")
+                    .map(|n| text_of(n, src).to_string());
+            }
+            None
+        }
+    };
+    if let Some(n) = name_node {
+        cur = n;
+    }
+    let raw = text_of(cur, src).trim();
+    if raw.is_empty() || matches!(raw, "self" | "cls" | "&self" | "&mut self") {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+fn params_from_list(params_node: Option<Node<'_>>, src: &str, lang: Lang) -> Vec<String> {
+    let Some(list) = params_node else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cursor = list.walk();
+    if matches!(lang, Lang::Go) {
+        for child in list.named_children(&mut cursor) {
+            if child.kind() == "parameter_declaration" {
+                let mut inner = child.walk();
+                let mut names = Vec::new();
+                for n in child.children_by_field_name("name", &mut inner) {
+                    names.push(text_of(n, src).trim().to_string());
+                }
+                for nm in names {
+                    if !nm.is_empty() {
+                        out.push(nm);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    for child in list.named_children(&mut cursor) {
+        if let Some(name) = extract_param_name(child, src, lang) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn has_rust_pub(node: Node<'_>, src: &str) -> bool {
+    let mut cursor = node.walk();
+    let ok = node
+        .children(&mut cursor)
+        .any(|c| c.kind() == "visibility_modifier" && text_of(c, src).trim() == "pub");
+    ok
+}
+
+fn is_go_exported(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase)
+}
+
+fn insert_fn(out: &mut BTreeMap<String, Vec<String>>, node: Node<'_>, src: &str, lang: Lang) {
+    if let Some(name) = node.child_by_field_name("name") {
+        let ps = params_from_list(node.child_by_field_name("parameters"), src, lang);
+        out.insert(text_of(name, src).to_string(), ps);
+    }
+}
+
+/// Extract exported/public declarations and AST parameter names across TS/JS/TSX/Rust/Python/Go.
+pub fn extract_exports(path: &str, source: &str) -> BTreeMap<String, Vec<String>> {
+    let (Some(lang), mut out) = (detect_lang(path), BTreeMap::new()) else {
+        return BTreeMap::new();
+    };
+    let Some(tree) = parse(lang, source) else {
+        return BTreeMap::new();
+    };
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        match lang {
+            Lang::Ts | Lang::Tsx if node.kind() == "export_statement" => {
+                let Some(decl) = node.child_by_field_name("declaration") else {
+                    continue;
+                };
+                match decl.kind() {
+                    "function_declaration" | "generator_function_declaration" => {
+                        insert_fn(&mut out, decl, source, lang)
+                    }
+                    "class_declaration"
+                    | "interface_declaration"
+                    | "type_alias_declaration"
+                    | "enum_declaration" => {
+                        if let Some(n) = decl.child_by_field_name("name") {
+                            out.entry(text_of(n, source).to_string()).or_default();
+                        }
+                    }
+                    "lexical_declaration" | "variable_declaration" => {
+                        let mut vc = decl.walk();
+                        for item in decl.named_children(&mut vc) {
+                            if item.kind() != "variable_declarator" {
+                                continue;
+                            }
+                            let Some(name) = item.child_by_field_name("name") else {
+                                continue;
+                            };
+                            let ps = item
+                                .child_by_field_name("value")
+                                .filter(|v| {
+                                    matches!(v.kind(), "arrow_function" | "function_expression")
+                                })
+                                .map(|v| match v.child_by_field_name("parameters") {
+                                    Some(list) => params_from_list(Some(list), source, lang),
+                                    None => v
+                                        .child_by_field_name("parameter")
+                                        .map(|p| vec![text_of(p, source).trim().to_string()])
+                                        .unwrap_or_default(),
+                                })
+                                .unwrap_or_default();
+                            out.insert(text_of(name, source).to_string(), ps);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Lang::Rust if has_rust_pub(node, source) => match node.kind() {
+                "function_item" => insert_fn(&mut out, node, source, lang),
+                "struct_item" | "enum_item" | "trait_item" | "type_item" => {
+                    if let Some(n) = node.child_by_field_name("name") {
+                        out.entry(text_of(n, source).to_string()).or_default();
+                    }
+                }
+                _ => {}
+            },
+            Lang::Python => {
+                let target = if node.kind() == "decorated_definition" {
+                    node.child_by_field_name("definition")
+                } else {
+                    Some(node)
+                };
+                if let Some(t) = target {
+                    if let Some(name) = t
+                        .child_by_field_name("name")
+                        .filter(|n| !text_of(*n, source).starts_with('_'))
+                    {
+                        match t.kind() {
+                            "function_definition" => insert_fn(&mut out, t, source, lang),
+                            "class_definition" => {
+                                out.entry(text_of(name, source).to_string()).or_default();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Lang::Go if node.kind() == "function_declaration" => {
+                if node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| is_go_exported(text_of(n, source)))
+                {
+                    insert_fn(&mut out, node, source, lang);
+                }
+            }
+            Lang::Go if node.kind() == "type_declaration" => {
+                let mut tc = node.walk();
+                for spec in node.named_children(&mut tc) {
+                    if spec.kind() == "type_spec" {
+                        if let Some(n) = spec
+                            .child_by_field_name("name")
+                            .filter(|n| is_go_exported(text_of(*n, source)))
+                        {
+                            out.entry(text_of(n, source).to_string()).or_default();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn overlaps_lines(node: Node<'_>, lines: &BTreeSet<usize>) -> bool {
+    (node.start_position().row + 1..=node.end_position().row + 1).any(|l| lines.contains(&l))
+}
+
+fn walk_guards(
+    node: Node<'_>,
+    src: &str,
+    lines: Option<&BTreeSet<usize>>,
+    out: &mut BTreeSet<String>,
+) {
+    if is_comment_or_string(node.kind()) || lines.is_some_and(|ls| !overlaps_lines(node, ls)) {
+        return;
+    }
+    let hit = match node.kind() {
+        "ternary_expression" | "if_statement" | "if_expression" => node
+            .child_by_field_name("condition")
+            .map(|c| text_of(c, src).trim().to_string()),
+        "conditional_expression" => node
+            .child_by_field_name("condition")
+            .or_else(|| node.named_child(1))
+            .map(|c| text_of(c, src).trim().to_string()),
+        "throw_statement" | "raise_statement" => Some(text_of(node, src).trim().to_string()),
+        "macro_invocation" if text_of(node, src).trim_start().starts_with("panic!") => {
+            Some(text_of(node, src).trim().to_string())
+        }
+        _ => None,
+    };
+    if let Some(expr) = hit.filter(|e| !e.is_empty()) {
+        out.insert(expr);
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        walk_guards(child, src, lines, out);
+    }
+}
+
+/// Extract AST-verified behavioral guards (`if`, ternary conditions, `throw`/`raise`, `panic!`).
+pub fn extract_behavioral_guards(
+    path: &str,
+    source: &str,
+    lines: Option<&BTreeSet<usize>>,
+) -> BTreeSet<String> {
+    let (Some(lang), mut out) = (detect_lang(path), BTreeSet::new()) else {
+        return BTreeSet::new();
+    };
+    let Some(tree) = parse(lang, source) else {
+        return BTreeSet::new();
+    };
+    walk_guards(tree.root_node(), source, lines, &mut out);
+    out
+}
+
+fn is_zero_literal(node: Node<'_>, src: &str) -> bool {
+    matches!(
+        node.kind(),
+        "number" | "integer" | "integer_literal" | "int_literal"
+    ) && text_of(node, src).trim() == "0"
+}
+
+fn enclosing_params(node: Node<'_>, src: &str) -> BTreeSet<String> {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if matches!(
+            n.kind(),
+            "function_declaration"
+                | "function_expression"
+                | "arrow_function"
+                | "method_definition"
+                | "function_item"
+                | "function_definition"
+        ) {
+            let lang = match n.kind() {
+                "function_item" => Lang::Rust,
+                "function_definition" => Lang::Python,
+                _ => Lang::Ts,
+            };
+            let mut set: BTreeSet<String> =
+                params_from_list(n.child_by_field_name("parameters"), src, lang)
+                    .into_iter()
+                    .collect();
+            if let Some(p) = n.child_by_field_name("parameter") {
+                set.insert(text_of(p, src).trim().to_string());
+            }
+            return set;
+        }
+        cur = n.parent();
+    }
+    BTreeSet::new()
+}
+
+fn is_pure_product_containing(
+    node: Node<'_>,
+    src: &str,
+    var: &str,
+    locals: &BTreeSet<String>,
+) -> (bool, bool) {
+    match node.kind() {
+        "parenthesized_expression" => {
+            let mut c = node.walk();
+            let mut kids = node.named_children(&mut c);
+            match (kids.next(), kids.next()) {
+                (Some(inner), None) => is_pure_product_containing(inner, src, var, locals),
+                _ => (false, false),
+            }
+        }
+        "identifier" => {
+            let name = text_of(node, src).trim();
+            (locals.contains(name), name == var)
+        }
+        "number" | "integer" | "float" | "integer_literal" | "float_literal" | "int_literal" => {
+            (true, false)
+        }
+        "binary_expression" | "binary_operator" => {
+            if node
+                .child_by_field_name("operator")
+                .is_none_or(|op| text_of(op, src).trim() != "*")
+            {
+                return (false, false);
+            }
+            let (Some(l), Some(r)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) else {
+                return (false, false);
+            };
+            let (l_ok, l_has) = is_pure_product_containing(l, src, var, locals);
+            let (r_ok, r_has) = is_pure_product_containing(r, src, var, locals);
+            (l_ok && r_ok, l_has || r_has)
+        }
+        _ => (false, false),
+    }
+}
+
+fn ast_lte_zero_equivalent(op_node: Node<'_>, src: &str) -> bool {
+    let Some(bin) = op_node.parent().filter(|b| b.kind() == "binary_expression") else {
+        return false;
+    };
+    let (Some(left), Some(right)) = (
+        bin.child_by_field_name("left"),
+        bin.child_by_field_name("right"),
+    ) else {
+        return false;
+    };
+    if left.kind() != "identifier" || !is_zero_literal(right, src) {
+        return false;
+    }
+    let var = text_of(left, src).trim();
+    let locals = enclosing_params(bin, src);
+    if !locals.contains(var) {
+        return false;
+    }
+    let mut cond_node = bin;
+    while let Some(p) = cond_node
+        .parent()
+        .filter(|p| p.kind() == "parenthesized_expression")
+    {
+        cond_node = p;
+    }
+    let Some(tern) = cond_node
+        .parent()
+        .filter(|t| t.kind() == "ternary_expression")
+    else {
+        return false;
+    };
+    let (Some(conseq), Some(alt)) = (
+        tern.child_by_field_name("consequence"),
+        tern.child_by_field_name("alternative"),
+    ) else {
+        return false;
+    };
+    is_zero_literal(conseq, src)
+        && is_pure_product_containing(alt, src, var, &locals) == (true, true)
+}
+
+/// Shallow string-expression check (skips call arguments, subscripts, and object literals).
+fn is_string_expr(node: Node<'_>, src: &str) -> bool {
+    match node.kind() {
+        k if STR_KINDS.contains(&k) => true,
+        "parenthesized_expression" => node.named_child(0).is_some_and(|n| is_string_expr(n, src)),
+        "binary_expression" | "binary_operator" => {
+            node.child_by_field_name("operator")
+                .is_some_and(|op| text_of(op, src).trim() == "+")
+                && ["left", "right"].iter().any(|f| {
+                    node.child_by_field_name(f)
+                        .is_some_and(|n| is_string_expr(n, src))
+                })
+        }
+        _ => false,
+    }
+}
+
+const BIN_MUTS: &[(&str, &str, &str, &str)] = &[
+    ("*", "+", "arith_mul_to_add", "* -> +"),
+    ("+", "-", "arith_add_to_sub", "+ -> -"),
+    ("-", "+", "arith_sub_to_add", "- -> +"),
+    ("/", "*", "arith_div_to_mul", "/ -> *"),
+    ("<=", "<", "rel_lte_to_lt", "<= -> <"),
+    ("<", "<=", "rel_lt_to_lte", "< -> <="),
+    (">=", ">", "rel_gte_to_gt", ">= -> >"),
+    (">", ">=", "rel_gt_to_gte", "> -> >="),
+    ("===", "!==", "rel_eq_to_neq", "=== -> !=="),
+    ("!==", "===", "rel_neq_to_eq", "!== -> ==="),
+    ("==", "!=", "rel_eq_to_neq", "== -> !="),
+    ("!=", "==", "rel_neq_to_eq", "!= -> =="),
+    ("&&", "||", "logic_and_to_or", "&& -> ||"),
+    ("||", "&&", "logic_or_to_and", "|| -> &&"),
+    ("and", "or", "logic_and_to_or", "and -> or"),
+    ("or", "and", "logic_or_to_and", "or -> and"),
+];
+const EQ_REASON: &str = "AST equivalence (finite arithmetic domain): guard returns 0 for <= 0 and fallback is a pure parameter product containing the guarded parameter";
+
+struct MutCtx<'a> {
+    file: &'a str,
+    src: &'a str,
+    lines: &'a BTreeSet<usize>,
+}
+
+fn line_snippet(src: &str, line_no: usize) -> String {
+    src.lines()
+        .nth(line_no.saturating_sub(1))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn patch_preview(src: &str, start: usize, end: usize, repl: &str) -> String {
+    let mut patched = String::with_capacity(src.len() + repl.len());
+    patched.push_str(&src[..start]);
+    patched.push_str(repl);
+    patched.push_str(&src[end..]);
+    line_snippet(
+        &patched,
+        src[..start].bytes().filter(|&b| b == b'\n').count() + 1,
+    )
+}
+
+fn push_mutant(
+    out: &mut Vec<Mutant>,
+    ctx: &MutCtx<'_>,
+    node: (usize, usize, usize),
+    replacement: &str,
+    operator: &str,
+    description: String,
+    eq_reason: Option<&str>,
+) {
+    let (line, start_byte, end_byte) = node;
+    out.push(Mutant {
+        id: String::new(),
+        file: ctx.file.to_string(),
+        line,
+        start_byte,
+        end_byte,
+        original: line_snippet(ctx.src, line),
+        mutated: patch_preview(ctx.src, start_byte, end_byte, replacement),
+        replacement: replacement.to_string(),
+        operator: operator.to_string(),
+        description,
+        equivalent: eq_reason.is_some(),
+        equivalence_reason: eq_reason.map(String::from),
+    });
+}
+
+fn collect_ast_mutants(node: Node<'_>, ctx: &MutCtx<'_>, out: &mut Vec<Mutant>) {
+    let kind = node.kind();
+    if is_comment_or_string(kind) || !overlaps_lines(node, ctx.lines) {
+        return;
+    }
+    let line = node.start_position().row + 1;
+    let src = ctx.src;
+    match kind {
+        "binary_expression" | "binary_operator" | "boolean_operator" | "comparison_operator" => {
+            let mut ops = Vec::new();
+            if let Some(op) = node.child_by_field_name("operator") {
+                ops.push(op);
+            } else {
+                let mut c = node.walk();
+                ops.extend(node.children(&mut c).filter(|ch| {
+                    BIN_MUTS
+                        .iter()
+                        .any(|(sym, _, _, _)| *sym == text_of(*ch, src).trim())
+                }));
+            }
+            let has_str = ["left", "right"].iter().any(|f| {
+                node.child_by_field_name(f)
+                    .is_some_and(|n| is_string_expr(n, src))
+            });
+            for op in ops {
+                let op_line = op.start_position().row + 1;
+                let sym = text_of(op, src).trim();
+                if !ctx.lines.contains(&op_line) || (sym == "+" && has_str) {
+                    continue;
+                }
+                if let Some((_, repl, op_name, desc)) =
+                    BIN_MUTS.iter().find(|(s, _, _, _)| *s == sym)
+                {
+                    let eq = (sym == "<=" && ast_lte_zero_equivalent(op, src)).then_some(EQ_REASON);
+                    push_mutant(
+                        out,
+                        ctx,
+                        (op_line, op.start_byte(), op.end_byte()),
+                        repl,
+                        op_name,
+                        (*desc).into(),
+                        eq,
+                    );
+                }
+            }
+        }
+        "ternary_expression" if ctx.lines.contains(&line) => {
+            if let (Some(cond), Some(conseq), Some(alt)) = (
+                node.child_by_field_name("condition"),
+                node.child_by_field_name("consequence"),
+                node.child_by_field_name("alternative"),
+            ) {
+                let desc = format!("remove {} guard", text_of(cond, src).trim());
+                push_mutant(
+                    out,
+                    ctx,
+                    (line, node.start_byte(), node.end_byte()),
+                    text_of(alt, src),
+                    "remove_guard",
+                    desc,
+                    None,
+                );
+                if is_zero_literal(conseq, src) {
+                    let cn = (
+                        conseq.start_position().row + 1,
+                        conseq.start_byte(),
+                        conseq.end_byte(),
+                    );
+                    push_mutant(
+                        out,
+                        ctx,
+                        cn,
+                        "1",
+                        "guard_return_zero_to_one",
+                        "return 1 instead of 0 on guard branch".into(),
+                        None,
+                    );
+                }
+            }
+        }
+        "return_statement" | "return_expression" if ctx.lines.contains(&line) => {
+            let mut c = node.walk();
+            let first = node.named_children(&mut c).next();
+            if let Some(expr) = first.filter(|e| is_zero_literal(*e, src)) {
+                let en = (
+                    expr.start_position().row + 1,
+                    expr.start_byte(),
+                    expr.end_byte(),
+                );
+                push_mutant(
+                    out,
+                    ctx,
+                    en,
+                    "1",
+                    "return_zero_to_one",
+                    "return 1 instead of 0".into(),
+                    None,
+                );
+            }
+        }
+        "true" | "false" | "boolean_literal" if ctx.lines.contains(&line) => {
+            let flip = match text_of(node, src) {
+                "true" => Some(("false", "bool_true_to_false", "true -> false")),
+                "false" => Some(("true", "bool_false_to_true", "false -> true")),
+                "True" => Some(("False", "bool_true_to_false", "True -> False")),
+                "False" => Some(("True", "bool_false_to_true", "False -> True")),
+                _ => None,
+            };
+            if let Some((repl, op_name, desc)) = flip {
+                push_mutant(
+                    out,
+                    ctx,
+                    (line, node.start_byte(), node.end_byte()),
+                    repl,
+                    op_name,
+                    desc.into(),
+                    None,
+                );
+            }
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_ast_mutants(child, ctx, out);
+    }
+}
+
+/// Deterministically generate AST byte-span mutants on `lines`, skipping comments & string literals.
+pub fn generate_ast_mutants(
+    rel_file: &str,
+    source: &str,
+    lines: &BTreeSet<usize>,
+    max_mutants: usize,
+) -> Vec<Mutant> {
+    if lines.is_empty() || max_mutants == 0 {
+        return Vec::new();
+    }
+    let (Some(lang), mut raw) = (detect_lang(rel_file), Vec::new()) else {
+        return Vec::new();
+    };
+    let Some(tree) = parse(lang, source) else {
+        return Vec::new();
+    };
+    let ctx = MutCtx {
+        file: rel_file,
+        src: source,
+        lines,
+    };
+    collect_ast_mutants(tree.root_node(), &ctx, &mut raw);
+    raw.sort_by(|a, b| {
+        (a.start_byte, a.end_byte, &a.operator).cmp(&(b.start_byte, b.end_byte, &b.operator))
+    });
+    let mut seen = BTreeSet::new();
+    raw.retain(|m| seen.insert((m.start_byte, m.end_byte, m.replacement.clone())));
+    raw.truncate(max_mutants);
+    for (i, m) in raw.iter_mut().enumerate() {
+        m.id = format!("m{}", i + 1);
+    }
+    raw
+}

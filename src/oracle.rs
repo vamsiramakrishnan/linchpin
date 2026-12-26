@@ -1,45 +1,17 @@
-//! CounterexampleOracle (Invariant B4): changed-line mutation testing in isolated temp copies.
+//! CounterexampleOracle (Invariant B4): AST-based changed-line mutation testing
+//! in isolated temp copies using `tree-sitter` byte-span mutations.
 //! Never modifies original workspace files and never invokes a shell interpreter.
 
 use crate::checks::run_isolated_command;
-use crate::model::{safe_join, LinchpinError, Result};
-use regex::Regex;
-use serde::{Deserialize, Serialize};
+use crate::model::{safe_join, ConfinedDir, LinchpinError, Result};
+pub use crate::syntax::{generate_ast_mutants, Mutant};
 use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::sync::LazyLock;
 use tempfile::TempDir;
-
-static TERNARY_GUARD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(\s*(?:return\s+)?)([^?;]+?)\s*\?\s*([^:;]+?)\s*:\s*(.+?)(;?\s*)$").unwrap()
-});
-static EQ_COND_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\(?\s*([A-Za-z_$][\w$]*)\s*<=\s*0\s*\)?$").unwrap());
-static IDENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_$][\w$]*$").unwrap());
-static NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+(?:\.\d+)?$").unwrap());
-static RETURN_ZERO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\breturn\s+0\b").unwrap());
-static RETURN_TRUE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\breturn\s+true\b").unwrap());
-static RETURN_PY_TRUE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\breturn\s+True\b").unwrap());
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Mutant {
-    pub id: String,
-    pub file: String,
-    pub line: usize,
-    pub operator: String,
-    pub original: String,
-    pub mutated: String,
-    pub description: String,
-    pub equivalent: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub equivalence_reason: Option<String>,
-}
 
 /// Returns 1-based line numbers changed relative to `base_text` (or all non-blank/comment lines).
 pub fn changed_lines(base_text: Option<&str>, target_text: &str) -> BTreeSet<usize> {
@@ -72,243 +44,31 @@ pub fn changed_lines(base_text: Option<&str>, target_text: &str) -> BTreeSet<usi
     lines
 }
 
-fn strip_outer_parens(mut s: &str) -> &str {
-    loop {
-        let t = s.trim();
-        if t.starts_with('(') && t.ends_with(')') {
-            let mut depth = 0usize;
-            let mut balanced = true;
-            for (idx, ch) in t.char_indices() {
-                if ch == '(' {
-                    depth += 1;
-                } else if ch == ')' {
-                    depth -= 1;
-                    if depth == 0 && idx + 1 < t.len() {
-                        balanced = false;
-                        break;
-                    }
-                }
-            }
-            if balanced && depth == 0 {
-                s = &t[1..t.len() - 1];
-                continue;
-            }
-        }
-        return t;
-    }
-}
-
-fn is_algebraically_equivalent_lte_zero(line: &str) -> bool {
-    let Some(caps) = TERNARY_GUARD_RE.captures(line) else {
-        return false;
-    };
-    let cond = caps[2].trim();
-    let then_expr = caps[3].trim();
-    let else_expr = caps[4].trim();
-    if then_expr != "0" {
-        return false;
-    }
-    let Some(ccaps) = EQ_COND_RE.captures(cond) else {
-        return false;
-    };
-    let var = &ccaps[1];
-    // Pure product only: reject +, -, /, function calls, commas, ternaries, etc.
-    if !else_expr.contains('*') {
-        return false;
-    }
-    let mut saw_var = false;
-    for raw_factor in else_expr.split('*') {
-        let f = strip_outer_parens(raw_factor);
-        if IDENT_RE.is_match(f) {
-            if f == var {
-                saw_var = true;
-            }
-        } else if !NUM_RE.is_match(f) {
-            return false;
-        }
-    }
-    saw_var
-}
-
-/// Deterministically generate changed-line mutants up to `max_mutants`.
+/// Deterministically generate AST changed-line mutants up to `max_mutants`.
 pub fn generate_mutants(
     rel_file: &str,
     source: &str,
     lines: &BTreeSet<usize>,
     max_mutants: usize,
 ) -> Vec<Mutant> {
-    let mut out = Vec::new();
-    let mut seq = 0usize;
-    let is_py = rel_file.ends_with(".py");
-    let mut push = |line_no: usize,
-                    op: &str,
-                    orig: &str,
-                    mut_line: String,
-                    desc: &str,
-                    eq: bool,
-                    eq_why: Option<&str>| {
-        if out.len() >= max_mutants || mut_line == orig {
-            return;
-        }
-        seq += 1;
-        out.push(Mutant {
-            id: format!("m{seq}"),
-            file: rel_file.to_string(),
-            line: line_no,
-            operator: op.to_string(),
-            original: orig.trim().to_string(),
-            mutated: mut_line.trim().to_string(),
-            description: desc.to_string(),
-            equivalent: eq,
-            equivalence_reason: eq_why.map(String::from),
-        });
-    };
+    generate_ast_mutants(rel_file, source, lines, max_mutants)
+}
 
-    for (idx, line) in source.lines().enumerate() {
-        let line_no = idx + 1;
-        if !lines.contains(&line_no) {
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
-            continue;
-        }
-        // 1. Arithmetic swap: * -> +
-        if line.contains(" * ") {
-            push(
-                line_no,
-                "arith_mul_to_add",
-                line,
-                line.replacen(" * ", " + ", 1),
-                "replace multiplication (*) with addition (+)",
-                false,
-                None,
-            );
-        } else if line.contains(" + ") && !line.contains("'") && !line.contains('"') {
-            push(
-                line_no,
-                "arith_add_to_sub",
-                line,
-                line.replacen(" + ", " - ", 1),
-                "replace addition (+) with subtraction (-)",
-                false,
-                None,
-            );
-        }
-        // 2. Ternary guard removal & literal perturbation (TS/JS/Rust-like)
-        if !is_py {
-            if let Some(caps) = TERNARY_GUARD_RE.captures(line) {
-                let prefix = &caps[1];
-                let cond = caps[2].trim();
-                let then_expr = caps[3].trim();
-                let else_expr = caps[4].trim();
-                let suffix = &caps[5];
-                push(
-                    line_no,
-                    "remove_guard",
-                    line,
-                    format!("{prefix}{else_expr}{suffix}"),
-                    &format!("remove {cond} guard"),
-                    false,
-                    None,
-                );
-                if then_expr == "0" {
-                    push(
-                        line_no,
-                        "guard_return_zero_to_one",
-                        line,
-                        format!("{prefix}{cond} ? 1 : {else_expr}{suffix}"),
-                        "return 1 instead of 0 on guard branch",
-                        false,
-                        None,
-                    );
-                }
-            }
-        }
-        // 3. Direct return literal flips
-        if RETURN_ZERO_RE.is_match(line) && !line.contains('?') {
-            push(
-                line_no,
-                "return_zero_to_one",
-                line,
-                RETURN_ZERO_RE.replace(line, "return 1").to_string(),
-                "return 1 instead of 0",
-                false,
-                None,
-            );
-        }
-        if RETURN_TRUE_RE.is_match(line) {
-            push(
-                line_no,
-                "return_true_to_false",
-                line,
-                RETURN_TRUE_RE.replace(line, "return false").to_string(),
-                "return false instead of true",
-                false,
-                None,
-            );
-        }
-        if is_py && RETURN_PY_TRUE_RE.is_match(line) {
-            push(
-                line_no,
-                "return_true_to_false",
-                line,
-                RETURN_PY_TRUE_RE.replace(line, "return False").to_string(),
-                "return False instead of True",
-                false,
-                None,
-            );
-        }
-        // 4. Relational boundary flip with algebraic equivalence check
-        if line.contains("<=") {
-            let eq = is_algebraically_equivalent_lte_zero(line);
-            let reason =
-                eq.then_some("boundary 0 produces identical result in fallback multiplication");
-            push(
-                line_no,
-                "rel_lte_to_lt",
-                line,
-                line.replacen("<=", "<", 1),
-                "relax <= boundary to <",
-                eq,
-                reason,
-            );
-        } else if line.contains(">=") {
-            push(
-                line_no,
-                "rel_gte_to_gt",
-                line,
-                line.replacen(">=", ">", 1),
-                "relax >= boundary to >",
-                false,
-                None,
-            );
-        } else if line.contains("===") {
-            push(
-                line_no,
-                "rel_eq_to_neq",
-                line,
-                line.replacen("===", "!==", 1),
-                "invert strict equality (=== -> !==)",
-                false,
-                None,
-            );
-        } else if line.contains(" == ") {
-            push(
-                line_no,
-                "rel_eq_to_neq",
-                line,
-                line.replacen(" == ", " != ", 1),
-                "invert equality (== -> !=)",
-                false,
-                None,
-            );
-        }
+fn relative_path(from_dir: &Path, to: &Path) -> std::path::PathBuf {
+    let f: Vec<_> = from_dir.components().collect();
+    let t: Vec<_> = to.components().collect();
+    let common = f.iter().zip(t.iter()).take_while(|(a, b)| a == b).count();
+    let mut out = std::path::PathBuf::new();
+    for _ in common..f.len() {
+        out.push("..");
+    }
+    for c in &t[common..] {
+        out.push(c.as_os_str());
     }
     out
 }
 
-fn copy_node_modules(src: &Path, dst: &Path, work_dir_canon: &Path) -> Result<()> {
+fn copy_node_modules(src: &Path, dst: &Path, work_dir_canon: &Path, tmp_root: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -320,13 +80,18 @@ fn copy_node_modules(src: &Path, dst: &Path, work_dir_canon: &Path) -> Result<()
             let link_target = fs::read_link(&src_path)?;
             if link_target.is_relative() {
                 if let Ok(resolved) = src_path.canonicalize() {
-                    if resolved.starts_with(work_dir_canon) {
-                        symlink(&link_target, &dst_path)?;
+                    if let Ok(rel_in_ws) = resolved.strip_prefix(work_dir_canon) {
+                        let target_in_tmp = tmp_root.join(rel_in_ws);
+                        let parent = dst_path.parent().unwrap_or(tmp_root);
+                        if target_in_tmp.starts_with(tmp_root) && parent.starts_with(tmp_root) {
+                            let rebased = relative_path(parent, &target_in_tmp);
+                            symlink(&rebased, &dst_path)?;
+                        }
                     }
                 }
             }
         } else if ft.is_dir() {
-            copy_node_modules(&src_path, &dst_path, work_dir_canon)?;
+            copy_node_modules(&src_path, &dst_path, work_dir_canon, tmp_root)?;
         } else if ft.is_file() {
             fs::copy(&src_path, &dst_path)?;
         }
@@ -334,7 +99,12 @@ fn copy_node_modules(src: &Path, dst: &Path, work_dir_canon: &Path) -> Result<()
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, work_dir_canon: &Path) -> Result<()> {
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    work_dir_canon: &Path,
+    tmp_root: &Path,
+) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -343,7 +113,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, work_dir_canon: &Path) -> Result<(
         let dst_path = dst.join(&name);
         if name == "node_modules" {
             if entry.file_type()?.is_dir() {
-                copy_node_modules(&src_path, &dst_path, work_dir_canon)?;
+                copy_node_modules(&src_path, &dst_path, work_dir_canon, tmp_root)?;
             }
             continue;
         }
@@ -352,7 +122,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, work_dir_canon: &Path) -> Result<(
         }
         let ft = entry.file_type()?;
         if ft.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path, work_dir_canon)?;
+            copy_dir_recursive(&src_path, &dst_path, work_dir_canon, tmp_root)?;
         } else if ft.is_file() {
             fs::copy(&src_path, &dst_path)?;
         }
@@ -380,19 +150,17 @@ fn remove_pycache(dir: &Path) {
     }
 }
 
-fn apply_line_mutation(source: &str, line_no: usize, replacement: &str) -> String {
-    let ends_nl = source.ends_with('\n');
-    let mut lines: Vec<String> = source.lines().map(String::from).collect();
-    if line_no >= 1 && line_no <= lines.len() {
-        let orig = &lines[line_no - 1];
-        let indent_len = orig.len() - orig.trim_start().len();
-        lines[line_no - 1] = format!("{}{}", &orig[..indent_len], replacement);
-    }
-    let mut joined = lines.join("\n");
-    if ends_nl {
-        joined.push('\n');
-    }
-    joined
+fn apply_span_mutation(
+    source: &str,
+    start_byte: usize,
+    end_byte: usize,
+    replacement: &str,
+) -> String {
+    let mut out = String::with_capacity(source.len() + replacement.len());
+    out.push_str(&source[..start_byte]);
+    out.push_str(replacement);
+    out.push_str(&source[end_byte..]);
+    out
 }
 
 fn first_error_line(output: &[u8]) -> String {
@@ -438,24 +206,21 @@ pub fn run_oracle(opts: &OracleOptions<'_>) -> Result<Value> {
         .work_dir
         .canonicalize()
         .map_err(|e| LinchpinError::Usage(format!("invalid work_dir {:?}: {e}", opts.work_dir)))?;
-    let target_src = safe_join(&work_dir_canon, opts.target_rel)?;
-    let raw_target = work_dir_canon.join(opts.target_rel);
-    if fs::symlink_metadata(&raw_target)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
+    let confined = ConfinedDir::open(&work_dir_canon)?;
+    if confined.is_symlink(opts.target_rel) {
         return Err(LinchpinError::Usage(format!(
             "oracle target must not be a symlink: {:?}",
             opts.target_rel
         )));
     }
+    let target_src = safe_join(&work_dir_canon, opts.target_rel)?;
     if !target_src.is_file() {
         return Err(LinchpinError::Usage(format!(
             "target file not found: {:?}",
             opts.target_rel
         )));
     }
-    let source = fs::read_to_string(&target_src)?;
+    let source = confined.read_to_string(opts.target_rel)?;
     let base_text = match opts.base_file {
         Some(p) => Some(fs::read_to_string(p)?),
         None => None,
@@ -467,11 +232,18 @@ pub fn run_oracle(opts: &OracleOptions<'_>) -> Result<Value> {
     let mutants = generate_mutants(opts.target_rel, &source, &lines, opts.max_mutants);
 
     let tmp = TempDir::new()?;
-    copy_dir_recursive(&work_dir_canon, tmp.path(), &work_dir_canon)?;
-    let tmp_target = safe_join(tmp.path(), opts.target_rel)?;
+    let tmp_root = tmp.path().canonicalize()?;
+    copy_dir_recursive(&work_dir_canon, &tmp_root, &work_dir_canon, &tmp_root)?;
+    let tmp_confined = ConfinedDir::open(&tmp_root)?;
+    if !tmp_confined.is_file(opts.target_rel) {
+        return Err(LinchpinError::Usage(format!(
+            "oracle target unreachable inside isolated copy: {:?}",
+            opts.target_rel
+        )));
+    }
 
     // 1. Baseline check must pass before mutating.
-    let base_run = run_isolated_command(opts.cmd, Some(tmp.path()), opts.timeout_secs)?;
+    let base_run = run_isolated_command(opts.cmd, Some(&tmp_root), opts.timeout_secs)?;
     if base_run.status != "pass" {
         return Ok(json!({
             "status": "baseline_fail",
@@ -499,12 +271,12 @@ pub fn run_oracle(opts: &OracleOptions<'_>) -> Result<Value> {
             equivalent.push(serde_json::to_value(&m)?);
             continue;
         }
-        let mutated_src = apply_line_mutation(&source, m.line, &m.mutated);
-        fs::write(&tmp_target, &mutated_src)?;
-        remove_pycache(tmp.path());
-        let out = run_isolated_command(opts.cmd, Some(tmp.path()), opts.timeout_secs)?;
-        fs::write(&tmp_target, &source)?;
-        remove_pycache(tmp.path());
+        let mutated_src = apply_span_mutation(&source, m.start_byte, m.end_byte, &m.replacement);
+        tmp_confined.write(opts.target_rel, mutated_src.as_bytes())?;
+        remove_pycache(&tmp_root);
+        let out = run_isolated_command(opts.cmd, Some(&tmp_root), opts.timeout_secs)?;
+        tmp_confined.write(opts.target_rel, source.as_bytes())?;
+        remove_pycache(&tmp_root);
         let mut mv = serde_json::to_value(&m)?;
         if out.status == "pass" {
             mv["counterexample"] = json!(format!(

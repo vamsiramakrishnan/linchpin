@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod api;
 pub mod auth;
@@ -17,3 +17,4 @@ pub mod scip;
 pub mod search;
 pub mod store;
 pub mod supply;
+pub mod syntax;

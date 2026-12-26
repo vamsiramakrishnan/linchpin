@@ -2,13 +2,101 @@
 //! Every edge points from dependent to dependency. A trace never creates a symbol.
 
 use crate::model::{
-    part, safe_join, service_id, sha256_hex, Batch, Edge, Gap, LinchpinError, Result,
+    part, service_id, sha256_hex, Batch, ConfinedDir, Edge, Gap, LinchpinError, Result,
 };
 use prost::Message;
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::path::Path;
+
+const MAX_YAML_BYTES: usize = 2 * 1024 * 1024;
+const MAX_YAML_NODES: usize = 100_000;
+
+use serde_yaml_ng::Value as YVal;
+type YRes<E> = std::result::Result<YVal, E>;
+
+struct StrictYamlSeed<'a>(&'a Cell<usize>);
+
+impl<'de> DeserializeSeed<'de> for StrictYamlSeed<'_> {
+    type Value = YVal;
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> YRes<D::Error> {
+        let count = self.0.get() + 1;
+        if count > MAX_YAML_NODES {
+            return Err(serde::de::Error::custom("YAML expansion exceeds node cap"));
+        }
+        self.0.set(count);
+        struct V<'a>(&'a Cell<usize>);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = YVal;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a YAML value")
+            }
+            fn visit_bool<E>(self, v: bool) -> YRes<E> {
+                Ok(YVal::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> YRes<E> {
+                Ok(YVal::Number(v.into()))
+            }
+            fn visit_u64<E>(self, v: u64) -> YRes<E> {
+                Ok(YVal::Number(v.into()))
+            }
+            fn visit_f64<E>(self, v: f64) -> YRes<E> {
+                Ok(YVal::Number(v.into()))
+            }
+            fn visit_str<E>(self, v: &str) -> YRes<E> {
+                Ok(YVal::String(v.to_string()))
+            }
+            fn visit_unit<E>(self) -> YRes<E> {
+                Ok(YVal::Null)
+            }
+            fn visit_none<E>(self) -> YRes<E> {
+                Ok(YVal::Null)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> YRes<A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element_seed(StrictYamlSeed(self.0))? {
+                    out.push(v);
+                }
+                Ok(YVal::Sequence(out))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> YRes<A::Error> {
+                let mut out = serde_yaml_ng::Mapping::new();
+                while let Some(k) = map.next_key::<YVal>()? {
+                    let v = map.next_value_seed(StrictYamlSeed(self.0))?;
+                    if out.contains_key(&k) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate YAML key: {k:?}"
+                        )));
+                    }
+                    out.insert(k, v);
+                }
+                Ok(YVal::Mapping(out))
+            }
+        }
+        de.deserialize_any(V(self.0))
+    }
+}
+
+fn parse_strict_yaml(raw: &[u8]) -> Result<Value> {
+    if raw.len() > MAX_YAML_BYTES {
+        return Err(LinchpinError::Usage(
+            "contract YAML exceeds 2 MiB limit".to_string(),
+        ));
+    }
+    let budget = Cell::new(0usize);
+    let de = serde_yaml_ng::Deserializer::from_slice(raw);
+    let mut yval = StrictYamlSeed(&budget)
+        .deserialize(de)
+        .map_err(|e| LinchpinError::Usage(format!("invalid contract YAML/JSON: {e}")))?;
+    yval.apply_merge()
+        .map_err(|e| LinchpinError::Usage(format!("invalid YAML merge: {e}")))?;
+    serde_json::to_value(yval)
+        .map_err(|e| LinchpinError::Usage(format!("invalid contract value: {e}")))
+}
 
 const KIND_SERVER: i64 = 2;
 const KIND_CLIENT: i64 = 3;
@@ -137,8 +225,7 @@ fn operations(spec: &Value, raw: &[u8]) -> Result<Vec<(WireKey, String)>> {
         }
         return Ok(ops);
     }
-    let doc: Value = serde_yaml::from_slice(raw)
-        .map_err(|e| LinchpinError::Usage(format!("invalid contract YAML/JSON: {e}")))?;
+    let doc: Value = parse_strict_yaml(raw)?;
     let spec_ver = spec.get("version").and_then(Value::as_str).unwrap_or("");
     if doc.pointer("/info/version").and_then(Value::as_str) != Some(spec_ver) {
         return Err(LinchpinError::Usage(
@@ -226,6 +313,7 @@ fn load_contracts(
         .and_then(Value::as_object)
         .ok_or_else(|| LinchpinError::Usage("catalog missing services".to_string()))?;
     let root = catalog_path.parent().unwrap_or_else(|| Path::new("."));
+    let confined = ConfinedDir::open(root)?;
     let mut index: BTreeMap<ContractKey, BTreeSet<String>> = BTreeMap::new();
     let mut versions: BTreeMap<(String, String, String, String), String> = BTreeMap::new();
     for spec in catalog
@@ -235,7 +323,7 @@ fn load_contracts(
         .flatten()
     {
         let file_name = required_str(spec.get("file").and_then(Value::as_str), "file")?;
-        let source = fs::read(safe_join(root, file_name)?)?;
+        let source = confined.read(file_name)?;
         let sha = sha256_hex(&source);
         if Some(sha.as_str()) != spec.get("sha256").and_then(Value::as_str) {
             return Err(LinchpinError::Usage(format!(
@@ -637,8 +725,9 @@ fn join_pair(
 /// Read one bounded runtime observation window and its versioned contract catalog.
 pub fn read_runtime(config: &Value, root: &Path) -> Result<Batch> {
     let mut batch = Batch::default();
+    let confined = ConfinedDir::open(root)?;
     let index = if let Some(cat) = config.get("catalog").and_then(Value::as_str) {
-        load_contracts(&safe_join(root, cat)?, &mut batch)?
+        load_contracts(&confined.resolve_path(cat)?, &mut batch)?
     } else {
         BTreeMap::new()
     };
@@ -648,7 +737,7 @@ pub fn read_runtime(config: &Value, root: &Path) -> Result<Batch> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|rel| safe_join(root, rel))
+        .map(|rel| confined.resolve_path(rel))
         .collect::<Result<_>>()?;
     let peers = load_peers(&traces, &mut batch)?;
     if !traces.is_empty() && peers.is_empty() {

@@ -5,6 +5,8 @@ use crate::model::{canonical, digest, part, Batch, Edge, Gap, LinchpinError, Res
 use crate::runtime::read_runtime;
 use crate::supply::read_supply;
 use chrono::Utc;
+use r2d2::{ManageConnection, Pool};
+use r2d2_sqlite::SqliteConnectionManager;
 use roaring::RoaringBitmap;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -13,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PointerInfo {
@@ -90,39 +92,51 @@ struct RoaringPostings {
     batch_to_ord: HashMap<String, u32>,
     ord_to_batch: Vec<String>,
     incoming_refs: HashMap<u64, RoaringBitmap>,
-    loaded_batches: usize,
+    loaded_batches: BTreeSet<String>,
 }
 
 impl RoaringPostings {
     fn sync(&mut self, conn: &Connection) -> Result<()> {
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM batches", [], |r| r.get(0))?;
-        if count as usize == self.loaded_batches && !self.ord_to_batch.is_empty() {
+        let mut stmt = conn.prepare("SELECT id FROM batches ORDER BY id")?;
+        let all_ids: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let new_ids: Vec<String> = all_ids
+            .into_iter()
+            .filter(|bid| !self.loaded_batches.contains(bid))
+            .collect();
+        if new_ids.is_empty() {
             return Ok(());
         }
-        let mut stmt = conn.prepare("SELECT id FROM batches ORDER BY id")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            let bid = row?;
-            if !self.batch_to_ord.contains_key(&bid) {
-                let ord = self.ord_to_batch.len() as u32;
-                self.batch_to_ord.insert(bid.clone(), ord);
-                self.ord_to_batch.push(bid);
-            }
+        let mut staged_ords: Vec<(String, u32)> = Vec::new();
+        let mut bid_map: HashMap<&str, u32> = HashMap::new();
+        for (next_ord, bid) in (self.ord_to_batch.len() as u32..).zip(new_ids.iter()) {
+            staged_ords.push((bid.clone(), next_ord));
+            bid_map.insert(bid.as_str(), next_ord);
         }
-        let mut rstmt = conn.prepare("SELECT dst, batch FROM facts WHERE kind = 'references'")?;
-        let rrows =
-            rstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        self.incoming_refs.clear();
+        let ids_json = canonical(&new_ids);
+        let mut rstmt = conn.prepare(
+            "SELECT dst, batch FROM facts
+             WHERE kind = 'references' AND batch IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rrows = rstmt.query_map([ids_json], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut staged_refs: Vec<(u64, u32)> = Vec::new();
         for row in rrows {
             let (dst, bid) = row?;
-            if let Some(&ord) = self.batch_to_ord.get(&bid) {
-                self.incoming_refs
-                    .entry(symbol_hash_u64(&dst))
-                    .or_default()
-                    .insert(ord);
+            if let Some(&ord) = bid_map.get(bid.as_str()) {
+                staged_refs.push((symbol_hash_u64(&dst), ord));
             }
         }
-        self.loaded_batches = self.ord_to_batch.len();
+        for (bid, ord) in staged_ords {
+            self.batch_to_ord.insert(bid.clone(), ord);
+            self.ord_to_batch.push(bid.clone());
+            self.loaded_batches.insert(bid);
+        }
+        for (h, ord) in staged_refs {
+            self.incoming_refs.entry(h).or_default().insert(ord);
+        }
         Ok(())
     }
 
@@ -144,49 +158,89 @@ impl RoaringPostings {
 }
 
 pub struct SQLiteStore {
-    conn: Mutex<Connection>,
-    postings: Mutex<RoaringPostings>,
+    pool: Pool<SqliteConnectionManager>,
+    postings: RwLock<RoaringPostings>,
 }
 
 impl SQLiteStore {
     pub fn open(path: &str) -> Result<Self> {
         let is_uri = path.starts_with("file:");
-        let is_ro = is_uri && path.contains("mode=ro");
-        let flags = if is_ro {
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        } else if is_uri {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        let is_ro = if is_uri {
+            let parsed = url::Url::parse(path)
+                .map_err(|e| LinchpinError::Usage(format!("invalid SQLite URI {path:?}: {e}")))?;
+            parsed.query_pairs().any(|(k, v)| k == "mode" && v == "ro")
         } else {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            false
         };
-        let conn = Connection::open_with_flags(path, flags)?;
-        conn.busy_timeout(std::time::Duration::from_secs(20))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        if !is_ro {
-            ensure_schema(&conn)?;
+        let mut flags = OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if is_uri {
+            flags |= OpenFlags::SQLITE_OPEN_URI;
         }
+        flags |= if is_ro {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
+        };
+        let manager = SqliteConnectionManager::file(path)
+            .with_flags(flags)
+            .with_init(move |conn| {
+                conn.busy_timeout(std::time::Duration::from_secs(20))?;
+                conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;")?;
+                let mode = if is_ro {
+                    "PRAGMA query_only = ON;"
+                } else {
+                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"
+                };
+                conn.execute_batch(mode)?;
+                Ok(())
+            });
+        let first = manager.connect()?;
+        if !is_ro {
+            ensure_schema(&first)?;
+        }
+        let pool = Pool::builder()
+            .max_size(8)
+            .min_idle(Some(1))
+            .build(manager)
+            .map_err(|e| LinchpinError::Storage(format!("sqlite pool error: {e}")))?;
+        drop(first);
         Ok(Self {
-            conn: Mutex::new(conn),
-            postings: Mutex::new(RoaringPostings::default()),
+            pool,
+            postings: RwLock::new(RoaringPostings::default()),
         })
     }
 
     pub fn open_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        ensure_schema(&conn)?;
+        let manager = SqliteConnectionManager::memory()
+            .with_init(|conn| conn.execute_batch("PRAGMA foreign_keys = ON;"));
+        let pool = Pool::builder()
+            .max_size(1)
+            .build(manager)
+            .map_err(|e| LinchpinError::Storage(format!("sqlite pool error: {e}")))?;
+        ensure_schema(
+            &*pool
+                .get()
+                .map_err(|e| LinchpinError::Storage(format!("sqlite pool error: {e}")))?,
+        )?;
         Ok(Self {
-            conn: Mutex::new(conn),
-            postings: Mutex::new(RoaringPostings::default()),
+            pool,
+            postings: RwLock::new(RoaringPostings::default()),
         })
     }
+
+    fn conn(&self) -> Result<r2d2::PooledConnection<SqliteConnectionManager>> {
+        self.pool
+            .get()
+            .map_err(|e| LinchpinError::Storage(format!("sqlite pool error: {e}")))
+    }
+}
+
+fn query_opt<T: rusqlite::types::FromSql>(
+    conn: &Connection,
+    sql: &str,
+    p: &str,
+) -> Result<Option<T>> {
+    Ok(conn.query_row(sql, [p], |r| r.get(0)).optional()?)
 }
 
 fn ensure_schema(conn: &Connection) -> Result<()> {
@@ -215,23 +269,18 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
 }
 
 fn has_pointer_table(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='view_pointers'",
-        [],
-        |_| Ok(()),
+    matches!(
+        query_opt::<i64>(
+            conn,
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            "view_pointers"
+        ),
+        Ok(Some(_))
     )
-    .optional()
-    .ok()
-    .flatten()
-    .is_some()
 }
 
 fn verify_view_batches(conn: &Connection, view_name: &str) -> Result<()> {
-    let body: String = conn
-        .query_row("SELECT body FROM views WHERE name = ?", [view_name], |r| {
-            r.get(0)
-        })
-        .optional()?
+    let body: String = query_opt(conn, "SELECT body FROM views WHERE name = ?", view_name)?
         .ok_or_else(|| LinchpinError::NotFound(view_name.to_string()))?;
     let manifest: Value = serde_json::from_str(&body)?;
     for target in manifest
@@ -241,10 +290,7 @@ fn verify_view_batches(conn: &Connection, view_name: &str) -> Result<()> {
         .flatten()
     {
         if let Some(bid) = target.get("batch").and_then(Value::as_str) {
-            let exists: Option<i64> = conn
-                .query_row("SELECT 1 FROM batches WHERE id = ?", [bid], |r| r.get(0))
-                .optional()?;
-            if exists.is_none() {
+            if query_opt::<i64>(conn, "SELECT 1 FROM batches WHERE id = ?", bid)?.is_none() {
                 return Err(LinchpinError::Usage(format!(
                     "view {view_name:?} references missing batch {bid}"
                 )));
@@ -261,21 +307,16 @@ fn swap_pointer(
     expected_view: Option<&str>,
 ) -> Result<PointerInfo> {
     verify_view_batches(conn, view_name)?;
-    let view_collision: Option<i64> = conn
-        .query_row("SELECT 1 FROM views WHERE name = ?", [alias], |r| r.get(0))
-        .optional()?;
-    if view_collision.is_some() {
+    if query_opt::<i64>(conn, "SELECT 1 FROM views WHERE name = ?", alias)?.is_some() {
         return Err(LinchpinError::Usage(format!(
             "pointer alias collides with immutable view name: {alias:?}"
         )));
     }
-    let old: Option<String> = conn
-        .query_row(
-            "SELECT view_name FROM view_pointers WHERE alias = ?",
-            [alias],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let old: Option<String> = query_opt(
+        conn,
+        "SELECT view_name FROM view_pointers WHERE alias = ?",
+        alias,
+    )?;
     if let Some(expected) = expected_view {
         if old.as_deref() != Some(expected) {
             return Err(LinchpinError::Usage(format!(
@@ -308,27 +349,20 @@ impl Store for SQLiteStore {
         manifest: &Value,
         batches: &BTreeMap<String, Batch>,
     ) -> Result<()> {
+        part(name)?;
         let body = canonical(manifest);
-        let mut conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if has_pointer_table(&tx) {
-            let ptr_collision: Option<i64> = tx
-                .query_row("SELECT 1 FROM view_pointers WHERE alias = ?", [name], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if ptr_collision.is_some() {
-                return Err(LinchpinError::Usage(format!(
-                    "immutable view name collides with existing pointer alias: {name:?}"
-                )));
-            }
+        if has_pointer_table(&tx)
+            && query_opt::<i64>(&tx, "SELECT 1 FROM view_pointers WHERE alias = ?", name)?.is_some()
+        {
+            return Err(LinchpinError::Usage(format!(
+                "immutable view name collides with existing pointer alias: {name:?}"
+            )));
         }
-        let old: Option<String> = tx
-            .query_row("SELECT body FROM views WHERE name = ?", [name], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if let Some(existing) = old {
+        if let Some(existing) =
+            query_opt::<String>(&tx, "SELECT body FROM views WHERE name = ?", name)?
+        {
             if existing != body {
                 return Err(LinchpinError::Usage(format!(
                     "immutable view already exists: {name}"
@@ -337,8 +371,7 @@ impl Store for SQLiteStore {
             return Ok(());
         }
         for (bid, batch) in batches {
-            let inserted = tx.execute("INSERT OR IGNORE INTO batches(id) VALUES (?)", [bid])?;
-            if inserted > 0 {
+            if tx.execute("INSERT OR IGNORE INTO batches(id) VALUES (?)", [bid])? > 0 {
                 let mut stmt = tx.prepare_cached(
                     "INSERT OR IGNORE INTO facts(batch, src, kind, dst, proof) VALUES (?, ?, ?, ?, ?)",
                 )?;
@@ -354,10 +387,7 @@ impl Store for SQLiteStore {
             .flatten()
         {
             if let Some(bid) = target.get("batch").and_then(Value::as_str) {
-                let found: Option<i64> = tx
-                    .query_row("SELECT 1 FROM batches WHERE id = ?", [bid], |r| r.get(0))
-                    .optional()?;
-                if found.is_none() {
+                if query_opt::<i64>(&tx, "SELECT 1 FROM batches WHERE id = ?", bid)?.is_none() {
                     return Err(LinchpinError::Usage(format!(
                         "missing immutable batch {bid}"
                     )));
@@ -373,59 +403,40 @@ impl Store for SQLiteStore {
     }
 
     fn view(&self, name: &str) -> Result<Value> {
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let direct: Option<String> = conn
-            .query_row("SELECT body FROM views WHERE name = ?", [name], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let body = match direct {
+        let conn = self.conn()?;
+        let body = match query_opt::<String>(&conn, "SELECT body FROM views WHERE name = ?", name)? {
             Some(b) => Some(b),
-            None if has_pointer_table(&conn) => conn
-                .query_row(
-                    "SELECT v.body FROM view_pointers p JOIN views v ON v.name = p.view_name WHERE p.alias = ?",
-                    [name],
-                    |r| r.get(0),
-                )
-                .optional()?,
+            None if has_pointer_table(&conn) => query_opt(
+                &conn,
+                "SELECT v.body FROM view_pointers p JOIN views v ON v.name = p.view_name WHERE p.alias = ?",
+                name,
+            )?,
             None => None,
         };
-        match body {
-            Some(s) => Ok(serde_json::from_str(&s)?),
-            None => Err(LinchpinError::NotFound(name.to_string())),
-        }
+        body.map(|s| Ok(serde_json::from_str(&s)?))
+            .unwrap_or_else(|| Err(LinchpinError::NotFound(name.to_string())))
     }
 
     fn list_views(&self) -> Result<Vec<String>> {
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let conn = self.conn()?;
         let mut stmt = conn.prepare("SELECT name FROM views ORDER BY name")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
+        let out: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(out)
     }
 
     fn resolve_view_name(&self, name: &str) -> Result<String> {
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let direct: Option<String> = conn
-            .query_row("SELECT name FROM views WHERE name = ?", [name], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if let Some(n) = direct {
+        let conn = self.conn()?;
+        if let Some(n) = query_opt(&conn, "SELECT name FROM views WHERE name = ?", name)? {
             return Ok(n);
         }
         if has_pointer_table(&conn) {
-            if let Some(n) = conn
-                .query_row(
-                    "SELECT view_name FROM view_pointers WHERE alias = ?",
-                    [name],
-                    |r| r.get(0),
-                )
-                .optional()?
-            {
+            if let Some(n) = query_opt(
+                &conn,
+                "SELECT view_name FROM view_pointers WHERE alias = ?",
+                name,
+            )? {
                 return Ok(n);
             }
         }
@@ -440,7 +451,7 @@ impl Store for SQLiteStore {
     ) -> Result<PointerInfo> {
         validate_alias(alias)?;
         part(view_name)?;
-        let mut conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let info = swap_pointer(&tx, alias, view_name, expected_view)?;
         tx.commit()?;
@@ -448,7 +459,7 @@ impl Store for SQLiteStore {
     }
 
     fn get_pointer(&self, alias: &str) -> Result<PointerInfo> {
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let conn = self.conn()?;
         if !has_pointer_table(&conn) {
             return Err(LinchpinError::NotFound(alias.to_string()));
         }
@@ -459,29 +470,25 @@ impl Store for SQLiteStore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        match row {
-            Some((a, v, ts)) => Ok(PointerInfo {
-                alias: a,
-                old_view: None,
-                view: v,
-                updated_at: ts,
-            }),
-            None => Err(LinchpinError::NotFound(alias.to_string())),
-        }
+        row.map(|(alias, view, updated_at)| PointerInfo {
+            alias,
+            old_view: None,
+            view,
+            updated_at,
+        })
+        .ok_or_else(|| LinchpinError::NotFound(alias.to_string()))
     }
 
     fn rollback_pointer(&self, alias: &str, target_view: Option<&str>) -> Result<PointerInfo> {
         validate_alias(alias)?;
-        let mut conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current: String = tx
-            .query_row(
-                "SELECT view_name FROM view_pointers WHERE alias = ?",
-                [alias],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| LinchpinError::NotFound(alias.to_string()))?;
+        let current: String = query_opt(
+            &tx,
+            "SELECT view_name FROM view_pointers WHERE alias = ?",
+            alias,
+        )?
+        .ok_or_else(|| LinchpinError::NotFound(alias.to_string()))?;
         let target = match target_view {
             Some(t) => {
                 part(t)?;
@@ -519,49 +526,33 @@ impl Store for SQLiteStore {
             return Ok(Vec::new());
         }
         let side = if reverse { "dst" } else { "src" };
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let nodes_json = canonical(&nodes);
-        let batches_json = canonical(&batch_ids);
-        let sql = if kinds.is_some() {
-            format!(
-                "SELECT batch, src, kind, dst, proof FROM facts
-                 WHERE {side} IN (SELECT value FROM json_each(?1))
-                   AND batch IN (SELECT value FROM json_each(?2))
-                   AND kind IN (SELECT value FROM json_each(?3))
-                 ORDER BY src, kind, dst, proof, batch LIMIT ?4"
-            )
-        } else {
-            format!(
-                "SELECT batch, src, kind, dst, proof FROM facts
-                 WHERE {side} IN (SELECT value FROM json_each(?1))
-                   AND batch IN (SELECT value FROM json_each(?2))
-                 ORDER BY src, kind, dst, proof, batch LIMIT ?3"
-            )
-        };
+        let conn = self.conn()?;
+        let kinds_json = kinds.map(canonical);
+        let sql = format!(
+            "SELECT batch, src, kind, dst, proof FROM facts
+             WHERE {side} IN (SELECT value FROM json_each(?1))
+               AND batch IN (SELECT value FROM json_each(?2))
+               AND (?3 IS NULL OR kind IN (SELECT value FROM json_each(?3)))
+             ORDER BY src, kind, dst, proof, batch LIMIT ?4"
+        );
         let mut stmt = conn.prepare(&sql)?;
-        let map_row =
-            |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String, String, String)> {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            };
-        let raw_rows: Vec<(String, String, String, String, String)> = if let Some(ks) = kinds {
-            let kinds_json = canonical(&ks);
-            stmt.query_map(
-                params![nodes_json, batches_json, kinds_json, limit as i64],
-                map_row,
+        let raw_rows: Vec<(String, String, String, String, String)> = stmt
+            .query_map(
+                params![
+                    canonical(&nodes),
+                    canonical(&batch_ids),
+                    kinds_json,
+                    limit as i64
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )?
-            .collect::<rusqlite::Result<_>>()?
-        } else {
-            stmt.query_map(params![nodes_json, batches_json, limit as i64], map_row)?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        let mut out = Vec::with_capacity(raw_rows.len());
-        for (bid, src, kind, dst, proof_s) in raw_rows {
-            out.push((
-                bid,
-                Edge::new(src, kind, dst, serde_json::from_str(&proof_s)?),
-            ));
-        }
-        Ok(out)
+            .collect::<rusqlite::Result<_>>()?;
+        raw_rows
+            .into_iter()
+            .map(|(bid, src, kind, dst, ps)| {
+                Ok((bid, Edge::new(src, kind, dst, serde_json::from_str(&ps)?)))
+            })
+            .collect()
     }
 
     fn candidate_ref_batches(
@@ -569,8 +560,18 @@ impl Store for SQLiteStore {
         selected_batches: &[String],
         symbol: &str,
     ) -> Result<Vec<String>> {
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let mut postings = self.postings.lock().expect("postings lock poisoned");
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached("SELECT id FROM batches ORDER BY id")?;
+        let all_ids: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        {
+            let postings = self.postings.read().unwrap_or_else(|e| e.into_inner());
+            if all_ids.iter().all(|b| postings.loaded_batches.contains(b)) {
+                return Ok(postings.intersect(selected_batches, symbol));
+            }
+        }
+        let mut postings = self.postings.write().unwrap_or_else(|e| e.into_inner());
         postings.sync(&conn)?;
         Ok(postings.intersect(selected_batches, symbol))
     }
@@ -645,7 +646,7 @@ impl ArtifactStore {
     }
 
     fn read_batch(&self, bid: &str) -> Result<Batch> {
-        let mut mat = self.materialized.lock().expect("artifact lock poisoned");
+        let mut mat = self.materialized.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = mat.get(bid) {
             return Ok(b.clone());
         }
@@ -659,7 +660,7 @@ impl ArtifactStore {
         };
         self.gaps
             .lock()
-            .expect("artifact gaps lock")
+            .unwrap_or_else(|e| e.into_inner())
             .extend(batch.gaps.iter().cloned());
         mat.insert(bid.to_string(), batch.clone());
         Ok(batch)
@@ -771,14 +772,14 @@ impl Store for ArtifactStore {
     fn extra_gaps(&self) -> Vec<Gap> {
         self.gaps
             .lock()
-            .expect("artifact gaps lock")
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .cloned()
             .collect()
     }
 
     fn execution_stats(&self) -> Option<Value> {
-        let mat = self.materialized.lock().expect("artifact lock poisoned");
+        let mat = self.materialized.lock().unwrap_or_else(|e| e.into_inner());
         let decoded: Vec<Value> = self
             .info
             .iter()

@@ -1,32 +1,34 @@
 //! Direct supply-chain evidence parsers: npm lock tree, SPDX 2.3, CycloneDX 1.5, GUAC, OSV, and Bazel XML.
 
-use crate::model::{part, safe_join, sha256_hex, Batch, Edge, Gap, LinchpinError, Result};
+use crate::model::{part, sha256_hex, Batch, ConfinedDir, Edge, Gap, LinchpinError, Result};
+use packageurl::PackageUrl;
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 const PURL_ENCODE_SET: &AsciiSet = &CONTROLS.add(b'%').add(b'@').add(b'/').add(b' ');
 
 fn read_artifact(root: &Path, rel: &str) -> Result<(Vec<u8>, Value)> {
-    let path = safe_join(root, rel)?;
-    let bytes = fs::read(&path)?;
+    let bytes = ConfinedDir::open(root)?.read(rel)?;
     let sha = sha256_hex(&bytes);
     Ok((bytes, json!({"path": rel, "sha256": sha})))
 }
 
-/// Validates a canonical, versioned PURL (`pkg:<type>/...<name>@<version>`).
-pub fn require_purl(raw: Option<&str>, fallback_version: Option<&str>) -> Result<String> {
-    let s = raw.ok_or_else(|| LinchpinError::Usage("missing PURL".to_string()))?;
-    if !s.starts_with("pkg:")
-        || s.contains('?')
+fn has_bad_purl_chars(s: &str) -> bool {
+    s.contains('?')
         || s.contains('#')
         || s.chars()
             .any(|c| (c as u32) < 32 || c == '\x7f' || c.is_whitespace())
-    {
+}
+
+/// Validates a canonical, versioned PURL using `packageurl::PackageUrl` plus exact-version policy.
+pub fn require_purl(raw: Option<&str>, fallback_version: Option<&str>) -> Result<String> {
+    let s = raw.ok_or_else(|| LinchpinError::Usage("missing PURL".to_string()))?;
+    if !s.starts_with("pkg:") || has_bad_purl_chars(s) {
         return Err(LinchpinError::Usage(format!(
             "expected canonical versioned PURL, got {s:?}"
         )));
@@ -48,34 +50,48 @@ pub fn require_purl(raw: Option<&str>, fallback_version: Option<&str>) -> Result
             i += 1;
         }
     }
-    let body = &s[4..];
-    let (pkg_type, rest) = body
-        .split_once('/')
-        .ok_or_else(|| LinchpinError::Usage(format!("malformed PURL: {s:?}")))?;
-    if pkg_type.is_empty() || rest.is_empty() {
-        return Err(LinchpinError::Usage(format!("malformed PURL: {s:?}")));
-    }
-    let (name_part, version) = rest
-        .rsplit_once('@')
-        .ok_or_else(|| LinchpinError::Usage(format!("unversioned PURL: {s:?}")))?;
-    if name_part.is_empty() || name_part.ends_with('/') {
+    let parsed = PackageUrl::from_str(s)
+        .map_err(|e| LinchpinError::Usage(format!("malformed PURL {s:?}: {e}")))?;
+    if parsed.name().is_empty()
+        || has_bad_purl_chars(parsed.name())
+        || parsed.namespace().is_some_and(has_bad_purl_chars)
+        || parsed.subpath().is_some_and(has_bad_purl_chars)
+        || parsed
+            .qualifiers()
+            .iter()
+            .any(|(k, v)| has_bad_purl_chars(k) || has_bad_purl_chars(v))
+    {
         return Err(LinchpinError::Usage(format!(
-            "missing package name in PURL: {s:?}"
+            "invalid PURL component: {s:?}"
         )));
     }
+    let version = parsed
+        .version()
+        .ok_or_else(|| LinchpinError::Usage(format!("unversioned PURL: {s:?}")))?;
     let ver_low = version.to_ascii_lowercase();
-    if version.is_empty()
-        || version.contains('*')
-        || version.starts_with('^')
-        || version.starts_with('~')
-        || ver_low.starts_with("workspace:")
-        || ver_low.starts_with("file:")
-        || ver_low.starts_with("link:")
-        || ver_low.starts_with("git:")
-        || ver_low.starts_with("http:")
-        || ver_low.starts_with("https:")
-        || matches!(ver_low.as_str(), "latest" | "head" | "next")
-    {
+    let non_exact = version.is_empty()
+        || has_bad_purl_chars(version)
+        || version.contains(['*', '^', '~', '<', '>', '|'])
+        || ver_low == "x"
+        || ver_low.ends_with(".x")
+        || ver_low.starts_with("x.")
+        || [
+            "workspace:",
+            "file:",
+            "link:",
+            "git:",
+            "git+",
+            "npm:",
+            "http:",
+            "https:",
+        ]
+        .iter()
+        .any(|p| ver_low.starts_with(p))
+        || matches!(
+            ver_low.as_str(),
+            "latest" | "head" | "next" | "canary" | "nightly"
+        );
+    if non_exact {
         return Err(LinchpinError::Usage(format!(
             "non-exact PURL version: {s:?}"
         )));
@@ -87,7 +103,7 @@ pub fn require_purl(raw: Option<&str>, fallback_version: Option<&str>) -> Result
             )));
         }
     }
-    Ok(s.to_string())
+    Ok(parsed.to_string())
 }
 
 fn npm_purl(name: &str, version: &str) -> Result<String> {
@@ -194,49 +210,39 @@ fn parse_bazel(data: &[u8], workspace: &str, proof: &Value, out: &mut Batch) -> 
     Ok(())
 }
 
+fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str)
+}
+
 fn collect_cdx_components(
     node: &Value,
     pkgs: &mut Vec<(Option<String>, Option<String>, Option<String>)>,
 ) {
-    if node.get("type").and_then(Value::as_str) != Some("file") {
+    if jstr(node, "type") != Some("file") {
         pkgs.push((
-            node.get("bom-ref")
-                .and_then(Value::as_str)
-                .map(String::from),
-            node.get("purl").and_then(Value::as_str).map(String::from),
-            node.get("version")
-                .and_then(Value::as_str)
-                .map(String::from),
+            jstr(node, "bom-ref").map(String::from),
+            jstr(node, "purl").map(String::from),
+            jstr(node, "version").map(String::from),
         ));
     }
-    if let Some(children) = node.get("components").and_then(Value::as_array) {
-        for child in children {
-            collect_cdx_components(child, pkgs);
-        }
+    for child in json_arr(node, "components") {
+        collect_cdx_components(child, pkgs);
     }
 }
 
 fn parse_sbom(doc: &Value, proof: &Value, out: &mut Batch) -> Result<BTreeSet<(String, String)>> {
-    let mut pkgs: Vec<(Option<String>, Option<String>, Option<String>)> = Vec::new();
-    let mut links: Vec<(String, String)> = Vec::new();
-    let fmt = if doc.get("bomFormat").and_then(Value::as_str) == Some("CycloneDX") {
+    let (mut pkgs, mut links) = (Vec::new(), Vec::new());
+    let fmt = if jstr(doc, "bomFormat") == Some("CycloneDX") {
         if let Some(root_c) = doc.pointer("/metadata/component") {
             collect_cdx_components(root_c, &mut pkgs);
         }
-        if let Some(arr) = doc.get("components").and_then(Value::as_array) {
-            for c in arr {
-                collect_cdx_components(c, &mut pkgs);
-            }
+        for c in json_arr(doc, "components") {
+            collect_cdx_components(c, &mut pkgs);
         }
-        if let Some(deps) = doc.get("dependencies").and_then(Value::as_array) {
-            for d in deps {
-                if let (Some(src), Some(arr)) = (
-                    d.get("ref").and_then(Value::as_str),
-                    d.get("dependsOn").and_then(Value::as_array),
-                ) {
-                    for target in arr.iter().filter_map(Value::as_str) {
-                        links.push((src.to_string(), target.to_string()));
-                    }
+        for d in json_arr(doc, "dependencies") {
+            if let Some(src) = jstr(d, "ref") {
+                for target in json_arr(d, "dependsOn").iter().filter_map(Value::as_str) {
+                    links.push((src.to_string(), target.to_string()));
                 }
             }
         }
@@ -247,36 +253,27 @@ fn parse_sbom(doc: &Value, proof: &Value, out: &mut Batch) -> Result<BTreeSet<(S
             .and_then(Value::as_array)
             .ok_or_else(|| LinchpinError::Usage("SPDX missing packages".to_string()))?;
         for pkg in packages {
-            if pkg.get("primaryPackagePurpose").and_then(Value::as_str) == Some("FILE") {
+            if jstr(pkg, "primaryPackagePurpose") == Some("FILE") {
                 continue;
             }
-            let spdx_id = pkg.get("SPDXID").and_then(Value::as_str).map(String::from);
-            let purls: BTreeSet<&str> = pkg
-                .get("externalRefs")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|r| r.get("referenceType").and_then(Value::as_str) == Some("purl"))
-                .filter_map(|r| r.get("referenceLocator").and_then(Value::as_str))
+            let purls: BTreeSet<&str> = json_arr(pkg, "externalRefs")
+                .iter()
+                .filter(|r| jstr(r, "referenceType") == Some("purl"))
+                .filter_map(|r| jstr(r, "referenceLocator"))
                 .collect();
-            let chosen = if purls.len() == 1 {
-                purls.into_iter().next().map(String::from)
-            } else {
-                None
-            };
-            pkgs.push((spdx_id, chosen, None));
+            let chosen = (purls.len() == 1).then(|| purls.into_iter().next().unwrap().to_string());
+            pkgs.push((jstr(pkg, "SPDXID").map(String::from), chosen, None));
         }
-        if let Some(rels) = doc.get("relationships").and_then(Value::as_array) {
-            for rel in rels {
-                let rtype = rel.get("relationshipType").and_then(Value::as_str);
-                let a = rel.get("spdxElementId").and_then(Value::as_str);
-                let b = rel.get("relatedSpdxElement").and_then(Value::as_str);
-                if let (Some(t), Some(a), Some(b)) = (rtype, a, b) {
-                    if t == "DEPENDS_ON" {
-                        links.push((a.to_string(), b.to_string()));
-                    } else if t == "DEPENDENCY_OF" {
-                        links.push((b.to_string(), a.to_string()));
-                    }
+        for rel in json_arr(doc, "relationships") {
+            if let (Some(t), Some(a), Some(b)) = (
+                jstr(rel, "relationshipType"),
+                jstr(rel, "spdxElementId"),
+                jstr(rel, "relatedSpdxElement"),
+            ) {
+                if t == "DEPENDS_ON" {
+                    links.push((a.to_string(), b.to_string()));
+                } else if t == "DEPENDENCY_OF" {
+                    links.push((b.to_string(), a.to_string()));
                 }
             }
         }
@@ -347,32 +344,19 @@ fn parse_sbom(doc: &Value, proof: &Value, out: &mut Batch) -> Result<BTreeSet<(S
     Ok(direct)
 }
 
-fn guac_coordinate(pkg: &Value) -> Result<String> {
-    let mut ids = Vec::new();
-    for ns in pkg
-        .get("namespaces")
+fn json_arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key)
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        for name in ns
-            .get("names")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            for ver in name
-                .get("versions")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(p) = ver.get("purl").and_then(Value::as_str) {
-                    ids.push(p);
-                }
-            }
-        }
-    }
+        .map_or(&[], Vec::as_slice)
+}
+
+fn guac_coordinate(pkg: &Value) -> Result<String> {
+    let ids: Vec<&str> = json_arr(pkg, "namespaces")
+        .iter()
+        .flat_map(|ns| json_arr(ns, "names"))
+        .flat_map(|nm| json_arr(nm, "versions"))
+        .filter_map(|v| v.get("purl").and_then(Value::as_str))
+        .collect();
     if ids.len() != 1 {
         return Err(LinchpinError::Usage(
             "ambiguous GUAC package version".to_string(),
@@ -404,16 +388,11 @@ fn parse_guac(
             LinchpinError::Usage("GUAC response does not match this SBOM".to_string())
         })?;
         let mut confirmed = BTreeSet::new();
-        for rel in result
-            .get("includedDependencies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Ok(src) = guac_coordinate(&rel["package"]) else {
-                continue;
-            };
-            let Ok(dst) = guac_coordinate(&rel["dependencyPackage"]) else {
+        for rel in json_arr(result, "includedDependencies") {
+            let (Ok(src), Ok(dst)) = (
+                guac_coordinate(&rel["package"]),
+                guac_coordinate(&rel["dependencyPackage"]),
+            ) else {
                 continue;
             };
             let pair = (src, dst);
@@ -443,22 +422,11 @@ fn parse_osv(doc: &Value, proof: &Value, out: &mut Batch) -> Result<()> {
         .map(String::from)
         .collect();
     let mut seen = BTreeSet::new();
-    for result in doc
-        .get("results")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        for m in result
-            .get("packages")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+    for result in json_arr(doc, "results") {
+        for m in json_arr(result, "packages") {
             let pkg_obj = &m["package"];
             let raw_purl = pkg_obj.get("purl").and_then(Value::as_str);
-            let ver = pkg_obj.get("version").and_then(Value::as_str);
-            let pkg = match require_purl(raw_purl, ver) {
+            let pkg = match require_purl(raw_purl, pkg_obj.get("version").and_then(Value::as_str)) {
                 Ok(p) if known.contains(&p) => p,
                 Ok(p) => {
                     out.gaps.push(Gap::new(
@@ -478,30 +446,16 @@ fn parse_osv(doc: &Value, proof: &Value, out: &mut Batch) -> Result<()> {
                 }
             };
             seen.insert(pkg.clone());
-            for adv in m
-                .get("vulnerabilities")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            for adv in json_arr(m, "vulnerabilities") {
                 if adv.get("withdrawn").and_then(Value::as_str).is_some() {
                     continue;
                 }
                 let Some(adv_id) = adv.get("id").and_then(Value::as_str) else {
                     continue;
                 };
-                let mut aliases: BTreeSet<&str> = BTreeSet::new();
-                aliases.insert(adv_id);
-                for a in adv
-                    .get("aliases")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(s) = a.as_str() {
-                        aliases.insert(s);
-                    }
-                }
+                let aliases: BTreeSet<&str> = std::iter::once(adv_id)
+                    .chain(json_arr(adv, "aliases").iter().filter_map(Value::as_str))
+                    .collect();
                 for alias in aliases {
                     let mut ep = proof.clone();
                     ep["source"] = json!("osv-scanner");

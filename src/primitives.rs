@@ -4,11 +4,15 @@
 use crate::auth::AuthorizedScope;
 use crate::engine::{diff, Investigation, WalkOptions};
 use crate::model::{
-    canonical, digest, file_id, repo_id, safe_join, service_id, sha256_hex, Gap, LinchpinError,
-    Result,
+    canonical, digest, file_id, repo_id, sha256_hex, ConfinedDir, Gap, LinchpinError, Result,
 };
 use crate::search::resolve_refs;
 use crate::store::Store;
+use crate::syntax::extract_behavioral_guards;
+pub use crate::syntax::extract_exports;
+use petgraph::algo::{condensation, dijkstra, toposort};
+use petgraph::graphmap::DiGraphMap;
+use petgraph::Direction;
 use regex::Regex;
 use serde_json::{json, Value};
 use similar::TextDiff;
@@ -20,36 +24,31 @@ use std::sync::LazyLock;
 
 const DEFAULT_INCLUDE: &[&str] = &["callers", "pins", "design_invariants", "tests", "gaps"];
 
-static TS_EXPORT_FN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?m)^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)",
-    )
-    .unwrap()
-});
-static TS_EXPORT_VAR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*export\s+(?:const|let|var|class|interface|type)\s+([A-Za-z_$][\w$]*)")
-        .unwrap()
-});
-static RS_PUB_FN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?fn\s+([A-Za-z_][\w]*)\s*\(([^)]*)\)")
-        .unwrap()
-});
-static RS_PUB_TYPE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*pub(?:\([^)]*\))?\s+(?:struct|enum|trait|type)\s+([A-Za-z_][\w]*)")
-        .unwrap()
-});
-static PY_DEF: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(?:async\s+)?def\s+([A-Za-z_][\w]*)\s*\(([^)]*)\)").unwrap()
-});
-static GUARD_PAT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[A-Za-z_$][\w$]*\s*(?:<=|>=|<|>|===|!==|==|!=)\s*0|throw\s+new\s+\w+|panic!\s*\(")
-        .unwrap()
-});
 static CURSOR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.+):(\d+):(\d+)$").unwrap());
 static SCIP_PARAM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Za-z_$][\w$]*)\(\)\.\(([^)]+)\)$").unwrap());
 static SCIP_FN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Za-z_$][\w$]*)\(\)\.$").unwrap());
+
+fn indexed_batches(work: &Investigation<'_>, repo: &str) -> Result<Vec<String>> {
+    Ok(work
+        .repos
+        .get(&repo_id(repo)?)
+        .into_iter()
+        .flatten()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("indexed"))
+        .filter_map(|r| r.get("batch").and_then(Value::as_str).map(String::from))
+        .collect())
+}
+
+fn range_1based(proof: &Value, i: usize) -> i64 {
+    proof["range"]
+        .as_array()
+        .and_then(|a| a.get(i))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        + 1
+}
 
 fn find_file_owner(work: &Investigation<'_>, spec: &str) -> Option<(String, String)> {
     for row in work.rows.values() {
@@ -57,8 +56,7 @@ fn find_file_owner(work: &Investigation<'_>, spec: &str) -> Option<(String, Stri
             continue;
         }
         let repo = row.get("repo").and_then(Value::as_str).unwrap_or("");
-        let prefix = format!("{repo}/");
-        if let Some(rel) = spec.strip_prefix(&prefix) {
+        if let Some(rel) = spec.strip_prefix(&format!("{repo}/")) {
             if let Ok(fid) = file_id(repo, rel) {
                 if row
                     .get("files")
@@ -91,14 +89,7 @@ fn resolve_hash_focus(work: &mut Investigation<'_>, spec: &str) -> Result<Option
         return Ok(None);
     }
     let node = file_id(&repo, &rel)?;
-    let bids: Vec<String> = work
-        .repos
-        .get(&repo_id(&repo)?)
-        .into_iter()
-        .flatten()
-        .filter(|r| r.get("status").and_then(Value::as_str) == Some("indexed"))
-        .filter_map(|r| r.get("batch").and_then(Value::as_str).map(String::from))
-        .collect();
+    let bids = indexed_batches(work, &repo)?;
     let defs = work.take(
         std::slice::from_ref(&node),
         true,
@@ -148,10 +139,8 @@ fn resolve_cursor_focus(work: &mut Investigation<'_>, spec: &str) -> Result<Opti
         ));
         return Ok(None);
     };
-    let path_spec = &caps[1];
-    let line: usize = caps[2].parse().unwrap_or(0);
-    let col: usize = caps[3].parse().unwrap_or(0);
-    let Some((repo, rel)) = find_file_owner(work, path_spec) else {
+    let (line, col) = (caps[2].parse().unwrap_or(0), caps[3].parse().unwrap_or(0));
+    let Some((repo, rel)) = find_file_owner(work, &caps[1]) else {
         work.gaps.insert(Gap::new(
             "UNKNOWN_NODE",
             spec,
@@ -159,25 +148,14 @@ fn resolve_cursor_focus(work: &mut Investigation<'_>, spec: &str) -> Result<Opti
         ));
         return Ok(None);
     };
-    let bids: Vec<String> = work
-        .repos
-        .get(&repo_id(&repo)?)
-        .into_iter()
-        .flatten()
-        .filter(|r| r.get("status").and_then(Value::as_str) == Some("indexed"))
-        .filter_map(|r| r.get("batch").and_then(Value::as_str).map(String::from))
-        .collect();
-    let resolved = resolve_refs(work, &bids, &repo, &rel, line, col, None)?;
-    Ok(resolved.and_then(|v| v.get("symbol").and_then(Value::as_str).map(String::from)))
+    let bids = indexed_batches(work, &repo)?;
+    Ok(resolve_refs(work, &bids, &repo, &rel, line, col, None)?
+        .and_then(|v| v.get("symbol").and_then(Value::as_str).map(String::from)))
 }
 
 fn resolve_focus(work: &mut Investigation<'_>, focus: &str) -> Result<Option<String>> {
     if focus.starts_with("scip:") {
-        return Ok(if work.exists(focus)? {
-            Some(focus.to_string())
-        } else {
-            None
-        });
+        return Ok(work.exists(focus)?.then(|| focus.to_string()));
     }
     if focus.contains('#') {
         return resolve_hash_focus(work, focus);
@@ -194,42 +172,40 @@ fn resolve_focus(work: &mut Investigation<'_>, focus: &str) -> Result<Option<Str
 }
 
 fn read_snippet(workspace_root: Option<&Path>, rel_path: &str, line: usize) -> Option<String> {
-    let root = workspace_root?;
-    let path = safe_join(root, rel_path).ok()?;
-    if !path.is_file() {
-        return None;
-    }
-    let content = fs::read_to_string(path).ok()?;
-    let line_str = content.lines().nth(line.checked_sub(1)?)?;
-    Some(line_str.trim().chars().take(160).collect())
+    let text = ConfinedDir::open(workspace_root?)
+        .ok()?
+        .read_to_string(rel_path)
+        .ok()?;
+    Some(
+        text.lines()
+            .nth(line.checked_sub(1)?)?
+            .trim()
+            .chars()
+            .take(160)
+            .collect(),
+    )
 }
 
 fn load_design_docs(workspace_root: Option<&Path>, symbol_hint: &str) -> Vec<String> {
-    let Some(root) = workspace_root else {
+    let Ok(confined) = ConfinedDir::open(workspace_root.unwrap_or_else(|| Path::new(""))) else {
         return Vec::new();
     };
-    let Ok(canon_root) = root.canonicalize() else {
+    let Ok(designs) = confined.resolve_path("docs/designs") else {
         return Vec::new();
     };
-    let designs = canon_root.join("docs/designs");
-    if !designs.is_dir() {
-        return Vec::new();
-    }
     let needle: String = symbol_hint
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let mut hits = Vec::new();
-    if let Ok(entries) = fs::read_dir(&designs) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("md") {
-                if let Ok(txt) = fs::read_to_string(&p) {
-                    if needle.is_empty() || txt.to_ascii_lowercase().contains(&needle) {
-                        if let Ok(rel) = p.strip_prefix(&canon_root) {
-                            hits.push(rel.to_string_lossy().to_string());
-                        }
+    for entry in fs::read_dir(&designs).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("md") {
+            if let Ok(txt) = fs::read_to_string(&p) {
+                if needle.is_empty() || txt.to_ascii_lowercase().contains(&needle) {
+                    if let Ok(rel) = p.strip_prefix(confined.root()) {
+                        hits.push(rel.to_string_lossy().to_string());
                     }
                 }
             }
@@ -241,13 +217,10 @@ fn load_design_docs(workspace_root: Option<&Path>, symbol_hint: &str) -> Vec<Str
 }
 
 fn mapped_checks(policy_path: Option<&Path>, repos: &[String]) -> Vec<String> {
-    let Some(path) = policy_path else {
-        return Vec::new();
-    };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+    let Some(doc) = policy_path
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+    else {
         return Vec::new();
     };
     let mut chosen = Vec::new();
@@ -299,13 +272,7 @@ fn fit_token_budget(payload: &mut Value, max_tokens: usize) {
             }
         }
     }
-    if est_tokens(payload) <= max_tokens {
-        return;
-    }
-    loop {
-        if est_tokens(payload) <= max_tokens {
-            break;
-        }
+    while est_tokens(payload) > max_tokens {
         let popped = payload
             .get_mut("verified_callers")
             .and_then(Value::as_array_mut)
@@ -338,38 +305,25 @@ pub fn capsule(
             "radius_hops must be 1..4 and max_tokens must be 256..32000".to_string(),
         ));
     }
-    let wanted: BTreeSet<&str> = match opts.include {
-        Some(list) => list.iter().map(String::as_str).collect(),
-        None => DEFAULT_INCLUDE.iter().copied().collect(),
-    };
+    let wanted: BTreeSet<&str> = opts
+        .include
+        .map(|l| l.iter().map(String::as_str).collect())
+        .unwrap_or_else(|| DEFAULT_INCLUDE.iter().copied().collect());
     let mut work = Investigation::open(store, opts.view, 500, scope)?;
     let symbol = resolve_focus(&mut work, opts.focus)?;
-    let mut definition = Value::Null;
-    let mut callers = Vec::new();
-    let mut pins_map: BTreeMap<String, Value> = BTreeMap::new();
-    let mut repos: Vec<String> = Vec::new();
+    let (mut definition, mut callers, mut pins_map, mut repos) =
+        (Value::Null, Vec::new(), BTreeMap::new(), Vec::new());
 
     if let Some(ref sym) = symbol {
-        let mut sset = BTreeSet::new();
-        sset.insert(sym.clone());
-        work.resolve(&sset)?;
+        work.resolve(&BTreeSet::from([sym.clone()]))?;
         if let Some(Some((def_bid, def_edge))) = work.definitions.get(sym).cloned() {
             let def_row = work.rows[&def_bid].clone();
             let def_repo = def_row["repo"].as_str().unwrap_or("").to_string();
             let def_sha = def_row["commit"].as_str().unwrap_or("").to_string();
             let def_path = def_edge.proof["path"].as_str().unwrap_or("");
-            let r = |i: usize| {
-                def_edge.proof["range"]
-                    .as_array()
-                    .and_then(|a| a.get(i))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    + 1
-            };
+            let r = |i| range_1based(&def_edge.proof, i);
             definition = json!({
-                "repo": def_repo,
-                "sha": def_sha,
-                "file": def_path,
+                "repo": def_repo, "sha": def_sha, "file": def_path,
                 "span": format!("{def_path}:{}:{}..{}:{}", r(0), r(1), r(2), r(3)),
             });
             repos.push(def_repo.clone());
@@ -377,9 +331,11 @@ pub fn capsule(
                 let raw_refs = work.take_symbol_refs(sym, None)?;
                 let mut refs = work.checked(raw_refs)?;
                 refs.sort_by(|a, b| {
-                    let ra = a.1.proof["range"].to_string();
-                    let rb = b.1.proof["range"].to_string();
-                    (&a.1.src, ra, &a.0).cmp(&(&b.1.src, rb, &b.0))
+                    (&a.1.src, a.1.proof["range"].to_string(), &a.0).cmp(&(
+                        &b.1.src,
+                        b.1.proof["range"].to_string(),
+                        &b.0,
+                    ))
                 });
                 let mut extra_repos = BTreeSet::new();
                 for (bid, edge) in refs {
@@ -392,23 +348,10 @@ pub fn capsule(
                         .and_then(Value::as_object)
                         .and_then(|m| m.get(&def_repo))
                         .and_then(Value::as_str);
-                    let er = |i: usize| {
-                        edge.proof["range"]
-                            .as_array()
-                            .and_then(|a| a.get(i))
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0)
-                            + 1
-                    };
+                    let er = |i| range_1based(&edge.proof, i);
                     let mut item = json!({
-                        "repo": c_repo,
-                        "sha": c_sha,
-                        "pin": pin,
-                        "file": c_file,
-                        "line": er(0),
-                        "column": er(1),
-                        "end_line": er(2),
-                        "end_column": er(3),
+                        "repo": c_repo, "sha": c_sha, "pin": pin, "file": c_file,
+                        "line": er(0), "column": er(1), "end_line": er(2), "end_column": er(3),
                     });
                     if let Some(snip) = read_snippet(opts.workspace_root, c_file, er(0) as usize) {
                         item["snippet"] = json!(snip);
@@ -419,10 +362,7 @@ pub fn capsule(
                         pins_map.insert(
                             c_repo.clone(),
                             json!({
-                                "repo": c_repo,
-                                "provider": def_repo,
-                                "pinned_sha": pin,
-                                "provider_sha": def_sha,
+                                "repo": c_repo, "provider": def_repo, "pinned_sha": pin, "provider_sha": def_sha,
                                 "status": if pin == Some(def_sha.as_str()) { "MATCH" } else { "PIN_MISMATCH" },
                             }),
                         );
@@ -473,46 +413,6 @@ pub fn capsule(
     Ok(payload)
 }
 
-pub fn extract_exports(path: &str, text: &str) -> BTreeMap<String, Vec<String>> {
-    let mut out = BTreeMap::new();
-    let parse_params = |raw: &str| -> Vec<String> {
-        raw.split(',')
-            .filter_map(|p| {
-                let name = p.split(':').next()?.trim();
-                let clean = name.strip_prefix("...").unwrap_or(name).trim();
-                if clean.is_empty() || clean == "self" || clean == "&self" || clean == "&mut self" {
-                    None
-                } else {
-                    Some(clean.to_string())
-                }
-            })
-            .collect()
-    };
-    if path.ends_with(".py") {
-        for cap in PY_DEF.captures_iter(text) {
-            let name = &cap[1];
-            if !name.starts_with('_') {
-                out.insert(name.to_string(), parse_params(&cap[2]));
-            }
-        }
-    } else if path.ends_with(".rs") {
-        for cap in RS_PUB_FN.captures_iter(text) {
-            out.insert(cap[1].to_string(), parse_params(&cap[2]));
-        }
-        for cap in RS_PUB_TYPE.captures_iter(text) {
-            out.entry(cap[1].to_string()).or_default();
-        }
-    } else {
-        for cap in TS_EXPORT_FN.captures_iter(text) {
-            out.insert(cap[1].to_string(), parse_params(&cap[2]));
-        }
-        for cap in TS_EXPORT_VAR.captures_iter(text) {
-            out.entry(cap[1].to_string()).or_default();
-        }
-    }
-    out
-}
-
 fn infer_overlay_repo(work: &Investigation<'_>, rel_paths: &[String]) -> Result<String> {
     let mut cands = BTreeSet::new();
     for row in work.rows.values() {
@@ -542,15 +442,17 @@ fn git_head_text(workspace_root: &Path, rel: &str) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(workspace_root)
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            workspace_root.parent().unwrap_or(workspace_root),
+        )
         .arg("show")
-        .arg(format!("HEAD:{rel}"))
+        .arg(format!("HEAD:./{rel}"))
         .output()
         .ok()?;
-    if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).to_string())
-    } else {
-        None
-    }
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 fn base_params_from_scip(defs: &[(String, crate::model::Edge)]) -> BTreeMap<String, Vec<String>> {
@@ -601,8 +503,9 @@ pub fn overlay(
         ));
     }
     let mut checked_files = Vec::new();
+    let ws = ConfinedDir::open(opts.workspace_root)?;
     for rel in opts.dirty_paths {
-        let full = safe_join(opts.workspace_root, rel)?;
+        let full = ws.resolve_path(rel)?;
         if !full.is_file() {
             return Err(LinchpinError::Usage(format!(
                 "dirty file does not exist: {rel:?}"
@@ -615,14 +518,7 @@ pub fn overlay(
         Some(r) => r.to_string(),
         None => infer_overlay_repo(&work, opts.dirty_paths)?,
     };
-    let bids: Vec<String> = work
-        .repos
-        .get(&repo_id(&target_repo)?)
-        .into_iter()
-        .flatten()
-        .filter(|r| r.get("status").and_then(Value::as_str) == Some("indexed"))
-        .filter_map(|r| r.get("batch").and_then(Value::as_str).map(String::from))
-        .collect();
+    let bids = indexed_batches(&work, &target_repo)?;
     if bids.is_empty() {
         work.gaps.insert(Gap::new(
             "UNINDEXED",
@@ -672,23 +568,34 @@ pub fn overlay(
             };
             sig_deltas.insert(sym, status);
         }
-        match &base_text {
-            Some(bt) => {
-                let d = TextDiff::from_lines(bt.as_str(), cur_text.as_str());
-                for change in d.iter_all_changes() {
-                    if change.tag() == similar::ChangeTag::Insert {
-                        for m in GUARD_PAT.find_iter(change.value()) {
-                            behavioral.insert(m.as_str().to_string());
-                        }
-                    }
-                }
-            }
-            None => {
-                for m in GUARD_PAT.find_iter(&cur_text) {
-                    behavioral.insert(m.as_str().to_string());
-                }
-            }
+        for sym in base_exports.keys() {
+            sig_deltas
+                .entry(sym.clone())
+                .or_insert_with(|| "removed".to_string());
         }
+        let inserted_lines: Option<BTreeSet<usize>> = base_text.as_ref().map(|bt| {
+            let d = TextDiff::from_lines(bt.as_str(), cur_text.as_str());
+            let mut lines = BTreeSet::new();
+            let mut line_no = 0usize;
+            for change in d.iter_all_changes() {
+                match change.tag() {
+                    similar::ChangeTag::Insert => {
+                        line_no += 1;
+                        lines.insert(line_no);
+                    }
+                    similar::ChangeTag::Equal => {
+                        line_no += 1;
+                    }
+                    similar::ChangeTag::Delete => {}
+                }
+            }
+            lines
+        });
+        behavioral.extend(extract_behavioral_guards(
+            &rel,
+            &cur_text,
+            inserted_lines.as_ref(),
+        ));
         let symbols: BTreeSet<String> = defs.into_iter().map(|(_, e)| e.src).collect();
         for sym in symbols {
             let raw_refs = work.take_symbol_refs(&sym, None)?;
@@ -741,6 +648,91 @@ pub struct WaveOptions<'a> {
     pub design_doc_threshold: usize,
 }
 
+fn direct_repo_consumers(
+    work: &mut Investigation<'_>,
+    repo: &str,
+) -> Result<(BTreeSet<String>, bool)> {
+    let mut out = BTreeSet::new();
+    let Ok(rid) = repo_id(repo) else {
+        return Ok((out, false));
+    };
+    // 1) Package-level reverse consumers: repo <- built_from - pkg <- depends_on - consumer_pkg - built_from -> consumer_repo
+    let built_raw = work.take(
+        std::slice::from_ref(&rid),
+        true,
+        Some(&["built_from"]),
+        None,
+        None,
+    )?;
+    let mut frontier: Vec<String> = work
+        .checked(built_raw)?
+        .into_iter()
+        .map(|(_, e)| e.src)
+        .collect();
+    let mut seen_pkgs: BTreeSet<String> = frontier.iter().cloned().collect();
+    let mut hops = 0usize;
+    while !frontier.is_empty() && hops < 4 {
+        let deps_raw = work.take(&frontier, true, Some(&["depends_on"]), None, None)?;
+        let mut step_pkgs = Vec::new();
+        for (_, e) in work.checked(deps_raw)? {
+            if seen_pkgs.insert(e.src.clone()) {
+                step_pkgs.push(e.src);
+            }
+        }
+        if step_pkgs.is_empty() {
+            frontier.clear();
+            break;
+        }
+        let owners = work.take(&step_pkgs, false, Some(&["built_from"]), None, None)?;
+        let mut owned = BTreeSet::new();
+        for (_, e) in work.checked(owners)? {
+            if let Some(r) = e.dst.strip_prefix("repo:") {
+                if r != repo {
+                    out.insert(r.to_string());
+                    owned.insert(e.src);
+                }
+            }
+        }
+        // Only traverse further through unowned (3P) packages so A -> B -> C preserves per-hop edges.
+        frontier = step_pkgs
+            .into_iter()
+            .filter(|p| !owned.contains(p))
+            .collect();
+        hops += 1;
+    }
+    let truncated = hops == 4 && !frontier.is_empty();
+    // 2) SCIP symbol-level consumers: file -> defined_in <- scip <- references - other_file
+    let (file_ids, bids): (Vec<String>, Vec<String>) = work
+        .repos
+        .get(&rid)
+        .into_iter()
+        .flatten()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("indexed"))
+        .fold((Vec::new(), Vec::new()), |(mut fs, mut bs), r| {
+            if let Some(b) = r.get("batch").and_then(Value::as_str) {
+                bs.push(b.to_string());
+            }
+            if let Some(obj) = r.get("files").and_then(Value::as_object) {
+                fs.extend(obj.keys().cloned());
+            }
+            (fs, bs)
+        });
+    if !file_ids.is_empty() && !bids.is_empty() {
+        let defs = work.take(&file_ids, true, Some(&["defined_in"]), Some(&bids), None)?;
+        let syms: BTreeSet<String> = defs.into_iter().map(|(_, e)| e.src).collect();
+        for sym in syms {
+            let refs = work.take_symbol_refs(&sym, None)?;
+            for (r_bid, _) in work.checked(refs)? {
+                let consumer = work.rows[&r_bid]["repo"].as_str().unwrap_or("");
+                if !consumer.is_empty() && consumer != repo {
+                    out.insert(consumer.to_string());
+                }
+            }
+        }
+    }
+    Ok((out, truncated))
+}
+
 pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) -> Result<Value> {
     if !(10..=1000).contains(&opts.max_lines_per_pr) {
         return Err(LinchpinError::Usage(
@@ -771,7 +763,7 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
     let mut by_repo: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
     for (bid, edge) in checked_refs {
         let consumer = work.rows[&bid]["repo"].as_str().unwrap_or("");
-        if consumer != provider_repo {
+        if consumer != provider_repo && !consumer.is_empty() {
             let entry = by_repo.entry(consumer.to_string()).or_default();
             entry
                 .0
@@ -779,49 +771,171 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
             entry.1 += 1;
         }
     }
+
+    // Build transitive consumer DAG across the view using petgraph.
+    let mut all_nodes = BTreeSet::new();
+    all_nodes.insert(provider_repo.clone());
+    let mut edges: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut queue: Vec<String> = Vec::new();
+    for consumer in by_repo.keys() {
+        all_nodes.insert(consumer.clone());
+        edges.insert((provider_repo.clone(), consumer.clone()));
+        queue.push(consumer.clone());
+    }
+    let mut expanded: BTreeSet<String> = BTreeSet::new();
+    expanded.insert(provider_repo.clone());
+    let mark_trunc = |work: &mut Investigation<'_>, target: &str, detail: &str| {
+        work.truncated = true;
+        work.gaps.insert(Gap::new("WAVE_TRUNCATED", target, detail));
+    };
+    while let Some(cur) = queue.pop() {
+        if expanded.contains(&cur) {
+            continue;
+        }
+        if all_nodes.len() >= 128 {
+            mark_trunc(
+                &mut work,
+                &provider_repo,
+                "consumer graph exceeded 128-node bound",
+            );
+            break;
+        }
+        expanded.insert(cur.clone());
+        let (downstream_repos, hops_truncated) = direct_repo_consumers(&mut work, &cur)?;
+        if hops_truncated {
+            mark_trunc(
+                &mut work,
+                &cur,
+                "reverse package traversal exceeded 4-hop bound",
+            );
+        }
+        for downstream in downstream_repos {
+            if !all_nodes.contains(&downstream) && all_nodes.len() >= 128 {
+                mark_trunc(
+                    &mut work,
+                    &provider_repo,
+                    "consumer graph exceeded 128-node bound",
+                );
+                continue;
+            }
+            all_nodes.insert(downstream.clone());
+            edges.insert((cur.clone(), downstream.clone()));
+            if !expanded.contains(&downstream) {
+                queue.push(downstream);
+            }
+        }
+    }
+
+    let mut dag: DiGraphMap<&str, ()> = DiGraphMap::new();
+    for n in &all_nodes {
+        dag.add_node(n.as_str());
+    }
+    for (u, v) in &edges {
+        dag.add_edge(u.as_str(), v.as_str(), ());
+    }
+    let self_loops: BTreeSet<&str> = edges
+        .iter()
+        .filter(|(u, v)| u == v)
+        .map(|(u, _)| u.as_str())
+        .collect();
+    let cond = condensation(dag.into_graph::<u32>(), true);
+    let mut cyclic_nodes: BTreeSet<String> = BTreeSet::new();
+    let mut node_scc = BTreeMap::new();
+    for idx in cond.node_indices() {
+        let members = &cond[idx];
+        if members.len() > 1 || (members.len() == 1 && self_loops.contains(members[0])) {
+            let mut sorted: Vec<&str> = members.clone();
+            sorted.sort_unstable();
+            work.gaps.insert(Gap::new(
+                "CYCLE_DETECTED",
+                &provider_repo,
+                format!("dependency cycle: {}", sorted.join(" -> ")),
+            ));
+            cyclic_nodes.extend(sorted.into_iter().map(String::from));
+        }
+        for &m in members {
+            node_scc.insert(m.to_string(), idx);
+        }
+    }
+    // Topological longest-path layering over the condensed DAG so downstream nodes always trail cycles.
+    let prov_scc = node_scc.get(&provider_repo).copied();
+    let mut scc_layer = BTreeMap::new();
+    if let Some(p) = prov_scc {
+        scc_layer.insert(p, 0);
+    }
+    for idx in toposort(&cond, None).unwrap_or_else(|_| cond.node_indices().collect()) {
+        if Some(idx) != prov_scc {
+            if let Some(max_pred) = cond
+                .neighbors_directed(idx, Direction::Incoming)
+                .filter_map(|pred| scc_layer.get(&pred).copied())
+                .max()
+            {
+                scc_layer.insert(idx, max_pred + 1);
+            }
+        }
+    }
+    let max_acyclic = scc_layer.values().copied().max().unwrap_or(0);
+    let consumers: Vec<String> = all_nodes
+        .iter()
+        .filter(|n| n.as_str() != provider_repo.as_str())
+        .cloned()
+        .collect();
+    let layer: BTreeMap<String, usize> = consumers
+        .iter()
+        .map(|c| {
+            (
+                c.clone(),
+                node_scc
+                    .get(c)
+                    .and_then(|idx| scc_layer.get(idx).copied())
+                    .unwrap_or(max_acyclic + 1),
+            )
+        })
+        .collect();
+
     let summary = work.summary();
     let blocked = !summary["gaps"].as_array().is_none_or(Vec::is_empty)
         || summary["truncated"].as_bool().unwrap_or(false);
-    let reach = by_repo.len();
+    let reach = consumers.len();
     let mut waves = vec![json!({
-        "wave": 1,
-        "repo": provider_repo,
-        "kind": "additive_api",
-        "max_lines": opts.max_lines_per_pr,
+        "wave": 1, "repo": provider_repo, "kind": "additive_api", "max_lines": opts.max_lines_per_pr,
         "proof": format!("Backwards-compatible additive change for intent={}", opts.intent),
     })];
-    for (idx, (consumer, (files, count))) in by_repo.into_iter().enumerate() {
+    let mut ordered: Vec<(usize, &String)> = consumers
+        .iter()
+        .map(|c| (layer.get(c).copied().unwrap_or(1), c))
+        .collect();
+    ordered.sort();
+    for (hop, consumer) in ordered {
+        let (files, count) = by_repo
+            .get(consumer)
+            .map(|(fs, cnt)| (fs.iter().cloned().collect::<Vec<_>>(), *cnt))
+            .unwrap_or_default();
         waves.push(json!({
-            "wave": idx + 2,
-            "repo": consumer,
-            "kind": "caller_migration",
-            "files": files.into_iter().collect::<Vec<_>>(),
-            "ref_count": count,
-            "max_lines": opts.max_lines_per_pr,
-            "proof": "Pin advanced and sibling candidate rebuild green",
+            "wave": hop + 1, "repo": consumer, "kind": "caller_migration", "hop": hop,
+            "transitive": hop > 1, "cyclic": cyclic_nodes.contains(consumer), "files": files,
+            "ref_count": count, "max_lines": opts.max_lines_per_pr, "proof": "Pin advanced and sibling candidate rebuild green",
         }));
     }
+    let retire_wave = waves
+        .iter()
+        .filter_map(|w| w["wave"].as_u64())
+        .max()
+        .unwrap_or(1)
+        + 1;
     waves.push(json!({
-        "wave": waves.len() + 1,
-        "repo": provider_repo,
-        "kind": "retire_deprecated",
-        "max_lines": opts.max_lines_per_pr,
-        "gate": format!("UNLOCKED_WHEN certified_refs({symbol}) == 0 && gaps == 0"),
-        "blocked_by_gaps": blocked,
+        "wave": retire_wave, "repo": provider_repo, "kind": "retire_deprecated", "max_lines": opts.max_lines_per_pr,
+        "gate": format!("UNLOCKED_WHEN certified_refs({symbol}) == 0 && gaps == 0"), "blocked_by_gaps": blocked,
     }));
     Ok(json!({
-        "view": opts.view,
-        "symbol": symbol,
-        "provider_repo": provider_repo,
-        "intent": opts.intent,
-        "max_lines_per_pr": opts.max_lines_per_pr,
-        "reach_repos": reach,
+        "view": opts.view, "symbol": symbol, "provider_repo": provider_repo, "intent": opts.intent,
+        "max_lines_per_pr": opts.max_lines_per_pr, "reach_repos": reach,
         "requires_design_doc": reach >= opts.design_doc_threshold,
-        "coverage": summary["coverage"],
-        "gaps": summary["gaps"],
-        "waves": waves,
+        "coverage": summary["coverage"], "gaps": summary["gaps"], "waves": waves,
     }))
 }
+
+type RuntimeRepos = (BTreeMap<String, usize>, Vec<Value>, Vec<Value>, bool);
 
 fn collect_runtime_repos(
     store: &dyn Store,
@@ -830,7 +944,7 @@ fn collect_runtime_repos(
     fault_span: Option<&str>,
     depth: usize,
     scope: &AuthorizedScope,
-) -> Result<(BTreeSet<String>, Vec<Value>, Vec<Value>)> {
+) -> Result<RuntimeRepos> {
     let mut work = Investigation::open(store, view_name, 500, scope)?;
     if !work.exists(service)? {
         let g = work
@@ -838,7 +952,7 @@ fn collect_runtime_repos(
             .iter()
             .map(|x| serde_json::to_value(x).unwrap())
             .collect();
-        return Ok((BTreeSet::new(), Vec::new(), g));
+        return Ok((BTreeMap::new(), Vec::new(), g, work.truncated));
     }
     let opts = WalkOptions {
         reverse: false,
@@ -856,10 +970,13 @@ fn collect_runtime_repos(
         one_hop: false,
     };
     let res = work.walk(&[service.to_string()], &opts)?;
-    let mut repos = BTreeSet::new();
-    let mut matched_spans = Vec::new();
+    let (mut repos, mut matched_spans, mut g_edges) = (BTreeSet::new(), Vec::new(), Vec::new());
     for edge in res["edges"].as_array().into_iter().flatten() {
-        if let Some(dst) = edge.get("dst").and_then(Value::as_str) {
+        if let (Some(src), Some(dst)) = (
+            edge.get("src").and_then(Value::as_str),
+            edge.get("dst").and_then(Value::as_str),
+        ) {
+            g_edges.push((src.to_string(), dst.to_string()));
             if let Some(r) = dst.strip_prefix("repo:") {
                 repos.insert(r.to_string());
             }
@@ -868,9 +985,9 @@ fn collect_runtime_repos(
             let kind = edge.get("kind").and_then(Value::as_str).unwrap_or("");
             if matches!(kind, "observed_rpc" | "observed_event") {
                 let proof = &edge["proof"];
-                let s1 = proof.get("span_id").and_then(Value::as_str);
-                let s2 = proof.get("peer_span_id").and_then(Value::as_str);
-                if s1 == Some(span) || s2 == Some(span) {
+                if proof.get("span_id").and_then(Value::as_str) == Some(span)
+                    || proof.get("peer_span_id").and_then(Value::as_str) == Some(span)
+                {
                     matched_spans.push(proof.clone());
                 }
             }
@@ -888,29 +1005,41 @@ fn collect_runtime_repos(
             continue;
         }
         let rname = row.get("repo").and_then(Value::as_str).unwrap_or("");
-        if let Some(p) = row.get("purl").and_then(Value::as_str) {
-            if nodes.contains(p) {
+        let Ok(rnode) = repo_id(rname) else { continue };
+        for id in row
+            .get("purl")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .into_iter()
+            .chain(crate::engine::row_service_id(row))
+        {
+            if nodes.contains(&id) {
                 repos.insert(rname.to_string());
-            }
-        }
-        if let Some(props) = row.get("service").and_then(Value::as_object) {
-            if let (Some(ns), Some(name), Some(env)) = (
-                props.get("service.namespace").and_then(Value::as_str),
-                props.get("service.name").and_then(Value::as_str),
-                props
-                    .get("deployment.environment.name")
-                    .and_then(Value::as_str),
-            ) {
-                if let Ok(sid) = service_id(ns, name, env) {
-                    if nodes.contains(&sid) {
-                        repos.insert(rname.to_string());
-                    }
-                }
+                g_edges.push((id, rnode.clone()));
             }
         }
     }
+    let mut graph: DiGraphMap<&str, u32> = DiGraphMap::new();
+    graph.add_node(service);
+    for (s, d) in &g_edges {
+        graph.add_edge(s.as_str(), d.as_str(), 1);
+    }
+    let distances = dijkstra(&graph, service, None, |e| *e.2);
+    let mut repo_dists = BTreeMap::new();
+    for r in repos {
+        let Ok(rnode) = repo_id(&r) else {
+            continue;
+        };
+        let hop = distances
+            .get(rnode.as_str())
+            .map(|&d| d as usize)
+            .unwrap_or(depth);
+        repo_dists.insert(r, hop);
+    }
     let gaps = res["gaps"].as_array().cloned().unwrap_or_default();
-    Ok((repos, matched_spans, gaps))
+    let truncated = res["truncated"].as_bool().unwrap_or(false)
+        || res["frontier_remaining"].as_bool().unwrap_or(false);
+    Ok((repo_dists, matched_spans, gaps, truncated))
 }
 
 pub fn bisect(
@@ -922,16 +1051,26 @@ pub fn bisect(
     depth: usize,
     scope: &AuthorizedScope,
 ) -> Result<Value> {
+    if !(1..=32).contains(&depth) {
+        return Err(LinchpinError::Usage("depth must be in 1..=32".to_string()));
+    }
     if !service.starts_with("service:") {
         return Err(LinchpinError::Usage(
             "service must start with 'service:'".to_string(),
         ));
     }
-    let (head_repos, head_spans, head_gaps) =
+    let (head_repos, head_spans, head_gaps, head_trunc) =
         collect_runtime_repos(store, head_view, service, fault_span, depth, scope)?;
-    let (base_repos, base_spans, base_gaps) =
+    let (base_repos, base_spans, base_gaps, base_trunc) =
         collect_runtime_repos(store, base_view, service, fault_span, depth, scope)?;
-    let implicated: Vec<String> = head_repos.union(&base_repos).cloned().collect();
+    let mut repo_hops: BTreeMap<String, usize> = base_repos;
+    for (r, d) in head_repos {
+        repo_hops
+            .entry(r)
+            .and_modify(|cur| *cur = (*cur).min(d))
+            .or_insert(d);
+    }
+    let implicated: Vec<String> = repo_hops.keys().cloned().collect();
     let base_work = Investigation::open(store, base_view, 500, scope)?;
     let mut rollback_commits = BTreeMap::new();
     for repo in &implicated {
@@ -957,21 +1096,26 @@ pub fn bisect(
         let changed = d["changed"].as_array().cloned().unwrap_or_default();
         let score: i64 =
             (if changed.is_empty() { 0 } else { 10 }) + (if codes.is_empty() { 0 } else { 5 });
+        let hop_distance = repo_hops.get(repo).copied().unwrap_or(depth);
         suspects.push((
             -score,
+            hop_distance,
             repo.clone(),
             json!({
                 "repo": repo,
                 "score": score,
+                "hop_distance": hop_distance,
                 "changed_files": changed,
                 "gap_codes": codes.into_iter().collect::<Vec<_>>(),
                 "coverage": d["coverage"],
             }),
         ));
     }
-    suspects.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let suspect_changes: Vec<Value> = suspects.into_iter().map(|s| s.2).collect();
+    suspects.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    let suspect_changes: Vec<Value> = suspects.into_iter().map(|s| s.3).collect();
     let coverage = if implicated.is_empty()
+        || head_trunc
+        || base_trunc
         || suspect_changes
             .iter()
             .any(|s| s["coverage"].as_str() == Some("partial"))

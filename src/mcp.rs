@@ -3,16 +3,153 @@
 
 use crate::auth::AuthorizedScope;
 use crate::engine::{diff, filter_view_for_scope, query, QueryRequest};
-use crate::model::{LinchpinError, Operation, Result};
+use crate::model::{ConfinedDir, LinchpinError, Operation, Result};
 use crate::primitives::{
     bisect, capsule, overlay, wave, CapsuleOptions, OverlayOptions, WaveOptions,
 };
 use crate::search::{run_refs, run_search, run_zoekt_search, RefsRequest};
 use crate::store::Store;
+use schemars::{schema_for, JsonSchema};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
-use std::str::FromStr;
+
+const MAX_MCP_LINE: usize = 2 * 1024 * 1024;
+fn def_n<const N: usize>() -> usize {
+    N
+}
+fn default_true() -> bool {
+    true
+}
+fn default_intent() -> String {
+    "change_signature".to_string()
+}
+fn check_range(field: &str, v: usize, min: usize, max: usize) -> Result<()> {
+    if (min..=max).contains(&v) {
+        Ok(())
+    } else {
+        Err(LinchpinError::Usage(format!(
+            "{field} must be in {min}..={max}, got {v}"
+        )))
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ViewArgs {
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct QueryArgs {
+    view: String,
+    op: Operation,
+    node: String,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default = "def_n::<6>")]
+    #[schemars(range(min = 1, max = 32))]
+    depth: usize,
+    #[serde(default = "def_n::<500>")]
+    #[schemars(range(min = 1, max = 5000))]
+    limit: usize,
+    #[serde(default)]
+    kinds: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct DiffArgs {
+    view: String,
+    head: String,
+    repo: String,
+    #[serde(default = "def_n::<6>")]
+    #[schemars(range(min = 1, max = 32))]
+    depth: usize,
+    #[serde(default = "def_n::<500>")]
+    #[schemars(range(min = 1, max = 5000))]
+    limit: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SearchArgs {
+    view: String,
+    text: String,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    zoekt: bool,
+    #[serde(default = "def_n::<20>")]
+    #[schemars(range(min = 1, max = 200))]
+    limit: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RefsArgs {
+    view: String,
+    repo: String,
+    file: String,
+    #[schemars(range(min = 1))]
+    line: usize,
+    #[schemars(range(min = 1))]
+    column: usize,
+    #[serde(default)]
+    encoding: Option<String>,
+    #[serde(default = "def_n::<20>")]
+    #[schemars(range(min = 1, max = 200))]
+    limit: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CapsuleArgs {
+    view: String,
+    focus: String,
+    #[serde(default = "def_n::<2>")]
+    #[schemars(range(min = 1, max = 4))]
+    radius_hops: usize,
+    #[serde(default = "def_n::<3500>")]
+    #[schemars(range(min = 256, max = 32000))]
+    max_tokens: usize,
+    #[serde(default)]
+    include: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct OverlayArgs {
+    base_view: String,
+    #[serde(default)]
+    workspace_root: Option<String>,
+    dirty_paths: Vec<String>,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default = "default_true")]
+    check_contracts: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct WaveArgs {
+    view: String,
+    target_symbol: String,
+    #[serde(default = "default_intent")]
+    intent: String,
+    #[serde(default = "def_n::<100>")]
+    #[schemars(range(min = 10, max = 1000))]
+    max_lines_per_pr: usize,
+    #[serde(default = "def_n::<2>")]
+    #[schemars(range(min = 1))]
+    design_doc_threshold: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct BisectArgs {
+    base_view: String,
+    head_view: String,
+    service: String,
+    #[serde(default)]
+    fault_span: Option<String>,
+    #[serde(default = "def_n::<6>")]
+    #[schemars(range(min = 1, max = 32))]
+    depth: usize,
+}
 
 fn read_annotations() -> Value {
     json!({
@@ -23,158 +160,59 @@ fn read_annotations() -> Value {
     })
 }
 
+fn tool_def<T: JsonSchema>(name: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "annotations": read_annotations(),
+        "inputSchema": serde_json::to_value(schema_for!(T)).unwrap_or_else(|_| json!({"type": "object"})),
+    })
+}
+
 pub fn tool_definitions() -> Value {
-    let ro = read_annotations();
     json!([
-        {
-            "name": "view",
-            "description": "Show immutable view metadata, pinned commits, and indexing gaps.",
-            "annotations": ro,
-            "inputSchema": {
-                "type": "object",
-                "properties": {"name": {"type": "string"}},
-                "required": ["name"]
-            }
-        },
-        {
-            "name": "query",
-            "description": "Traverse a pinned cross-repository graph using Roaring bitmap postings and exact SCIP descriptors.",
-            "annotations": ro,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "view": {"type": "string"},
-                    "op": {"type": "string", "enum": ["direct", "deps", "reverse", "rdeps", "path", "blast"]},
-                    "node": {"type": "string"},
-                    "to": {"type": ["string", "null"]},
-                    "depth": {"type": "integer", "minimum": 1, "maximum": 32},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 5000},
-                    "kinds": {"type": ["array", "null"], "items": {"type": "string"}}
-                },
-                "required": ["view", "op", "node"]
-            }
-        },
-        {
-            "name": "diff",
-            "description": "Compare repo across base and head views to compute cross-repo blast radius and gaps.",
-            "annotations": ro,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "view": {"type": "string"},
-                    "head": {"type": "string"},
-                    "repo": {"type": "string"},
-                    "depth": {"type": "integer", "minimum": 1, "maximum": 32},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 5000}
-                },
-                "required": ["view", "head", "repo"]
-            }
-        },
-        {
-            "name": "search",
-            "description": "Discover SCIP definition candidates or Zoekt file matches inside a pinned view.",
-            "annotations": ro,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "view": {"type": "string"},
-                    "text": {"type": "string"},
-                    "repo": {"type": ["string", "null"]},
-                    "zoekt": {"type": "boolean"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 200}
-                },
-                "required": ["view", "text"]
-            }
-        },
-        {
-            "name": "refs",
-            "description": "Resolve an exact 1-based source position and return pin-verified compiler references.",
-            "annotations": ro,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "view": {"type": "string"},
-                    "repo": {"type": "string"},
-                    "file": {"type": "string"},
-                    "line": {"type": "integer", "minimum": 1},
-                    "column": {"type": "integer", "minimum": 1},
-                    "encoding": {"type": ["string", "null"]},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 200}
-                },
-                "required": ["view", "repo", "file", "line", "column"]
-            }
-        },
-        {
-            "name": "linchpin_capsule",
-            "description": "Assemble a deterministic, token-budgeted cross-repo context capsule.",
-            "annotations": ro,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "view": {"type": "string"},
-                    "focus": {"type": "string"},
-                    "radius_hops": {"type": "integer", "minimum": 1, "maximum": 4},
-                    "max_tokens": {"type": "integer", "minimum": 256, "maximum": 32000},
-                    "include": {"type": ["array", "null"], "items": {"type": "string"}}
-                },
-                "required": ["view", "focus"]
-            }
-        },
-        {
-            "name": "linchpin_overlay",
-            "description": "Evaluate dirty uncommitted files against an immutable base view without mutating state.",
-            "annotations": ro,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "base_view": {"type": "string"},
-                    "workspace_root": {"type": "string"},
-                    "dirty_paths": {"type": "array", "items": {"type": "string"}},
-                    "repo": {"type": ["string", "null"]},
-                    "check_contracts": {"type": "boolean"}
-                },
-                "required": ["base_view", "workspace_root", "dirty_paths"]
-            }
-        },
-        {
-            "name": "linchpin_wave",
-            "description": "Synthesize a compatibility-ordered multi-repo PR migration wave plan.",
-            "annotations": ro,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "view": {"type": "string"},
-                    "target_symbol": {"type": "string"},
-                    "intent": {"type": "string"},
-                    "max_lines_per_pr": {"type": "integer", "minimum": 10, "maximum": 1000},
-                    "design_doc_threshold": {"type": "integer", "minimum": 1}
-                },
-                "required": ["view", "target_symbol"]
-            }
-        },
-        {
-            "name": "linchpin_bisect",
-            "description": "Trace a runtime service or fault span back to changed repo pins and a rollback target.",
-            "annotations": ro,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "base_view": {"type": "string"},
-                    "head_view": {"type": "string"},
-                    "service": {"type": "string"},
-                    "fault_span": {"type": ["string", "null"]},
-                    "depth": {"type": "integer", "minimum": 1, "maximum": 32}
-                },
-                "required": ["base_view", "head_view", "service"]
-            }
-        }
+        tool_def::<ViewArgs>(
+            "view",
+            "Show immutable view metadata, pinned commits, and indexing gaps.",
+        ),
+        tool_def::<QueryArgs>(
+            "query",
+            "Traverse a pinned cross-repository graph using Roaring bitmap postings and exact SCIP descriptors.",
+        ),
+        tool_def::<DiffArgs>(
+            "diff",
+            "Compare repo across base and head views to compute cross-repo blast radius and gaps.",
+        ),
+        tool_def::<SearchArgs>(
+            "search",
+            "Discover SCIP definition candidates or Zoekt file matches inside a pinned view.",
+        ),
+        tool_def::<RefsArgs>(
+            "refs",
+            "Resolve an exact 1-based source position and return pin-verified compiler references.",
+        ),
+        tool_def::<CapsuleArgs>(
+            "linchpin_capsule",
+            "Assemble a deterministic, token-budgeted cross-repo context capsule.",
+        ),
+        tool_def::<OverlayArgs>(
+            "linchpin_overlay",
+            "Evaluate dirty uncommitted files against an immutable base view without mutating state.",
+        ),
+        tool_def::<WaveArgs>(
+            "linchpin_wave",
+            "Synthesize a compatibility-ordered multi-repo PR migration wave plan.",
+        ),
+        tool_def::<BisectArgs>(
+            "linchpin_bisect",
+            "Trace a runtime service or fault span back to changed repo pins and a rollback target.",
+        ),
     ])
 }
 
-fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| LinchpinError::Usage(format!("missing string argument '{key}'")))
+fn parse_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T> {
+    serde_json::from_value(args.clone())
+        .map_err(|e| LinchpinError::Usage(format!("invalid tool arguments: {e}")))
 }
 
 async fn dispatch_tool(
@@ -185,81 +223,80 @@ async fn dispatch_tool(
     allowed_workspace_root: Option<&Path>,
 ) -> Result<Value> {
     match name {
-        "view" => store
-            .view(req_str(args, "name")?)
-            .map(|data| filter_view_for_scope(data, scope)),
+        "view" => {
+            let a: ViewArgs = parse_args(args)?;
+            store
+                .view(&a.name)
+                .map(|data| filter_view_for_scope(data, scope))
+        }
         "query" => {
-            let op = Operation::from_str(req_str(args, "op")?)?;
-            let kinds: Option<Vec<&str>> = args
-                .get("kinds")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).collect());
+            let a: QueryArgs = parse_args(args)?;
+            check_range("depth", a.depth, 1, 32)?;
+            check_range("limit", a.limit, 1, 5000)?;
+            let kinds: Option<Vec<&str>> = a
+                .kinds
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
             query(
                 store,
                 &QueryRequest {
-                    view: req_str(args, "view")?,
-                    op,
-                    node: req_str(args, "node")?,
-                    to: args.get("to").and_then(Value::as_str),
-                    depth: args.get("depth").and_then(Value::as_u64).unwrap_or(6) as usize,
-                    limit: args.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize,
+                    view: &a.view,
+                    op: a.op,
+                    node: &a.node,
+                    to: a.to.as_deref(),
+                    depth: a.depth,
+                    limit: a.limit,
                     kinds: kinds.as_deref(),
                 },
                 scope,
             )
         }
-        "diff" => diff(
-            store,
-            req_str(args, "view")?,
-            req_str(args, "head")?,
-            req_str(args, "repo")?,
-            args.get("depth").and_then(Value::as_u64).unwrap_or(6) as usize,
-            args.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize,
-            scope,
-        ),
+        "diff" => {
+            let a: DiffArgs = parse_args(args)?;
+            check_range("depth", a.depth, 1, 32)?;
+            check_range("limit", a.limit, 1, 5000)?;
+            diff(store, &a.view, &a.head, &a.repo, a.depth, a.limit, scope)
+        }
         "search" => {
-            let view = req_str(args, "view")?;
-            let text = req_str(args, "text")?;
-            let repo = args.get("repo").and_then(Value::as_str);
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-            if args.get("zoekt").and_then(Value::as_bool).unwrap_or(false) {
-                run_zoekt_search(store, view, text, repo, limit, scope).await
+            let a: SearchArgs = parse_args(args)?;
+            check_range("limit", a.limit, 1, 200)?;
+            if a.zoekt {
+                run_zoekt_search(store, &a.view, &a.text, a.repo.as_deref(), a.limit, scope).await
             } else {
-                run_search(store, view, text, repo, limit, scope)
+                run_search(store, &a.view, &a.text, a.repo.as_deref(), a.limit, scope)
             }
         }
-        "refs" => run_refs(
-            store,
-            &RefsRequest {
-                view: req_str(args, "view")?,
-                repo: req_str(args, "repo")?,
-                file: req_str(args, "file")?,
-                line: args.get("line").and_then(Value::as_u64).unwrap_or(0) as usize,
-                column: args.get("column").and_then(Value::as_u64).unwrap_or(0) as usize,
-                encoding: args.get("encoding").and_then(Value::as_str),
-                limit: args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize,
-            },
-            scope,
-        ),
+        "refs" => {
+            let a: RefsArgs = parse_args(args)?;
+            check_range("line", a.line, 1, usize::MAX)?;
+            check_range("column", a.column, 1, usize::MAX)?;
+            check_range("limit", a.limit, 1, 200)?;
+            run_refs(
+                store,
+                &RefsRequest {
+                    view: &a.view,
+                    repo: &a.repo,
+                    file: &a.file,
+                    line: a.line,
+                    column: a.column,
+                    encoding: a.encoding.as_deref(),
+                    limit: a.limit,
+                },
+                scope,
+            )
+        }
         "linchpin_capsule" => {
-            let inc: Option<Vec<String>> = args.get("include").and_then(Value::as_array).map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect()
-            });
+            let a: CapsuleArgs = parse_args(args)?;
+            check_range("radius_hops", a.radius_hops, 1, 4)?;
+            check_range("max_tokens", a.max_tokens, 256, 32000)?;
             capsule(
                 store,
                 &CapsuleOptions {
-                    view: req_str(args, "view")?,
-                    focus: req_str(args, "focus")?,
-                    radius_hops: args.get("radius_hops").and_then(Value::as_u64).unwrap_or(2)
-                        as usize,
-                    max_tokens: args
-                        .get("max_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(3500) as usize,
-                    include: inc.as_deref(),
+                    view: &a.view,
+                    focus: &a.focus,
+                    radius_hops: a.radius_hops,
+                    max_tokens: a.max_tokens,
+                    include: a.include.as_deref(),
                     workspace_root: None,
                     presubmit_policy: None,
                 },
@@ -272,75 +309,73 @@ async fn dispatch_tool(
                     "linchpin_overlay requires server-configured --workspace-root or LINCHPIN_WORKSPACE_ROOT".to_string(),
                 ));
             };
-            let root_canon = root
-                .canonicalize()
-                .map_err(|e| LinchpinError::Usage(format!("invalid configured root: {e}")))?;
-            let ws_path = match args.get("workspace_root").and_then(Value::as_str) {
+            let a: OverlayArgs = parse_args(args)?;
+            let root_dir = ConfinedDir::open(root)?;
+            let ws_path = match a.workspace_root.as_deref() {
                 Some(caller_ws) => {
-                    let c = Path::new(caller_ws).canonicalize().map_err(|e| {
-                        LinchpinError::Usage(format!("invalid workspace_root: {e}"))
-                    })?;
-                    if !c.starts_with(&root_canon) {
-                        return Err(LinchpinError::Forbidden(
-                            "workspace_root escapes server-configured root".to_string(),
-                        ));
+                    let p = Path::new(caller_ws);
+                    if p.is_absolute() {
+                        let c = p.canonicalize().map_err(|e| {
+                            LinchpinError::Usage(format!("invalid workspace_root: {e}"))
+                        })?;
+                        if !c.starts_with(root_dir.root()) {
+                            return Err(LinchpinError::Forbidden(
+                                "workspace_root escapes server-configured root".to_string(),
+                            ));
+                        }
+                        c
+                    } else {
+                        root_dir.resolve_path(caller_ws)?
                     }
-                    c
                 }
-                None => root_canon,
+                None => root_dir.root().to_path_buf(),
             };
-            let dirty: Vec<String> = args
-                .get("dirty_paths")
-                .and_then(Value::as_array)
-                .ok_or_else(|| LinchpinError::Usage("missing dirty_paths array".to_string()))?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect();
             overlay(
                 store,
                 &OverlayOptions {
-                    base_view: req_str(args, "base_view")?,
+                    base_view: &a.base_view,
                     workspace_root: &ws_path,
-                    dirty_paths: &dirty,
-                    repo: args.get("repo").and_then(Value::as_str),
-                    check_contracts: args
-                        .get("check_contracts")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
+                    dirty_paths: &a.dirty_paths,
+                    repo: a.repo.as_deref(),
+                    check_contracts: a.check_contracts,
                 },
                 scope,
             )
         }
-        "linchpin_wave" => wave(
-            store,
-            &WaveOptions {
-                view: req_str(args, "view")?,
-                target_symbol: req_str(args, "target_symbol")?,
-                intent: args
-                    .get("intent")
-                    .and_then(Value::as_str)
-                    .unwrap_or("change_signature"),
-                max_lines_per_pr: args
-                    .get("max_lines_per_pr")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(100) as usize,
-                design_doc_threshold: args
-                    .get("design_doc_threshold")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(2) as usize,
-            },
-            scope,
-        ),
-        "linchpin_bisect" => bisect(
-            store,
-            req_str(args, "base_view")?,
-            req_str(args, "head_view")?,
-            req_str(args, "service")?,
-            args.get("fault_span").and_then(Value::as_str),
-            args.get("depth").and_then(Value::as_u64).unwrap_or(6) as usize,
-            scope,
-        ),
+        "linchpin_wave" => {
+            let a: WaveArgs = parse_args(args)?;
+            check_range("max_lines_per_pr", a.max_lines_per_pr, 10, 1000)?;
+            check_range(
+                "design_doc_threshold",
+                a.design_doc_threshold,
+                1,
+                usize::MAX,
+            )?;
+            wave(
+                store,
+                &WaveOptions {
+                    view: &a.view,
+                    target_symbol: &a.target_symbol,
+                    intent: &a.intent,
+                    max_lines_per_pr: a.max_lines_per_pr,
+                    design_doc_threshold: a.design_doc_threshold,
+                },
+                scope,
+            )
+        }
+        "linchpin_bisect" => {
+            let a: BisectArgs = parse_args(args)?;
+            check_range("depth", a.depth, 1, 32)?;
+            bisect(
+                store,
+                &a.base_view,
+                &a.head_view,
+                &a.service,
+                a.fault_span.as_deref(),
+                a.depth,
+                scope,
+            )
+        }
         _ => Err(LinchpinError::Usage(format!("unknown tool: {name}"))),
     }
 }
@@ -352,78 +387,87 @@ pub async fn run_stdio_mcp(
 ) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = io::BufWriter::new(stdout.lock());
-    for line_res in stdin.lock().lines() {
-        let line = line_res?;
+    let mut emit = |v: Value| -> Result<()> {
+        writeln!(out, "{v}")?;
+        out.flush()?;
+        Ok(())
+    };
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if (&mut reader)
+            .take((MAX_MCP_LINE + 1) as u64)
+            .read_line(&mut line)?
+            == 0
+        {
+            break;
+        }
+        if line.len() > MAX_MCP_LINE {
+            if !line.ends_with('\n') {
+                loop {
+                    let buf = reader.fill_buf()?;
+                    if buf.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    let len = buf.len();
+                    reader.consume(len);
+                }
+            }
+            emit(
+                json!({"jsonrpc": "2.0", "id": Value::Null, "error": {"code": -32600, "message": "request exceeds 2 MiB limit"}}),
+            )?;
+            continue;
+        }
         if line.trim().is_empty() {
             continue;
         }
         let req: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
-                let err = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": {"code": -32700, "message": format!("parse error: {e}")},
-                });
-                writeln!(out, "{err}")?;
-                out.flush()?;
+                emit(
+                    json!({"jsonrpc": "2.0", "id": Value::Null, "error": {"code": -32700, "message": format!("parse error: {e}")}}),
+                )?;
                 continue;
             }
         };
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let Some(id) = req.get("id").cloned() else {
-            // JSON-RPC notification (e.g., notifications/initialized) has no response.
             continue;
         };
         let response = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "linchpin", "version": env!("CARGO_PKG_VERSION")},
-                }
-            }),
+            "initialize" => json!({"jsonrpc": "2.0", "id": id, "result": {
+                "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                "serverInfo": {"name": "linchpin", "version": env!("CARGO_PKG_VERSION")},
+            }}),
             "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {"tools": tool_definitions()},
-            }),
-            "tools/call" => {
-                let params = &req["params"];
-                let tname = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let targs = params.get("arguments").unwrap_or(&Value::Null);
-                match dispatch_tool(store, tname, targs, scope, workspace_root).await {
-                    Ok(val) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{"type": "text", "text": serde_json::to_string(&val)?}],
-                            "structuredContent": val,
-                            "isError": false,
-                        }
-                    }),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{"type": "text", "text": e.to_string()}],
-                            "isError": true,
-                        }
-                    }),
-                }
+            "tools/list" => {
+                json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tool_definitions()}})
             }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32601, "message": format!("method not found: {method}")},
-            }),
+            "tools/call" => {
+                let p = &req["params"];
+                let tname = p.get("name").and_then(Value::as_str).unwrap_or("");
+                let targs = p.get("arguments").unwrap_or(&Value::Null);
+                let res = match dispatch_tool(store, tname, targs, scope, workspace_root).await {
+                    Ok(val) => {
+                        json!({"content": [{"type": "text", "text": serde_json::to_string(&val)?}], "structuredContent": val, "isError": false})
+                    }
+                    Err(e) => {
+                        json!({"content": [{"type": "text", "text": e.to_string()}], "isError": true})
+                    }
+                };
+                json!({"jsonrpc": "2.0", "id": id, "result": res})
+            }
+            _ => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("method not found: {method}")}})
+            }
         };
-        writeln!(out, "{response}")?;
-        out.flush()?;
+        emit(response)?;
     }
     Ok(())
 }

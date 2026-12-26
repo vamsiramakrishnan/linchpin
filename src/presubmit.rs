@@ -1,7 +1,7 @@
 //! Two-axis presubmit selection separating check execution health from epistemic coverage.
 
 use crate::auth::AuthorizedScope;
-use crate::checks::{load_plan, run_selected, CheckSpec};
+use crate::checks::{load_plan_bytes, run_selected, CheckSpec};
 use crate::engine::diff;
 use crate::model::{sha256_hex, LinchpinError, Result};
 use crate::store::Store;
@@ -33,12 +33,10 @@ fn validate_entry(names: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn policy_for(
-    policy_path: &Path,
-    plan_path: &Path,
-) -> Result<(PresubmitPolicy, String, String, BTreeMap<String, CheckSpec>)> {
-    let raw = fs::read(policy_path)?;
-    let text = std::str::from_utf8(&raw)
+type LoadedPolicy = (PresubmitPolicy, String, String, BTreeMap<String, CheckSpec>);
+
+pub fn policy_from_bytes(policy_raw: &[u8], plan_raw: &[u8]) -> Result<LoadedPolicy> {
+    let text = std::str::from_utf8(policy_raw)
         .map_err(|e| LinchpinError::Usage(format!("policy is not valid UTF-8: {e}")))?;
     let val: toml::Value = toml::from_str(text)
         .map_err(|e| LinchpinError::Usage(format!("invalid policy TOML: {e}")))?;
@@ -66,10 +64,7 @@ pub fn policy_for(
             all_names.push(n.to_string());
         }
     };
-    for n in &policy.mandatory {
-        push_unique(n);
-    }
-    for n in &policy.fallback {
+    for n in policy.mandatory.iter().chain(&policy.fallback) {
         push_unique(n);
     }
     for names in policy.repos.values() {
@@ -78,8 +73,12 @@ pub fn policy_for(
             push_unique(n);
         }
     }
-    let (plan_sha, specs) = load_plan(plan_path, &all_names)?;
-    Ok((policy, sha256_hex(&raw), plan_sha, specs))
+    let (plan_sha, specs) = load_plan_bytes(plan_raw, &all_names)?;
+    Ok((policy, sha256_hex(policy_raw), plan_sha, specs))
+}
+
+pub fn policy_for(policy_path: &Path, plan_path: &Path) -> Result<LoadedPolicy> {
+    policy_from_bytes(&fs::read(policy_path)?, &fs::read(plan_path)?)
 }
 
 pub fn select(
@@ -89,7 +88,6 @@ pub fn select(
     let mut order: Vec<String> = Vec::new();
     let mut reasons: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut fallback_reasons = Vec::new();
-
     let mut include = |names: &[String], why: &str| {
         for n in names {
             if !reasons.contains_key(n) {
@@ -98,7 +96,6 @@ pub fn select(
             reasons.entry(n.clone()).or_default().push(why.to_string());
         }
     };
-
     include(&policy.mandatory, "mandatory");
     let mut repos_seen: Vec<String> = Vec::new();
     if let Some(r) = diff_result.get("repo").and_then(Value::as_str) {
@@ -138,11 +135,11 @@ pub fn select(
     if truncated || bounded {
         fallback_reasons.push("bounded".to_string());
     }
-    let changed_empty = diff_result
+    if diff_result
         .get("changed")
         .and_then(Value::as_array)
-        .is_none_or(|a| a.is_empty());
-    if changed_empty {
+        .is_none_or(Vec::is_empty)
+    {
         fallback_reasons.push("no_indexed_change".to_string());
     }
     if !fallback_reasons.is_empty() {
@@ -160,30 +157,35 @@ pub struct PresubmitRequest<'a> {
     pub execute: bool,
 }
 
-pub fn run_presubmit(
+#[allow(clippy::too_many_arguments)]
+pub fn run_presubmit_from_bytes(
     store: &dyn Store,
-    req: &PresubmitRequest<'_>,
+    base: &str,
+    head: &str,
+    repo: &str,
+    policy_raw: &[u8],
+    plan_raw: &[u8],
+    execute: bool,
     scope: &AuthorizedScope,
 ) -> Result<Value> {
-    let (policy, policy_sha, plan_sha, specs) = policy_for(req.policy_path, req.plan_path)?;
-    let diff_res = diff(store, req.base, req.head, req.repo, 6, 500, scope)?;
+    let (policy, policy_sha, plan_sha, specs) = policy_from_bytes(policy_raw, plan_raw)?;
+    let diff_res = diff(store, base, head, repo, 6, 500, scope)?;
     let (selected, reasons, fallback_reasons) = select(&diff_res, &policy);
-    let run_res = run_selected(&selected, &plan_sha, &specs, !req.execute)?;
+    let run_res = run_selected(&selected, &plan_sha, &specs, !execute)?;
     let gap_slice = |side: &str| -> (usize, Vec<Value>) {
         let gaps = diff_res
             .pointer(&format!("/{side}/gaps"))
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let count = gaps.len();
-        (count, gaps)
+        (gaps.len(), gaps)
     };
     let (base_cnt, base_gaps) = gap_slice("base");
     let (head_cnt, head_gaps) = gap_slice("head");
     Ok(json!({
-        "base": req.base,
-        "head": req.head,
-        "repo": req.repo,
+        "base": base,
+        "head": head,
+        "repo": repo,
         "policy_sha256": policy_sha,
         "plan_sha256": plan_sha,
         "coverage": diff_res["coverage"],
@@ -195,4 +197,21 @@ pub fn run_presubmit(
         "advisory": true,
         "run": run_res,
     }))
+}
+
+pub fn run_presubmit(
+    store: &dyn Store,
+    req: &PresubmitRequest<'_>,
+    scope: &AuthorizedScope,
+) -> Result<Value> {
+    run_presubmit_from_bytes(
+        store,
+        req.base,
+        req.head,
+        req.repo,
+        &fs::read(req.policy_path)?,
+        &fs::read(req.plan_path)?,
+        req.execute,
+        scope,
+    )
 }

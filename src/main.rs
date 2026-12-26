@@ -328,14 +328,20 @@ fn brief_diff(result: &Value) -> Value {
     })
 }
 
+#[derive(Clone, Copy)]
+enum ExitKind {
+    Default,
+    Check,
+    Presubmit,
+    Oracle,
+    VerifyPr,
+    Replay,
+}
+
 async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
     let scope = AuthorizedScope::unrestricted_local();
     let mut strict = false;
-    let mut is_check = false;
-    let mut is_presubmit = false;
-    let mut is_oracle = false;
-    let mut is_verify_pr = false;
-    let mut is_replay = false;
+    let mut kind = ExitKind::Default;
     let value = match cmd {
         Commands::Search {
             text,
@@ -402,7 +408,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
                     to: to.as_deref(),
                     depth,
                     limit,
-                    kinds: if krefs.is_empty() { None } else { Some(&krefs) },
+                    kinds: (!krefs.is_empty()).then_some(krefs.as_slice()),
                 },
                 &scope,
             )?
@@ -417,8 +423,15 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             require_complete,
         } => {
             strict = require_complete;
-            let store = open_store()?;
-            let res = diff(store.as_ref(), &base, &head, &repo, depth, limit, &scope)?;
+            let res = diff(
+                open_store()?.as_ref(),
+                &base,
+                &head,
+                &repo,
+                depth,
+                limit,
+                &scope,
+            )?;
             if brief {
                 brief_diff(&res)
             } else {
@@ -426,8 +439,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             }
         }
         Commands::Ingest { manifest, base } => {
-            let store = open_store()?;
-            ingest(store.as_ref(), &manifest, base.as_deref())?
+            ingest(open_store()?.as_ref(), &manifest, base.as_deref())?
         }
         Commands::View { name } => open_store()?.view(&name)?,
         Commands::Pointer { action } => {
@@ -450,7 +462,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             plan,
             dry_run,
         } => {
-            is_check = true;
+            kind = ExitKind::Check;
             let (sha, specs) = load_plan(&plan, &names)?;
             run_selected(&names, &sha, &specs, dry_run)?
         }
@@ -463,10 +475,9 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             plan,
             run,
         } => {
-            is_presubmit = true;
-            let store = open_store()?;
+            kind = ExitKind::Presubmit;
             run_presubmit(
-                store.as_ref(),
+                open_store()?.as_ref(),
                 &PresubmitRequest {
                     base: &base,
                     head: &head,
@@ -485,8 +496,12 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             proposed,
         } => {
             let doc: Value = serde_json::from_slice(&std::fs::read(report)?)?;
-            let out = ratchet::check(&tool, &doc, &trusted_base, proposed.as_deref())?;
-            serde_json::to_value(out)?
+            serde_json::to_value(ratchet::check(
+                &tool,
+                &doc,
+                &trusted_base,
+                proposed.as_deref(),
+            )?)?
         }
         Commands::Capsule {
             view,
@@ -498,9 +513,8 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             require_complete,
         } => {
             strict = require_complete;
-            let store = open_store()?;
             capsule(
-                store.as_ref(),
+                open_store()?.as_ref(),
                 &CapsuleOptions {
                     view: &view,
                     focus: &focus,
@@ -518,58 +532,49 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             workspace_root,
             dirty_paths,
             repo,
-        } => {
-            let store = open_store()?;
-            overlay(
-                store.as_ref(),
-                &OverlayOptions {
-                    base_view: &base_view,
-                    workspace_root: &workspace_root,
-                    dirty_paths: &dirty_paths,
-                    repo: repo.as_deref(),
-                    check_contracts: true,
-                },
-                &scope,
-            )?
-        }
+        } => overlay(
+            open_store()?.as_ref(),
+            &OverlayOptions {
+                base_view: &base_view,
+                workspace_root: &workspace_root,
+                dirty_paths: &dirty_paths,
+                repo: repo.as_deref(),
+                check_contracts: true,
+            },
+            &scope,
+        )?,
         Commands::Wave {
             view,
             symbol,
             intent,
             max_lines,
             design_doc_threshold,
-        } => {
-            let store = open_store()?;
-            wave(
-                store.as_ref(),
-                &WaveOptions {
-                    view: &view,
-                    target_symbol: &symbol,
-                    intent: &intent,
-                    max_lines_per_pr: max_lines,
-                    design_doc_threshold,
-                },
-                &scope,
-            )?
-        }
+        } => wave(
+            open_store()?.as_ref(),
+            &WaveOptions {
+                view: &view,
+                target_symbol: &symbol,
+                intent: &intent,
+                max_lines_per_pr: max_lines,
+                design_doc_threshold,
+            },
+            &scope,
+        )?,
         Commands::Bisect {
             base_view,
             head_view,
             service,
             fault_span,
             depth,
-        } => {
-            let store = open_store()?;
-            bisect(
-                store.as_ref(),
-                &base_view,
-                &head_view,
-                &service,
-                fault_span.as_deref(),
-                depth,
-                &scope,
-            )?
-        }
+        } => bisect(
+            open_store()?.as_ref(),
+            &base_view,
+            &head_view,
+            &service,
+            fault_span.as_deref(),
+            depth,
+            &scope,
+        )?,
         Commands::Oracle {
             work_dir,
             target,
@@ -578,7 +583,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             timeout,
             cmd,
         } => {
-            is_oracle = true;
+            kind = ExitKind::Oracle;
             run_oracle(&OracleOptions {
                 work_dir: &work_dir,
                 target_rel: &target,
@@ -599,10 +604,9 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             receipts_dir,
             allow_unsigned_local,
         } => {
-            is_verify_pr = true;
-            let store = open_store()?;
+            kind = ExitKind::VerifyPr;
             verify_pr(
-                store.as_ref(),
+                open_store()?.as_ref(),
                 &VerifyPrOptions {
                     base: &base,
                     head: &head,
@@ -627,10 +631,9 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             no_run,
             allow_unsigned_local,
         } => {
-            is_replay = true;
-            let store = open_store()?;
+            kind = ExitKind::Replay;
             replay(
-                store.as_ref(),
+                open_store()?.as_ref(),
                 &ReplayOptions {
                     receipt_id: &receipt_id,
                     receipts_dir: receipts_dir.as_deref(),
@@ -688,164 +691,133 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
         }
         Commands::Serve { .. } | Commands::Mcp { .. } => unreachable!("handled directly"),
     };
-    let code = if is_oracle {
-        if value.get("status").and_then(Value::as_str) == Some("pass") {
-            0
-        } else {
-            1
-        }
-    } else if is_verify_pr {
-        if value
-            .pointer("/axes/execution/status")
-            .and_then(Value::as_str)
-            == Some("FAIL")
-        {
-            1
-        } else if value
-            .pointer("/axes/epistemic_coverage/status")
-            .and_then(Value::as_str)
-            != Some("COMPLETE")
-        {
-            3
-        } else {
-            0
-        }
-    } else if is_replay {
-        let rep_run = value
-            .pointer("/replayed/run_status")
-            .and_then(Value::as_str);
-        if value.get("isomorphic").and_then(Value::as_bool) != Some(true)
-            || !matches!(rep_run, Some("pass") | Some("dry_run"))
-        {
-            1
-        } else if value
-            .pointer("/replayed/fallback_reasons")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        {
-            3
-        } else {
-            0
-        }
-    } else {
-        exit_status(&value, strict, is_check, is_presubmit)
-    };
+    let code = exit_status(&value, strict, kind);
     Ok((value, code))
 }
 
-fn exit_status(val: &Value, strict: bool, check: bool, presubmit: bool) -> u8 {
-    if presubmit {
-        if val.pointer("/run/status").and_then(Value::as_str) == Some("fail") {
-            return 1;
+fn exit_status(val: &Value, strict: bool, kind: ExitKind) -> u8 {
+    match kind {
+        ExitKind::Oracle => u8::from(val.get("status").and_then(Value::as_str) != Some("pass")),
+        ExitKind::VerifyPr => {
+            if val
+                .pointer("/axes/execution/status")
+                .and_then(Value::as_str)
+                == Some("FAIL")
+            {
+                1
+            } else if val
+                .pointer("/axes/epistemic_coverage/status")
+                .and_then(Value::as_str)
+                != Some("COMPLETE")
+            {
+                3
+            } else {
+                0
+            }
         }
-        return if val
-            .get("fallback_reasons")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        {
-            3
-        } else {
-            0
-        };
+        ExitKind::Replay => {
+            let rep_run = val.pointer("/replayed/run_status").and_then(Value::as_str);
+            if val.get("isomorphic").and_then(Value::as_bool) != Some(true)
+                || !matches!(rep_run, Some("pass" | "dry_run"))
+            {
+                1
+            } else if val
+                .pointer("/replayed/fallback_reasons")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                3
+            } else {
+                0
+            }
+        }
+        ExitKind::Presubmit => {
+            if val.pointer("/run/status").and_then(Value::as_str) == Some("fail") {
+                1
+            } else if val
+                .get("fallback_reasons")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                3
+            } else {
+                0
+            }
+        }
+        ExitKind::Default | ExitKind::Check => {
+            let incomplete =
+                strict && val.get("coverage").and_then(Value::as_str) != Some("indexed_scope");
+            let unindexed = val
+                .get("unindexed")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if incomplete || unindexed {
+                3
+            } else if matches!(kind, ExitKind::Check)
+                && val.get("status").and_then(Value::as_str) == Some("fail")
+            {
+                1
+            } else {
+                0
+            }
+        }
     }
-    let incomplete = strict && val.get("coverage").and_then(Value::as_str) != Some("indexed_scope");
-    let unindexed = val
-        .get("unindexed")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    if incomplete || unindexed {
-        return 3;
-    }
-    if check && val.get("status").and_then(Value::as_str) == Some("fail") {
-        1
-    } else {
-        0
-    }
+}
+
+async fn run_serve(port: u16) -> Result<()> {
+    let store: Arc<dyn linchpin::store::Store> = Arc::from(open_store()?);
+    let policy = env_get("AUTH_POLICY")
+        .map(|p| GrantPolicy::from_file(std::path::Path::new(&p)).map(Arc::new))
+        .transpose()?;
+    let fair_queue = match &policy {
+        Some(p) => Arc::new(WeightedFairQueue::new(
+            p.lanes(),
+            std::time::Duration::from_secs(1),
+        )?),
+        None => Arc::new(WeightedFairQueue::default_fleet()),
+    };
+    let app = create_router(AppState {
+        store,
+        policy,
+        fair_queue: Some(fair_queue),
+        metrics: Arc::new(MetricsRegistry::default()),
+    });
+    let addr = format!("127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| LinchpinError::Io(format!("bind {addr}: {e}")))?;
+    axum::serve(listener, app)
+        .await
+        .map_err(|e| LinchpinError::Io(format!("serve error: {e}")))
+}
+
+async fn run_mcp(workspace_root: Option<PathBuf>) -> Result<()> {
+    let store = open_store_readonly()?;
+    let ws_root = workspace_root.or_else(|| env_get("WORKSPACE_ROOT").map(PathBuf::from));
+    run_stdio_mcp(
+        store.as_ref(),
+        &AuthorizedScope::unrestricted_local(),
+        ws_root.as_deref(),
+    )
+    .await
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match cli.cmd {
-        Commands::Serve { port } => {
-            let store = match open_store() {
-                Ok(s) => Arc::from(s),
-                Err(e) => {
-                    eprintln!("linchpin: {e}");
-                    return ExitCode::from(e.exit_code() as u8);
-                }
-            };
-            let policy = match env_get("AUTH_POLICY") {
-                Some(p) => match GrantPolicy::from_file(std::path::Path::new(&p)) {
-                    Ok(g) => Some(Arc::new(g)),
-                    Err(e) => {
-                        eprintln!("linchpin: {e}");
-                        return ExitCode::from(e.exit_code() as u8);
-                    }
-                },
-                None => None,
-            };
-            let fair_queue = match &policy {
-                Some(p) => {
-                    match WeightedFairQueue::new(p.lanes(), std::time::Duration::from_secs(1)) {
-                        Ok(q) => Arc::new(q),
-                        Err(e) => {
-                            eprintln!("linchpin: {e}");
-                            return ExitCode::from(e.exit_code() as u8);
-                        }
-                    }
-                }
-                None => Arc::new(WeightedFairQueue::default_fleet()),
-            };
-            let app = create_router(AppState {
-                store,
-                policy,
-                fair_queue: Some(fair_queue),
-                metrics: Arc::new(MetricsRegistry::default()),
-            });
-            let addr = format!("127.0.0.1:{port}");
-            let listener = match tokio::net::TcpListener::bind(&addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("linchpin: bind {addr}: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            if let Err(e) = axum::serve(listener, app).await {
-                eprintln!("linchpin: serve error: {e}");
-                return ExitCode::from(1);
-            }
-            ExitCode::SUCCESS
+    let res = match Cli::parse().cmd {
+        Commands::Serve { port } => run_serve(port).await.map(|()| None),
+        Commands::Mcp { workspace_root } => run_mcp(workspace_root).await.map(|()| None),
+        other => run_command(other).await.map(Some),
+    };
+    match res {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some((val, code))) => {
+            println!("{}", serde_json::to_string(&val).unwrap_or_default());
+            ExitCode::from(code)
         }
-        Commands::Mcp { workspace_root } => {
-            let store = match open_store_readonly() {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("linchpin: {e}");
-                    return ExitCode::from(e.exit_code() as u8);
-                }
-            };
-            let ws_root = workspace_root.or_else(|| env_get("WORKSPACE_ROOT").map(PathBuf::from));
-            let scope = AuthorizedScope::unrestricted_local();
-            if let Err(e) = run_stdio_mcp(store.as_ref(), &scope, ws_root.as_deref()).await {
-                eprintln!("linchpin: {e}");
-                return ExitCode::from(e.exit_code() as u8);
-            }
-            ExitCode::SUCCESS
+        Err(err) => {
+            eprintln!("linchpin: {err}");
+            ExitCode::from(err.exit_code() as u8)
         }
-        other => match run_command(other).await {
-            Ok((val, code)) => {
-                println!("{}", serde_json::to_string(&val).unwrap_or_default());
-                ExitCode::from(code)
-            }
-            Err(err) => {
-                let code = match err {
-                    LinchpinError::Io(_) | LinchpinError::Storage(_) => 1,
-                    _ => err.exit_code(),
-                };
-                eprintln!("linchpin: {err}");
-                ExitCode::from(code as u8)
-            }
-        },
     }
 }

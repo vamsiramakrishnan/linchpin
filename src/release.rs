@@ -3,19 +3,23 @@
 
 use crate::auth::AuthorizedScope;
 use crate::model::{
-    canonical, digest, env_get, repo_id, safe_join, sha256_hex, LinchpinError, Result,
+    canonical, digest, env_get, repo_id, sha256_hex, ConfinedDir, LinchpinError, Result,
 };
-use crate::presubmit::{run_presubmit, PresubmitRequest};
+use crate::presubmit::{run_presubmit, run_presubmit_from_bytes, PresubmitRequest};
 use crate::store::Store;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use subtle::ConstantTimeEq;
+use tempfile::NamedTempFile;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -26,6 +30,186 @@ static REV_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}([0-9a-f]{24})?$").unwrap());
 static IMAGE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[^@\s]+@sha256:[0-9a-f]{64}$").unwrap());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExecutionAxisStatus {
+    Pass,
+    Fail,
+    DryRun,
+}
+
+impl ExecutionAxisStatus {
+    fn from_run_status(run_status: Option<&str>) -> Self {
+        match run_status {
+            Some("pass") => Self::Pass,
+            Some("dry_run") => Self::DryRun,
+            _ => Self::Fail,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::DryRun => "DRY_RUN",
+            Self::Fail => "FAIL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EpistemicAxisStatus {
+    Complete,
+    PartialFallback,
+}
+
+impl EpistemicAxisStatus {
+    fn from_coverage(coverage: Option<&str>, fallback_reasons: &[String]) -> Self {
+        if coverage == Some("indexed_scope") && fallback_reasons.is_empty() {
+            Self::Complete
+        } else {
+            Self::PartialFallback
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MutationAxisStatus {
+    MutationVerified,
+    MutationFailed,
+    NotRun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignatureAlg {
+    #[serde(rename = "hmac-sha256")]
+    HmacSha256,
+    #[serde(rename = "unsigned-sha256")]
+    UnsignedSha256,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionAxis {
+    pub status: ExecutionAxisStatus,
+    #[serde(default)]
+    pub run_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpistemicAxis {
+    pub status: EpistemicAxisStatus,
+    #[serde(default)]
+    pub coverage: Option<String>,
+    #[serde(default)]
+    pub fallback_reasons: Vec<String>,
+    #[serde(default)]
+    pub gaps: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BehavioralAxis {
+    pub status: MutationAxisStatus,
+    #[serde(default)]
+    pub score: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerdictAxes {
+    pub execution: ExecutionAxis,
+    pub epistemic_coverage: EpistemicAxis,
+    pub behavioral_strength: BehavioralAxis,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerdictEnvelope {
+    pub receipt_id: String,
+    pub candidate_digest: String,
+    #[serde(default)]
+    pub base: String,
+    #[serde(default)]
+    pub head: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub head_commit: Option<String>,
+    #[serde(default)]
+    pub policy_sha256: String,
+    #[serde(default)]
+    pub plan_sha256: String,
+    #[serde(default)]
+    pub policy_path: Option<String>,
+    #[serde(default)]
+    pub plan_path: Option<String>,
+    #[serde(default)]
+    pub signature_alg: Option<SignatureAlg>,
+    #[serde(default)]
+    pub signature_sha256: String,
+    pub axes: VerdictAxes,
+    #[serde(default)]
+    pub fresh_reviewers: Value,
+    #[serde(default)]
+    pub presubmit: Value,
+    #[serde(default)]
+    pub reproduce_locally: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArgoApplication {
+    kind: String,
+    metadata: ArgoMetadata,
+    spec: ArgoSpec,
+    status: ArgoStatus,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArgoMetadata {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArgoSource {
+    #[serde(rename = "repoURL")]
+    repo_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArgoSpec {
+    project: String,
+    #[serde(default)]
+    source: Option<ArgoSource>,
+    #[serde(default)]
+    sources: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArgoStatus {
+    sync: ArgoSync,
+    health: ArgoHealth,
+    summary: ArgoSummary,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArgoSync {
+    revision: String,
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArgoHealth {
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArgoSummary {
+    images: Vec<String>,
+}
 
 pub fn receipts_dir(override_dir: Option<&Path>) -> PathBuf {
     if let Some(d) = override_dir {
@@ -43,22 +227,47 @@ fn resolve_secret(explicit: Option<&[u8]>) -> Option<Vec<u8>> {
         .or_else(|| env_get("HMAC_KEY").map(String::into_bytes))
 }
 
-fn sign_canonical(envelope: &Value, key: Option<&[u8]>) -> (&'static str, String) {
+fn sign_canonical(envelope: &Value, key: Option<&[u8]>) -> (SignatureAlg, String) {
     let mut map: Map<String, Value> = envelope.as_object().cloned().unwrap_or_default();
     map.remove("signature_sha256");
     let canon = canonical(&Value::Object(map));
     if let Some(k) = key {
         let mut mac = HmacSha256::new_from_slice(k).expect("HMAC accepts any key length");
         mac.update(canon.as_bytes());
-        ("hmac-sha256", hex::encode(mac.finalize().into_bytes()))
+        (
+            SignatureAlg::HmacSha256,
+            hex::encode(mac.finalize().into_bytes()),
+        )
     } else {
-        ("unsigned-sha256", sha256_hex(canon.as_bytes()))
+        (SignatureAlg::UnsignedSha256, sha256_hex(canon.as_bytes()))
     }
 }
 
-pub fn sign_envelope(envelope: &Value, secret: Option<&[u8]>) -> String {
+fn usage(msg: impl Into<String>) -> LinchpinError {
+    LinchpinError::Usage(msg.into())
+}
+
+fn str_vec(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(String::from)
+        .collect()
+}
+
+fn require_key(secret: Option<&[u8]>, allow_unsigned: bool) -> Result<Option<Vec<u8>>> {
     let key = resolve_secret(secret);
-    sign_canonical(envelope, key.as_deref()).1
+    if key.is_none() && !allow_unsigned {
+        return Err(usage(
+            "HMAC key required (set LINCHPIN_HMAC_KEY or pass --allow-unsigned-local)",
+        ));
+    }
+    Ok(key)
+}
+
+pub fn sign_envelope(envelope: &Value, secret: Option<&[u8]>) -> String {
+    sign_canonical(envelope, resolve_secret(secret).as_deref()).1
 }
 
 pub fn verify_signature_checked(
@@ -66,39 +275,29 @@ pub fn verify_signature_checked(
     secret: Option<&[u8]>,
     allow_unsigned: bool,
 ) -> Result<bool> {
-    let key = resolve_secret(secret);
-    let alg = envelope.get("signature_alg").and_then(Value::as_str);
-    if key.is_none() && !allow_unsigned {
-        return Err(LinchpinError::Usage(
-            "HMAC key required (set LINCHPIN_HMAC_KEY or pass --allow-unsigned-local)".to_string(),
-        ));
-    }
-    match alg {
-        Some("hmac-sha256") if key.is_none() => return Ok(false),
-        Some("unsigned-sha256") if key.is_some() || !allow_unsigned => return Ok(false),
-        Some("hmac-sha256") | Some("unsigned-sha256") => {}
-        None if key.is_some() => {} // Back-compat with signed envelopes omitting signature_alg
-        None if allow_unsigned => {}
-        _ => return Ok(false),
-    }
-    let Some(sig_hex) = envelope.get("signature_sha256").and_then(Value::as_str) else {
-        return Ok(false);
+    let key = require_key(secret, allow_unsigned)?;
+    let alg = match envelope.get("signature_alg") {
+        None | Some(Value::Null) => None,
+        Some(v) => match serde_json::from_value::<SignatureAlg>(v.clone()) {
+            Ok(a) => Some(a),
+            Err(_) => return Ok(false),
+        },
     };
-    let Ok(provided) = hex::decode(sig_hex) else {
+    match alg {
+        Some(SignatureAlg::HmacSha256) if key.is_none() => return Ok(false),
+        Some(SignatureAlg::UnsignedSha256) if key.is_some() || !allow_unsigned => return Ok(false),
+        None if key.is_none() && !allow_unsigned => return Ok(false),
+        _ => {}
+    }
+    let Some(provided) = envelope
+        .get("signature_sha256")
+        .and_then(Value::as_str)
+        .and_then(|s| hex::decode(s).ok())
+    else {
         return Ok(false);
     };
     let (_, expected_hex) = sign_canonical(envelope, key.as_deref());
-    let Ok(expected) = hex::decode(expected_hex) else {
-        return Ok(false);
-    };
-    if provided.len() != expected.len() {
-        return Ok(false);
-    }
-    let mut diff_byte = 0u8;
-    for (a, b) in provided.iter().zip(expected.iter()) {
-        diff_byte |= a ^ b;
-    }
-    Ok(diff_byte == 0)
+    Ok(hex::decode(expected_hex).is_ok_and(|exp| bool::from(provided.ct_eq(&exp))))
 }
 
 pub fn verify_signature(envelope: &Value, secret: Option<&[u8]>) -> bool {
@@ -175,25 +374,12 @@ pub struct VerifyPrOptions<'a> {
     pub allow_unsigned: bool,
 }
 
-fn expected_exec_status(run_status: Option<&str>) -> &'static str {
-    match run_status {
-        Some("pass") => "PASS",
-        Some("dry_run") => "DRY_RUN",
-        _ => "FAIL",
-    }
-}
-
 pub fn verify_pr(
     store: &dyn Store,
     opts: &VerifyPrOptions<'_>,
     scope: &AuthorizedScope,
 ) -> Result<Value> {
-    let key = resolve_secret(opts.secret);
-    if key.is_none() && !opts.allow_unsigned {
-        return Err(LinchpinError::Usage(
-            "HMAC key required (set LINCHPIN_HMAC_KEY or pass --allow-unsigned-local)".to_string(),
-        ));
-    }
+    let key = require_key(opts.secret, opts.allow_unsigned)?;
     let pre = run_presubmit(
         store,
         &PresubmitRequest {
@@ -210,29 +396,23 @@ pub fn verify_pr(
     let plan_sha = pre["plan_sha256"].as_str().unwrap_or("");
     let (candidate_digest, head_commit) =
         compute_candidate_digest(store, opts.head, opts.repo, policy_sha, plan_sha)?;
-    let exec_status = expected_exec_status(pre.pointer("/run/status").and_then(Value::as_str));
+    let exec_status =
+        ExecutionAxisStatus::from_run_status(pre.pointer("/run/status").and_then(Value::as_str));
     let coverage = pre["coverage"].as_str().unwrap_or("partial");
-    let mut gap_list = Vec::new();
-    for side in ["base", "head"] {
-        for g in pre["gaps"][side].as_array().into_iter().flatten() {
-            gap_list.push(g.clone());
-        }
-    }
-    let epi_status = if coverage == "indexed_scope"
-        && pre["fallback_reasons"].as_array().is_none_or(Vec::is_empty)
-    {
-        "COMPLETE"
-    } else {
-        "PARTIAL_FALLBACK"
-    };
+    let fallback_reasons = str_vec(pre.get("fallback_reasons"));
+    let gap_list: Vec<Value> = ["base", "head"]
+        .into_iter()
+        .flat_map(|s| pre["gaps"][s].as_array().into_iter().flatten().cloned())
+        .collect();
+    let epi_status = EpistemicAxisStatus::from_coverage(Some(coverage), &fallback_reasons);
     let strength_status = match opts
         .oracle_result
         .and_then(|o| o.get("status"))
         .and_then(Value::as_str)
     {
-        Some("pass") => "MUTATION_VERIFIED",
-        Some("fail") | Some("baseline_fail") => "MUTATION_FAILED",
-        _ => "NOT_RUN",
+        Some("pass") => MutationAxisStatus::MutationVerified,
+        Some("fail" | "baseline_fail") => MutationAxisStatus::MutationFailed,
+        _ => MutationAxisStatus::NotRun,
     };
     let short_sha = head_commit
         .as_deref()
@@ -243,66 +423,105 @@ pub fn verify_pr(
         candidate_digest,
         policy_sha,
         plan_sha,
-        exec_status,
+        exec_status.as_str(),
         epi_status,
         strength_status
     ]))[..8];
     let receipt_id = format!("rcpt_{date}_{short_sha}_{suffix}");
     let reviewers = opts.fresh_reviewers.cloned().unwrap_or_else(|| {
         json!({
-            "impact": if epi_status == "COMPLETE" { "PASS" } else { "PARTIAL" },
-            "tests": exec_status,
+            "impact": if epi_status == EpistemicAxisStatus::Complete { "PASS" } else { "PARTIAL" },
+            "tests": exec_status.as_str(),
             "security": "NOT_RUN",
-            "rules": exec_status,
+            "rules": exec_status.as_str(),
         })
     });
     let sig_alg = if key.is_some() {
-        "hmac-sha256"
+        SignatureAlg::HmacSha256
     } else {
-        "unsigned-sha256"
+        SignatureAlg::UnsignedSha256
     };
-    let mut envelope = json!({
-        "receipt_id": receipt_id,
-        "candidate_digest": candidate_digest,
-        "base": opts.base,
-        "head": opts.head,
-        "repo": opts.repo,
-        "head_commit": head_commit,
-        "policy_sha256": policy_sha,
-        "plan_sha256": plan_sha,
-        "policy_path": opts.policy_path.to_string_lossy(),
-        "plan_path": opts.plan_path.to_string_lossy(),
-        "signature_alg": sig_alg,
-        "axes": {
-            "execution": {
-                "status": exec_status,
-                "run_status": pre["run"]["status"],
+    let run_status = pre
+        .pointer("/run/status")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let score = opts
+        .oracle_result
+        .and_then(|o| o.get("discriminating_score"))
+        .cloned();
+    let mut typed = VerdictEnvelope {
+        receipt_id: receipt_id.clone(),
+        candidate_digest,
+        base: opts.base.to_string(),
+        head: opts.head.to_string(),
+        repo: opts.repo.to_string(),
+        head_commit,
+        policy_sha256: policy_sha.to_string(),
+        plan_sha256: plan_sha.to_string(),
+        policy_path: Some(opts.policy_path.to_string_lossy().into_owned()),
+        plan_path: Some(opts.plan_path.to_string_lossy().into_owned()),
+        signature_alg: Some(sig_alg),
+        signature_sha256: String::new(),
+        axes: VerdictAxes {
+            execution: ExecutionAxis {
+                status: exec_status,
+                run_status,
             },
-            "epistemic_coverage": {
-                "status": epi_status,
-                "coverage": coverage,
-                "fallback_reasons": pre["fallback_reasons"],
-                "gaps": gap_list,
+            epistemic_coverage: EpistemicAxis {
+                status: epi_status,
+                coverage: Some(coverage.to_string()),
+                fallback_reasons,
+                gaps: gap_list,
             },
-            "behavioral_strength": {
-                "status": strength_status,
-                "score": opts.oracle_result.and_then(|o| o.get("discriminating_score")).cloned().unwrap_or(Value::Null),
+            behavioral_strength: BehavioralAxis {
+                status: strength_status,
+                score,
             },
         },
-        "fresh_reviewers": reviewers,
-        "presubmit": pre,
-        "reproduce_locally": format!("linchpin replay {receipt_id}"),
-    });
+        fresh_reviewers: reviewers,
+        presubmit: pre,
+        reproduce_locally: format!("linchpin replay {receipt_id}"),
+    };
+    let mut envelope = serde_json::to_value(&typed)?;
     let (_, sig) = sign_canonical(&envelope, key.as_deref());
+    typed.signature_sha256 = sig.clone();
     envelope["signature_sha256"] = json!(sig);
-
     let dir = receipts_dir(opts.receipts_dir);
     fs::create_dir_all(&dir)?;
     let dest = dir.join(format!("{receipt_id}.json"));
-    let tmp = dir.join(format!(".{receipt_id}.tmp"));
-    fs::write(&tmp, serde_json::to_vec_pretty(&envelope)?)?;
-    fs::rename(&tmp, &dest)?;
+    let mut tmp = NamedTempFile::new_in(&dir)?;
+    tmp.write_all(&serde_json::to_vec_pretty(&typed)?)?;
+    tmp.persist(&dest).map_err(|e| e.error)?;
     Ok(envelope)
+}
+
+fn validate_axes_consistency(
+    env: &VerdictEnvelope,
+) -> Result<(Option<&str>, Option<&Value>, Vec<String>)> {
+    let run_status = env.presubmit.pointer("/run/status").and_then(Value::as_str);
+    if env.axes.execution.status != ExecutionAxisStatus::from_run_status(run_status) {
+        return Err(usage(
+            "receipt execution axis disagrees with presubmit run status",
+        ));
+    }
+    let cov_val = env.presubmit.get("coverage");
+    let cov = cov_val.and_then(Value::as_str);
+    let fb = str_vec(env.presubmit.get("fallback_reasons"));
+    if env.axes.epistemic_coverage.status != EpistemicAxisStatus::from_coverage(cov, &fb) {
+        return Err(usage(
+            "receipt epistemic_coverage axis disagrees with presubmit coverage",
+        ));
+    }
+    if env.axes.epistemic_coverage.status == EpistemicAxisStatus::Complete
+        && (cov != Some("indexed_scope")
+            || !env.axes.epistemic_coverage.gaps.is_empty()
+            || !env.axes.epistemic_coverage.fallback_reasons.is_empty())
+    {
+        return Err(usage(
+            "COMPLETE epistemic axis contradicts coverage, gaps, or fallback_reasons",
+        ));
+    }
+    Ok((run_status, cov_val, fb))
 }
 
 pub struct ReplayOptions<'a> {
@@ -325,146 +544,85 @@ pub fn replay(
     let path = receipts_dir(opts.receipts_dir).join(format!("{}.json", opts.receipt_id));
     let raw = fs::read_to_string(&path)
         .map_err(|_| LinchpinError::NotFound(format!("receipt {}", opts.receipt_id)))?;
-    let recorded: Value = serde_json::from_str(&raw)?;
-    if !verify_signature_checked(&recorded, opts.secret, opts.allow_unsigned)? {
-        return Err(LinchpinError::Usage(
-            "tampered or invalid receipt signature".to_string(),
+    let recorded_val: Value = serde_json::from_str(&raw)?;
+    if !verify_signature_checked(&recorded_val, opts.secret, opts.allow_unsigned)? {
+        return Err(usage("tampered or invalid receipt signature"));
+    }
+    let recorded: VerdictEnvelope = serde_json::from_value(recorded_val)?;
+    if recorded.receipt_id != opts.receipt_id {
+        return Err(usage(
+            "receipt_id inside envelope does not match requested receipt",
         ));
     }
-    if recorded.get("receipt_id").and_then(Value::as_str) != Some(opts.receipt_id) {
-        return Err(LinchpinError::Usage(
-            "receipt_id inside envelope does not match requested receipt".to_string(),
-        ));
-    }
-    let rec_run = recorded
-        .pointer("/presubmit/run/status")
-        .and_then(Value::as_str);
-    let rec_exec_axis = recorded
-        .pointer("/axes/execution/status")
-        .and_then(Value::as_str);
-    if rec_exec_axis != Some(expected_exec_status(rec_run)) {
-        return Err(LinchpinError::Usage(
-            "receipt execution axis disagrees with presubmit run status".to_string(),
-        ));
-    }
-    let rec_cov = recorded.pointer("/presubmit/coverage");
-    let rec_fb = recorded.pointer("/presubmit/fallback_reasons");
-    let want_epi = if rec_cov.and_then(Value::as_str) == Some("indexed_scope")
-        && rec_fb.and_then(Value::as_array).is_none_or(Vec::is_empty)
-    {
-        "COMPLETE"
-    } else {
-        "PARTIAL_FALLBACK"
-    };
-    if recorded
-        .pointer("/axes/epistemic_coverage/status")
-        .and_then(Value::as_str)
-        != Some(want_epi)
-    {
-        return Err(LinchpinError::Usage(
-            "receipt epistemic_coverage axis disagrees with presubmit coverage".to_string(),
-        ));
-    }
-
-    let base = recorded["base"].as_str().unwrap_or("");
-    let head = recorded["head"].as_str().unwrap_or("");
-    let repo = recorded["repo"].as_str().unwrap_or("");
+    let (rec_run, rec_cov, rec_fb) = validate_axes_consistency(&recorded)?;
     let cwd = std::env::current_dir()?;
-    let trusted_root = opts.workspace_root.unwrap_or(&cwd);
-    let policy_path = match opts.policy_override {
-        Some(p) => p.to_path_buf(),
-        None => safe_join(
-            trusted_root,
-            recorded["policy_path"].as_str().unwrap_or("presubmit.toml"),
-        )?,
+    let root_dir = ConfinedDir::open(opts.workspace_root.unwrap_or(&cwd))?;
+    // Read policy and plan bytes ONCE so digest verification and execution observe identical bytes.
+    let policy_raw = match opts.policy_override {
+        Some(p) => fs::read(p)?,
+        None => root_dir.read(recorded.policy_path.as_deref().unwrap_or("presubmit.toml"))?,
     };
-    let plan_path = match opts.plan_override {
-        Some(p) => p.to_path_buf(),
-        None => safe_join(
-            trusted_root,
-            recorded["plan_path"].as_str().unwrap_or("quality.toml"),
-        )?,
+    let plan_raw = match opts.plan_override {
+        Some(p) => fs::read(p)?,
+        None => root_dir.read(recorded.plan_path.as_deref().unwrap_or("quality.toml"))?,
     };
-
-    // Never execute commands from a policy or plan whose bytes changed since signing.
-    let policy_sha = sha256_hex(&fs::read(&policy_path)?);
-    let plan_sha = sha256_hex(&fs::read(&plan_path)?);
-    let rec_policy_sha = recorded["policy_sha256"].as_str().unwrap_or("");
-    let rec_plan_sha = recorded["plan_sha256"].as_str().unwrap_or("");
-    if opts.execute && (policy_sha != rec_policy_sha || plan_sha != rec_plan_sha) {
-        let (replayed_digest, _) =
-            compute_candidate_digest(store, head, repo, &policy_sha, &plan_sha)?;
+    let (policy_sha, plan_sha) = (sha256_hex(&policy_raw), sha256_hex(&plan_raw));
+    if opts.execute && (policy_sha != recorded.policy_sha256 || plan_sha != recorded.plan_sha256) {
+        let (replayed_digest, _) = compute_candidate_digest(
+            store,
+            &recorded.head,
+            &recorded.repo,
+            &policy_sha,
+            &plan_sha,
+        )?;
         return Ok(json!({
             "receipt_id": opts.receipt_id,
             "signature_valid": true,
             "isomorphic": false,
             "drift_reason": "policy_or_plan_digest_changed",
-            "recorded": {
-                "candidate_digest": recorded["candidate_digest"],
-                "coverage": rec_cov,
-                "fallback_reasons": rec_fb,
-                "run_status": rec_run,
-            },
-            "replayed": {
-                "candidate_digest": replayed_digest,
-                "coverage": Value::Null,
-                "fallback_reasons": [],
-                "run_status": "skipped_digest_mismatch",
-            },
+            "recorded": {"candidate_digest": recorded.candidate_digest, "coverage": rec_cov, "fallback_reasons": rec_fb, "run_status": rec_run},
+            "replayed": {"candidate_digest": replayed_digest, "coverage": Value::Null, "fallback_reasons": [], "run_status": "skipped_digest_mismatch"},
         }));
     }
-
-    let replayed_pre = run_presubmit(
+    let replayed_pre = run_presubmit_from_bytes(
         store,
-        &PresubmitRequest {
-            base,
-            head,
-            repo,
-            policy_path: &policy_path,
-            plan_path: &plan_path,
-            execute: opts.execute,
-        },
+        &recorded.base,
+        &recorded.head,
+        &recorded.repo,
+        &policy_raw,
+        &plan_raw,
+        opts.execute,
         scope,
     )?;
     let (replayed_digest, _) = compute_candidate_digest(
         store,
-        head,
-        repo,
+        &recorded.head,
+        &recorded.repo,
         replayed_pre["policy_sha256"].as_str().unwrap_or(""),
         replayed_pre["plan_sha256"].as_str().unwrap_or(""),
     )?;
-    let rep_cov = replayed_pre.get("coverage");
-    let rep_fb = replayed_pre.get("fallback_reasons");
+    let (rep_cov, rep_fb) = (
+        replayed_pre.get("coverage"),
+        replayed_pre.get("fallback_reasons"),
+    );
+    let rec_fb_val = json!(rec_fb);
     let rep_run = replayed_pre.pointer("/run/status").and_then(Value::as_str);
-    let run_ok = if opts.execute {
-        if rec_run == Some("dry_run") {
+    let run_ok = !opts.execute
+        || if rec_run == Some("dry_run") {
             rep_run == Some("pass")
         } else {
             rep_run == rec_run
-        }
-    } else {
-        true
-    };
-    let isomorphic = recorded["candidate_digest"].as_str() == Some(replayed_digest.as_str())
+        };
+    let isomorphic = recorded.candidate_digest == replayed_digest
         && rec_cov == rep_cov
-        && rec_fb == rep_fb
+        && Some(&rec_fb_val) == rep_fb
         && run_ok;
     Ok(json!({
         "receipt_id": opts.receipt_id,
         "signature_valid": true,
         "isomorphic": isomorphic,
-        "recorded": {
-            "candidate_digest": recorded["candidate_digest"],
-            "coverage": rec_cov,
-            "fallback_reasons": rec_fb,
-            "run_status": rec_run,
-        },
-        "replayed": {
-            "candidate_digest": replayed_digest,
-            "coverage": rep_cov,
-            "fallback_reasons": rep_fb,
-            "run_status": rep_run,
-        },
+        "recorded": {"candidate_digest": recorded.candidate_digest, "coverage": rec_cov, "fallback_reasons": rec_fb_val, "run_status": rec_run},
+        "replayed": {"candidate_digest": replayed_digest, "coverage": rep_cov, "fallback_reasons": rep_fb, "run_status": rep_run},
     }))
 }
 
@@ -483,121 +641,99 @@ pub struct PromotionOptions<'a> {
 /// strength (allowlist), and zero unapproved gaps or fallback reasons.
 pub fn verify_promotion(envelope: &Value, opts: &PromotionOptions<'_>) -> Result<Value> {
     if !verify_signature_checked(envelope, opts.secret, opts.allow_unsigned)? {
-        return Err(LinchpinError::Usage(
-            "invalid VerdictEnvelope signature".to_string(),
-        ));
+        return Err(usage("invalid VerdictEnvelope signature"));
     }
+    let env: VerdictEnvelope = serde_json::from_value(envelope.clone())?;
+    validate_axes_consistency(&env)?;
     if !DIGEST_RE.is_match(opts.rollout_digest) {
-        return Err(LinchpinError::Usage(format!(
+        return Err(usage(format!(
             "rollout_digest must match sha256:<64hex>, got {:?}",
             opts.rollout_digest
         )));
     }
     if !REV_RE.is_match(opts.pr_head) {
-        return Err(LinchpinError::Usage(format!(
+        return Err(usage(format!(
             "pr_head must be a full 40- or 64-hex commit SHA, got {:?}",
             opts.pr_head
         )));
     }
-    if envelope.get("candidate_digest").and_then(Value::as_str) != Some(opts.rollout_digest) {
-        return Err(LinchpinError::Usage(
-            "candidate_digest mismatch against rollout_digest".to_string(),
-        ));
+    if env.candidate_digest != opts.rollout_digest {
+        return Err(usage("candidate_digest mismatch against rollout_digest"));
     }
-    if envelope.get("head_commit").and_then(Value::as_str) != Some(opts.pr_head) {
-        return Err(LinchpinError::Usage(
-            "stale receipt: head_commit does not match pr_head".to_string(),
-        ));
+    if env.head_commit.as_deref() != Some(opts.pr_head) {
+        return Err(usage("stale receipt: head_commit does not match pr_head"));
     }
-    if envelope
-        .pointer("/axes/execution/status")
-        .and_then(Value::as_str)
-        != Some("PASS")
-    {
-        return Err(LinchpinError::Usage(
-            "execution axis is not PASS".to_string(),
-        ));
+    if env.axes.execution.status != ExecutionAxisStatus::Pass {
+        return Err(usage("execution axis is not PASS"));
     }
-    let strength = envelope
-        .pointer("/axes/behavioral_strength/status")
-        .and_then(Value::as_str);
-    let strength_ok = match strength {
-        Some("MUTATION_VERIFIED") => true,
-        Some("NOT_RUN") if opts.allow_unverified_mutation => true,
-        _ => false,
-    };
+    let strength_ok = matches!(
+        env.axes.behavioral_strength.status,
+        MutationAxisStatus::MutationVerified
+    ) || (env.axes.behavioral_strength.status == MutationAxisStatus::NotRun
+        && opts.allow_unverified_mutation);
     if !strength_ok {
-        return Err(LinchpinError::Usage(format!(
-            "behavioral_strength axis not admitted: {strength:?}"
+        return Err(usage(format!(
+            "behavioral_strength axis not admitted: {:?}",
+            env.axes.behavioral_strength.status
         )));
     }
-    let epi = envelope
-        .pointer("/axes/epistemic_coverage/status")
-        .and_then(Value::as_str)
-        .unwrap_or("PARTIAL_FALLBACK");
-    if epi != "COMPLETE" {
+    if env.axes.epistemic_coverage.status != EpistemicAxisStatus::Complete {
         if !opts.allow_partial_with_approval {
-            return Err(LinchpinError::Usage(
-                "epistemic_coverage is not COMPLETE and partial approval not granted".to_string(),
+            return Err(usage(
+                "epistemic_coverage is not COMPLETE and partial approval not granted",
             ));
         }
         let approved: BTreeSet<&str> = opts.approved_gaps.iter().map(String::as_str).collect();
-        let gaps = envelope
-            .pointer("/axes/epistemic_coverage/gaps")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(counts) = envelope
-            .pointer("/presubmit/gap_counts")
+        let gaps = &env.axes.epistemic_coverage.gaps;
+        let counts = env
+            .presubmit
+            .get("gap_counts")
             .and_then(Value::as_object)
-        {
-            let base_cnt = counts.get("base").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let head_cnt = counts.get("head").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if base_cnt + head_cnt != gaps.len() {
-                return Err(LinchpinError::Usage(format!(
-                    "truncated epistemic gaps in envelope: expected {}, found {}",
-                    base_cnt + head_cnt,
-                    gaps.len()
-                )));
-            }
+            .ok_or_else(|| usage("PARTIAL_FALLBACK missing presubmit.gap_counts"))?;
+        let base_cnt = counts
+            .get("base")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| usage("gap_counts.base must be a non-negative integer"))?;
+        let head_cnt = counts
+            .get("head")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| usage("gap_counts.head must be a non-negative integer"))?;
+        let expected_gaps = base_cnt
+            .checked_add(head_cnt)
+            .ok_or_else(|| usage("gap_counts sum overflowed"))?;
+        if expected_gaps != gaps.len() as u64 {
+            return Err(usage(format!(
+                "truncated epistemic gaps in envelope: expected {expected_gaps}, found {}",
+                gaps.len()
+            )));
         }
-        let fallback_reasons: Vec<String> = envelope
-            .pointer("/axes/epistemic_coverage/fallback_reasons")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(String::from)
-            .collect();
+        let fallback_reasons = &env.axes.epistemic_coverage.fallback_reasons;
         if gaps.is_empty() && fallback_reasons.is_empty() {
-            return Err(LinchpinError::Usage(
-                "PARTIAL_FALLBACK without enumerable gaps or fallback reasons".to_string(),
+            return Err(usage(
+                "PARTIAL_FALLBACK without enumerable gaps or fallback reasons",
             ));
         }
-        for g in &gaps {
+        for g in gaps {
             let code = g.get("code").and_then(Value::as_str).unwrap_or("");
             let target = g.get("target").and_then(Value::as_str).unwrap_or("");
             if code.is_empty() || target.is_empty() {
-                return Err(LinchpinError::Usage(
-                    "malformed gap entry missing code or target".to_string(),
-                ));
+                return Err(usage("malformed gap entry missing code or target"));
             }
             let pair = format!("{code}:{target}");
             if !approved.contains(pair.as_str()) {
-                return Err(LinchpinError::Usage(format!("unapproved gap: {pair}")));
+                return Err(usage(format!("unapproved gap: {pair}")));
             }
         }
-        for reason in &fallback_reasons {
-            if reason != "incomplete" && !approved.contains(reason.as_str()) {
-                return Err(LinchpinError::Usage(format!(
-                    "unapproved fallback reason: {reason}"
-                )));
+        for reason in fallback_reasons {
+            if !(reason == "incomplete" && !gaps.is_empty()) && !approved.contains(reason.as_str())
+            {
+                return Err(usage(format!("unapproved fallback reason: {reason}")));
             }
         }
     }
     Ok(json!({
         "admitted": true,
-        "receipt_id": envelope["receipt_id"],
+        "receipt_id": env.receipt_id,
         "candidate_digest": opts.rollout_digest,
         "head_commit": opts.pr_head,
     }))
@@ -617,45 +753,37 @@ pub struct ArgoRolloutOptions<'a> {
 /// Validates a single-source Argo CD Application observation and optionally binds it to a B8 envelope.
 pub fn verify_argo_rollout(app: &Value, opts: &ArgoRolloutOptions<'_>) -> Result<Value> {
     if !REV_RE.is_match(opts.revision) {
-        return Err(LinchpinError::Usage(
-            "use the full GitOps commit".to_string(),
-        ));
+        return Err(usage("use the full GitOps commit"));
     }
     if !IMAGE_RE.is_match(opts.image) {
-        return Err(LinchpinError::Usage(
-            "use a digest-pinned image".to_string(),
-        ));
+        return Err(usage("use a digest-pinned image"));
     }
-    if app.get("kind").and_then(Value::as_str) != Some("Application")
-        || app.pointer("/metadata/name").and_then(Value::as_str) != Some(opts.name)
-        || app.pointer("/spec/project").and_then(Value::as_str) != Some(opts.project)
+    let parsed: ArgoApplication = serde_json::from_value(app.clone())?;
+    if parsed.kind != "Application"
+        || parsed.metadata.name != opts.name
+        || parsed.spec.project != opts.project
     {
-        return Err(LinchpinError::Usage(
-            "unexpected application or project".to_string(),
+        return Err(usage("unexpected application or project"));
+    }
+    let Some(src) = &parsed.spec.source else {
+        return Err(usage("only single-source applications are supported"));
+    };
+    if parsed.spec.sources.is_some() || src.repo_url.trim().is_empty() {
+        return Err(usage(
+            "only single-source applications with non-empty repoURL are supported",
         ));
     }
-    if app.pointer("/spec/source").is_none() || app.pointer("/spec/sources").is_some() {
-        return Err(LinchpinError::Usage(
-            "only single-source applications are supported".to_string(),
-        ));
-    }
-    if app.pointer("/status/sync/revision").and_then(Value::as_str) != Some(opts.revision)
-        || app.pointer("/status/sync/status").and_then(Value::as_str) != Some("Synced")
-    {
+    if parsed.status.sync.revision != opts.revision || parsed.status.sync.status != "Synced" {
         return Err(LinchpinError::Usage(
             "sync status or GitOps revision mismatch".to_string(),
         ));
     }
-    if app.pointer("/status/health/status").and_then(Value::as_str) != Some("Healthy") {
+    if parsed.status.health.status != "Healthy" {
         return Err(LinchpinError::Usage(
             "application is not healthy".to_string(),
         ));
     }
-    let images = app
-        .pointer("/status/summary/images")
-        .and_then(Value::as_array)
-        .ok_or_else(|| LinchpinError::Usage("missing Argo summary images".to_string()))?;
-    if !images.iter().any(|i| i.as_str() == Some(opts.image)) {
+    if !parsed.status.summary.images.iter().any(|i| i == opts.image) {
         return Err(LinchpinError::Usage(
             "expected image absent from Argo summary".to_string(),
         ));

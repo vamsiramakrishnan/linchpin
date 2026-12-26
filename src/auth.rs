@@ -1,29 +1,37 @@
-//! Pre-routing authorization (B5), epoch-bound signed cursors, weighted fair queues, and SLI metrics.
+//! Zero-oracle scoped authorization (`AuthorizedScope` type-state capability token),
+//! `grants(user) ∩ grants(workload)` policy with live epoch rotation, HMAC-SHA256 cursors,
+//! lock-free `governor` rate limiters, and `prometheus-client` metrics (Invariants B5, B6).
 
 use crate::model::{canonical, LinchpinError, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use governor::{clock::DefaultClock, state::InMemoryState, state::NotKeyed, Quota, RateLimiter};
 use hmac::{Hmac, Mac};
+use prometheus_client::encoding::text::encode;
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::registry::Registry;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::Sha256;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::{Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::RwLock;
+use std::time::Duration;
 
 type HmacSha256 = Hmac<Sha256>;
+type DirectLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
 
-/// Compile-time capability token enforcing pre-routing authorization (Invariant B5).
-/// The query engine cannot be constructed without an `AuthorizedScope`.
+/// Capability token required by `Investigation::open`.
+/// Private inner field makes bypassing authorization a compile-time error outside this module.
 #[derive(Debug, Clone)]
 pub struct AuthorizedScope {
-    allowed: Option<BTreeSet<String>>,
+    allowed: Option<BTreeSet<String>>, // `None` only for explicit local CLI/unrestricted mode.
 }
 
 impl AuthorizedScope {
-    /// Local single-user CLI/pilot scope with full repository visibility.
     pub fn unrestricted_local() -> Self {
         Self { allowed: None }
     }
@@ -38,15 +46,15 @@ impl AuthorizedScope {
         self.allowed.is_none()
     }
 
-    pub fn allowed_repos(&self) -> Option<&BTreeSet<String>> {
-        self.allowed.as_ref()
-    }
-
     pub fn allows_repo(&self, repo: &str) -> bool {
         match &self.allowed {
             None => true,
             Some(set) => set.contains(repo),
         }
+    }
+
+    pub fn allowed_repos(&self) -> Option<&BTreeSet<String>> {
+        self.allowed.as_ref()
     }
 }
 
@@ -153,31 +161,28 @@ impl GrantPolicy {
     }
 
     pub fn epoch(&self) -> String {
-        self.inner
-            .read()
-            .expect("policy lock poisoned")
-            .epoch
-            .clone()
+        self.epoch_and_secret().0
     }
 
     pub fn hmac_secret(&self) -> Vec<u8> {
-        self.inner
-            .read()
-            .expect("policy lock poisoned")
-            .hmac_secret
-            .clone()
+        self.epoch_and_secret().1
+    }
+
+    pub fn epoch_and_secret(&self) -> (String, Vec<u8>) {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        (g.epoch.clone(), g.hmac_secret.clone())
     }
 
     pub fn lanes(&self) -> BTreeMap<String, usize> {
         self.inner
             .read()
-            .expect("policy lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .lanes
             .clone()
     }
 
     pub fn authorize(&self, user: &str, workload: &str, lane: &str) -> Principal {
-        let guard = self.inner.read().expect("policy lock poisoned");
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let allowed_repos = match (guard.users.get(user), guard.workloads.get(workload)) {
             (Some(u), Some(w)) => u.intersection(w).cloned().collect(),
             _ => BTreeSet::new(), // Fail closed.
@@ -206,7 +211,7 @@ impl GrantPolicy {
         if ep.is_empty() {
             return Err(LinchpinError::Usage("epoch must be non-empty".to_string()));
         }
-        let mut guard = self.inner.write().expect("policy lock poisoned");
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.epoch = ep;
         if let Some(u) = users {
             guard.users = u;
@@ -278,11 +283,26 @@ pub fn verify_cursor(
     Ok(payload)
 }
 
-/// Thread-safe per-lane sliding-window bulkhead reserving capacity for human, agent, and CI traffic.
+fn build_limiter(cap: usize, window: Duration) -> Result<Option<DirectLimiter>> {
+    if cap == 0 {
+        return Ok(None);
+    }
+    let burst = NonZeroU32::new(cap.min(u32::MAX as usize) as u32)
+        .ok_or_else(|| LinchpinError::Usage("lane capacity must be positive".to_string()))?;
+    let period = window
+        .checked_div(burst.get())
+        .filter(|d| !d.is_zero())
+        .unwrap_or_else(|| Duration::from_nanos(1));
+    let quota = Quota::with_period(period)
+        .ok_or_else(|| LinchpinError::Usage("invalid rate-limit window".to_string()))?
+        .allow_burst(burst);
+    Ok(Some(RateLimiter::direct(quota)))
+}
+
+/// Lock-free per-lane GCRA rate limiter backed by `governor`.
 pub struct WeightedFairQueue {
-    limits: BTreeMap<String, usize>,
+    limiters: BTreeMap<String, Option<DirectLimiter>>,
     window: Duration,
-    events: Mutex<BTreeMap<String, VecDeque<Instant>>>,
 }
 
 impl WeightedFairQueue {
@@ -290,127 +310,115 @@ impl WeightedFairQueue {
         if window.is_zero() {
             return Err(LinchpinError::Usage("window must be positive".to_string()));
         }
-        Ok(Self {
-            limits,
-            window,
-            events: Mutex::new(BTreeMap::new()),
-        })
+        let mut limiters = BTreeMap::new();
+        for (lane, &cap) in &limits {
+            limiters.insert(lane.clone(), build_limiter(cap, window)?);
+        }
+        Ok(Self { limiters, window })
     }
 
     pub fn default_fleet() -> Self {
-        Self {
-            limits: BTreeMap::from([
+        Self::new(
+            BTreeMap::from([
                 ("human".to_string(), 60),
                 ("agent".to_string(), 225),
                 ("ci".to_string(), 15),
             ]),
-            window: Duration::from_secs(1),
-            events: Mutex::new(BTreeMap::new()),
-        }
+            Duration::from_secs(1),
+        )
+        .expect("default fleet quotas are valid")
     }
 
     pub fn lane_names(&self) -> BTreeSet<String> {
-        self.limits.keys().cloned().collect()
+        self.limiters.keys().cloned().collect()
     }
 
     pub fn admit(&self, lane: &str) -> Result<()> {
-        let (key, cap) = if let Some(&c) = self.limits.get(lane) {
-            (lane, c)
-        } else {
-            let min_cap = self.limits.values().copied().min().unwrap_or(1).max(1);
-            ("unknown", min_cap)
-        };
-        let now = Instant::now();
-        let mut guard = self.events.lock().expect("fair queue lock poisoned");
-        let bucket = guard.entry(key.to_string()).or_default();
-        while let Some(&front) = bucket.front() {
-            if now.duration_since(front) >= self.window {
-                bucket.pop_front();
+        let retry_after = self.window.as_secs().clamp(1, 60);
+        let Some(limiter) = self.limiters.get(lane).and_then(Option::as_ref) else {
+            let key = if self.limiters.contains_key(lane) {
+                lane
             } else {
-                break;
-            }
-        }
-        if bucket.len() >= cap {
-            let wait = bucket
-                .front()
-                .map(|&f| {
-                    let rem = self.window.saturating_sub(now.duration_since(f));
-                    rem.as_secs().max(1)
-                })
-                .unwrap_or(1);
+                "unknown"
+            };
             return Err(LinchpinError::RateLimited {
                 lane: key.to_string(),
-                retry_after: wait,
+                retry_after,
             });
+        };
+        if limiter.check().is_ok() {
+            Ok(())
+        } else {
+            Err(LinchpinError::RateLimited {
+                lane: lane.to_string(),
+                retry_after,
+            })
         }
-        bucket.push_back(now);
-        Ok(())
     }
 }
 
-/// Thread-safe Prometheus counter registry for SLI and bulkhead shedding telemetry.
-#[derive(Default)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ReqLabels {
+    op: String,
+    outcome: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ShedLabels {
+    lane: String,
+}
+
+/// Thread-safe lock-free OpenMetrics/Prometheus counter registry backed by `prometheus-client`.
 pub struct MetricsRegistry {
-    inner: Mutex<MetricsInner>,
+    registry: Registry,
+    requests: Family<ReqLabels, Counter>,
+    sheds: Family<ShedLabels, Counter>,
 }
 
-#[derive(Default)]
-struct MetricsInner {
-    requests: BTreeMap<(String, String), u64>,
-    sheds: BTreeMap<String, u64>,
-}
-
-fn escape_prom_label(raw: &str) -> String {
-    raw.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+impl Default for MetricsRegistry {
+    fn default() -> Self {
+        let mut registry = Registry::default();
+        let requests = Family::<ReqLabels, Counter>::default();
+        let sheds = Family::<ShedLabels, Counter>::default();
+        registry.register(
+            "linchpin_requests",
+            "Total Linchpin read requests by operation and outcome.",
+            requests.clone(),
+        );
+        registry.register(
+            "linchpin_429",
+            "Total rate-limit sheds by traffic lane.",
+            sheds.clone(),
+        );
+        Self {
+            registry,
+            requests,
+            sheds,
+        }
+    }
 }
 
 impl MetricsRegistry {
     pub fn record_request(&self, op: &str, outcome: &str) {
-        let mut guard = self.inner.lock().expect("metrics lock poisoned");
-        *guard
-            .requests
-            .entry((op.to_string(), outcome.to_string()))
-            .or_insert(0) += 1;
+        self.requests
+            .get_or_create(&ReqLabels {
+                op: op.to_string(),
+                outcome: outcome.to_string(),
+            })
+            .inc();
     }
 
     pub fn record_shed(&self, lane: &str) {
-        let mut guard = self.inner.lock().expect("metrics lock poisoned");
-        *guard.sheds.entry(lane.to_string()).or_insert(0) += 1;
-    }
-
-    pub fn snapshot(&self) -> Value {
-        let guard = self.inner.lock().expect("metrics lock poisoned");
-        serde_json::json!({
-            "requests": guard.requests.iter().map(|((o, r), c)| (format!("{o}:{r}"), *c)).collect::<BTreeMap<_, _>>(),
-            "sheds": guard.sheds.clone(),
-        })
+        self.sheds
+            .get_or_create(&ShedLabels {
+                lane: lane.to_string(),
+            })
+            .inc();
     }
 
     pub fn render_prometheus(&self) -> String {
-        let guard = self.inner.lock().expect("metrics lock poisoned");
-        let mut out = String::from(
-            "# HELP linchpin_requests_total Total Linchpin read requests by operation and outcome.\n\
-             # TYPE linchpin_requests_total counter\n",
-        );
-        for ((op, outcome), count) in &guard.requests {
-            out.push_str(&format!(
-                "linchpin_requests_total{{op=\"{}\",outcome=\"{}\"}} {count}\n",
-                escape_prom_label(op),
-                escape_prom_label(outcome),
-            ));
-        }
-        out.push_str(
-            "# HELP linchpin_429_total Total rate-limit sheds by traffic lane.\n\
-             # TYPE linchpin_429_total counter\n",
-        );
-        for (lane, count) in &guard.sheds {
-            out.push_str(&format!(
-                "linchpin_429_total{{lane=\"{}\"}} {count}\n",
-                escape_prom_label(lane),
-            ));
-        }
+        let mut out = String::new();
+        let _ = encode(&mut out, &self.registry);
         out
     }
 }

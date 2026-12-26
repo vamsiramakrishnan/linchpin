@@ -1,47 +1,22 @@
-//! Canonical identities, epistemic coverage states, and error contracts.
-//! No fuzzy equality or source parsing lives in this module.
+//! Core typed identifier constructors, RFC 8785 canonical JSON (`serde_jcs`),
+//! capability-based directory confinement (`cap-std`), exhaustive `NodeId`,
+//! and epistemic coverage model (Invariants B1, B2).
 
-use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use cap_std::fs::Dir as CapDir;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::env;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
 
-/// Matches Python `urllib.parse.quote(s, safe="-._~")` (RFC 3986 unreserved chars).
-const UNRESERVED_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'!')
-    .add(b'"')
-    .add(b'#')
-    .add(b'$')
-    .add(b'%')
-    .add(b'&')
-    .add(b'\'')
-    .add(b'(')
-    .add(b')')
-    .add(b'*')
-    .add(b'+')
-    .add(b',')
-    .add(b'/')
-    .add(b':')
-    .add(b';')
-    .add(b'<')
-    .add(b'=')
-    .add(b'>')
-    .add(b'?')
-    .add(b'@')
-    .add(b'[')
-    .add(b'\\')
-    .add(b']')
-    .add(b'^')
-    .add(b'`')
-    .add(b'{')
-    .add(b'|')
-    .add(b'}')
-    .add(0x7f);
+const UNRESERVED_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 pub const SIGNATURES: &[(&str, &str, &str)] = &[
     ("references", "file", "scip"),
@@ -86,8 +61,6 @@ impl LinchpinError {
     }
 }
 
-pub type Result<T> = std::result::Result<T, LinchpinError>;
-
 impl From<std::io::Error> for LinchpinError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err.to_string())
@@ -106,7 +79,45 @@ impl From<rusqlite::Error> for LinchpinError {
     }
 }
 
-/// Epistemic coverage state (Invariant B1). Callers cannot confuse an empty set with certified zero.
+pub type Result<T> = std::result::Result<T, LinchpinError>;
+
+/// Exhaustive typed graph node representation for compile-checked B5 authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeId {
+    Repo(String),
+    File(String),
+    Scip(String),
+    Package(String),
+    Service(String),
+    Contract {
+        provider_service: String,
+        full: String,
+    },
+    Advisory(String),
+    Other(String),
+}
+
+impl NodeId {
+    pub fn parse(raw: &str) -> Self {
+        match raw.split_once(':') {
+            Some(("repo", _)) => Self::Repo(raw.to_string()),
+            Some(("file", _)) => Self::File(raw.to_string()),
+            Some(("scip", _)) => Self::Scip(raw.to_string()),
+            Some(("pkg", _)) => Self::Package(raw.to_string()),
+            Some(("service", _)) => Self::Service(raw.to_string()),
+            Some(("contract", rest)) => {
+                let first = rest.split('/').next().unwrap_or(rest);
+                Self::Contract {
+                    provider_service: percent_decode_str(first).decode_utf8_lossy().into_owned(),
+                    full: raw.to_string(),
+                }
+            }
+            Some(("advisory", _)) => Self::Advisory(raw.to_string()),
+            _ => Self::Other(raw.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EpistemicCoverage {
@@ -137,7 +148,7 @@ impl EpistemicCoverage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     Direct,
@@ -244,27 +255,9 @@ pub fn env_get(suffix: &str) -> Option<String> {
         .or_else(|| env::var(format!("DEPWALK_{suffix}")).ok())
 }
 
-fn sort_json(value: Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let sorted: BTreeMap<String, Value> =
-                map.into_iter().map(|(k, v)| (k, sort_json(v))).collect();
-            let mut out = Map::new();
-            for (k, v) in sorted {
-                out.insert(k, v);
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.into_iter().map(sort_json).collect()),
-        other => other,
-    }
-}
-
-/// Deterministic compact JSON with recursively sorted keys.
+/// RFC 8785 JSON Canonicalization Scheme (`serde_jcs`).
 pub fn canonical<T: Serialize + ?Sized>(value: &T) -> String {
-    let val = serde_json::to_value(value).expect("serializable canonical value");
-    let sorted = sort_json(val);
-    serde_json::to_string(&sorted).expect("JSON serialization succeeds")
+    serde_jcs::to_string(value).expect("RFC 8785 canonical JSON serialization succeeds")
 }
 
 /// Lowercase SHA-256 hex digest over `canonical(value)`.
@@ -340,12 +333,28 @@ pub fn is_valid_edge_kind(kind: &str) -> bool {
 }
 
 pub fn validate_edge_signature(edge: &Edge) -> Result<()> {
-    let src_prefix = edge.src.split(':').next().unwrap_or("");
-    let dst_prefix = edge.dst.split(':').next().unwrap_or("");
-    if edge.kind == "repo_depends_on" {
-        return Err(LinchpinError::Usage(
-            "invalid observation kind or direction: repo_depends_on".to_string(),
-        ));
+    let (src_prefix, src_body) = edge.src.split_once(':').unwrap_or(("", ""));
+    let (dst_prefix, dst_body) = edge.dst.split_once(':').unwrap_or(("", ""));
+    if edge.kind == "repo_depends_on" || src_body.is_empty() || dst_body.is_empty() {
+        return Err(LinchpinError::Usage(format!(
+            "invalid observation kind or direction: {}",
+            edge.kind
+        )));
+    }
+    if dst_prefix == "contract" {
+        let first = dst_body.split('/').next().unwrap_or("");
+        let dec = percent_decode_str(first).decode_utf8_lossy();
+        let parts: Vec<&str> = dec
+            .strip_prefix("service:")
+            .unwrap_or("")
+            .split('/')
+            .collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+            return Err(LinchpinError::Usage(format!(
+                "invalid contract node id: {}",
+                edge.dst
+            )));
+        }
     }
     if let Some((_, want_src, want_dst)) = SIGNATURES.iter().find(|(k, _, _)| *k == edge.kind) {
         if src_prefix == *want_src && dst_prefix == *want_dst {
@@ -372,62 +381,130 @@ pub fn validate_sha(value: &str, allow_40: bool) -> Result<()> {
     Ok(())
 }
 
-/// Validates and joins a relative artifact path strictly within `root` (blocks traversal & escaping symlinks).
-pub fn safe_join(root: &std::path::Path, rel: &str) -> Result<std::path::PathBuf> {
-    if rel.is_empty()
-        || std::path::Path::new(rel).is_absolute()
-        || rel.contains('\\')
-        || rel.contains('\0')
-    {
-        return Err(LinchpinError::Usage(format!(
-            "artifact path must be relative: {rel:?}"
-        )));
+/// Capability-confined directory backed by `cap-std` (kernel-enforced openat confinement).
+pub struct ConfinedDir {
+    dir: CapDir,
+    root_canon: PathBuf,
+}
+
+impl ConfinedDir {
+    pub fn open(root: &Path) -> Result<Self> {
+        let root_canon = root
+            .canonicalize()
+            .map_err(|e| LinchpinError::Usage(format!("invalid root {root:?}: {e}")))?;
+        let dir = CapDir::open_ambient_dir(&root_canon, cap_std::ambient_authority())
+            .map_err(|e| LinchpinError::Usage(format!("cannot open root {root:?}: {e}")))?;
+        Ok(Self { dir, root_canon })
     }
-    let root_canon = root
-        .canonicalize()
-        .map_err(|e| LinchpinError::Usage(format!("invalid root {root:?}: {e}")))?;
-    for comp in std::path::Path::new(rel).components() {
-        if matches!(
-            comp,
-            std::path::Component::ParentDir | std::path::Component::RootDir
-        ) {
-            return Err(LinchpinError::Usage(format!(
-                "artifact path escapes trusted root: {rel:?}"
-            )));
+
+    pub fn root(&self) -> &Path {
+        &self.root_canon
+    }
+
+    fn path_err(msg: &str, rel: &str) -> LinchpinError {
+        LinchpinError::Usage(format!("{msg}: {rel:?}"))
+    }
+
+    fn validate_rel(rel: &str) -> Result<()> {
+        if rel.is_empty()
+            || Path::new(rel).is_absolute()
+            || rel.contains('\\')
+            || rel.contains('\0')
+        {
+            return Err(Self::path_err("artifact path must be relative", rel));
         }
+        if Path::new(rel)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
+        {
+            return Err(Self::path_err("artifact path escapes trusted root", rel));
+        }
+        Ok(())
     }
-    let joined = root_canon.join(rel);
-    if joined.exists() {
-        let resolved = joined
+
+    pub fn read(&self, rel: &str) -> Result<Vec<u8>> {
+        Self::validate_rel(rel)?;
+        self.dir
+            .read(rel)
+            .map_err(|e| LinchpinError::Usage(format!("cannot read confined path {rel:?}: {e}")))
+    }
+
+    pub fn read_to_string(&self, rel: &str) -> Result<String> {
+        Self::validate_rel(rel)?;
+        self.dir
+            .read_to_string(rel)
+            .map_err(|e| LinchpinError::Usage(format!("cannot read confined path {rel:?}: {e}")))
+    }
+
+    /// Writes bytes directly through the `cap-std` directory handle, refusing symlinks.
+    pub fn write(&self, rel: &str, bytes: &[u8]) -> Result<()> {
+        Self::validate_rel(rel)?;
+        if self.is_symlink(rel) {
+            return Err(Self::path_err("refusing to write through symlink", rel));
+        }
+        self.dir
+            .write(rel, bytes)
+            .map_err(|e| LinchpinError::Usage(format!("cannot write confined path {rel:?}: {e}")))
+    }
+
+    pub fn is_file(&self, rel: &str) -> bool {
+        Self::validate_rel(rel).is_ok() && self.dir.metadata(rel).is_ok_and(|m| m.is_file())
+    }
+
+    pub fn is_symlink(&self, rel: &str) -> bool {
+        Self::validate_rel(rel).is_ok()
+            && self
+                .dir
+                .symlink_metadata(rel)
+                .is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    /// Resolves `rel` strictly inside `self.root_canon` using `cap-std` validation.
+    pub fn resolve_path(&self, rel: &str) -> Result<PathBuf> {
+        Self::validate_rel(rel)?;
+        match self.dir.canonicalize(rel) {
+            Ok(resolved) => {
+                // `cap_std::Dir::canonicalize` returns a relative path confined to `dir`.
+                let full = self.root_canon.join(resolved);
+                return full
+                    .starts_with(&self.root_canon)
+                    .then_some(full)
+                    .ok_or_else(|| Self::path_err("artifact path escapes trusted root", rel));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(LinchpinError::Usage(format!(
+                    "artifact path escapes trusted root: {rel:?} ({e})"
+                )));
+            }
+            Err(_) => {}
+        }
+        // Reject dangling symlinks or escaping ancestors explicitly.
+        let joined = self.root_canon.join(rel);
+        let mut ancestor = joined.as_path();
+        while !ancestor.exists() {
+            if ancestor.symlink_metadata().is_ok() {
+                return Err(Self::path_err(
+                    "artifact path traverses dangling symlink",
+                    rel,
+                ));
+            }
+            ancestor = ancestor
+                .parent()
+                .ok_or_else(|| Self::path_err("artifact path escapes trusted root", rel))?;
+        }
+        let anc_canon = ancestor
             .canonicalize()
             .map_err(|e| LinchpinError::Usage(format!("cannot resolve {rel:?}: {e}")))?;
-        if !resolved.starts_with(&root_canon) {
-            return Err(LinchpinError::Usage(format!(
-                "artifact path escapes trusted root: {rel:?}"
-            )));
-        }
-        return Ok(resolved);
+        anc_canon
+            .starts_with(&self.root_canon)
+            .then_some(joined)
+            .ok_or_else(|| Self::path_err("artifact path escapes trusted root", rel))
     }
-    let mut ancestor = joined.as_path();
-    while !ancestor.exists() {
-        if ancestor.symlink_metadata().is_ok() {
-            return Err(LinchpinError::Usage(format!(
-                "artifact path traverses dangling symlink: {rel:?}"
-            )));
-        }
-        ancestor = ancestor.parent().ok_or_else(|| {
-            LinchpinError::Usage(format!("artifact path escapes trusted root: {rel:?}"))
-        })?;
-    }
-    let anc_canon = ancestor
-        .canonicalize()
-        .map_err(|e| LinchpinError::Usage(format!("cannot resolve {rel:?}: {e}")))?;
-    if !anc_canon.starts_with(&root_canon) {
-        return Err(LinchpinError::Usage(format!(
-            "artifact path escapes trusted root: {rel:?}"
-        )));
-    }
-    Ok(joined)
+}
+
+/// Validates and joins a relative artifact path strictly within `root` via `ConfinedDir`.
+pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
+    ConfinedDir::open(root)?.resolve_path(rel)
 }
 
 #[cfg(test)]

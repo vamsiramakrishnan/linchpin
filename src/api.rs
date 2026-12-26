@@ -11,7 +11,6 @@ use crate::search::{run_refs, run_search, run_zoekt_search, RefsRequest};
 use crate::store::Store;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::uri::Authority;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -20,8 +19,14 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
+use url::Url;
 
 const ALLOWED_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -69,39 +74,65 @@ fn error_response(err: LinchpinError) -> Response {
     (status, Json(json!({"detail": err.to_string()}))).into_response()
 }
 
+fn bad_req(msg: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"detail": msg}))).into_response()
+}
+
+fn json_resp(res: crate::model::Result<Value>) -> Response {
+    match res {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+fn valid_port(p: &str) -> bool {
+    !p.is_empty()
+        && p.bytes().all(|b| b.is_ascii_digit())
+        && matches!(p.parse::<u16>(), Ok(1..=65535))
+}
+
 fn host_allowed(host_hdr: &str) -> bool {
-    if host_hdr.contains('@') || host_hdr.chars().any(char::is_whitespace) {
+    if host_hdr.is_empty()
+        || host_hdr.contains(['@', '/', '?', '#', '\\', '%'])
+        || host_hdr.chars().any(char::is_whitespace)
+    {
         return false;
     }
-    let port_part = if let Some((_, after)) = host_hdr.split_once(']') {
-        if after.is_empty() {
-            None
-        } else if let Some(p) = after.strip_prefix(':') {
-            Some(p)
-        } else {
+    let raw_host = if let Some(rest) = host_hdr.strip_prefix('[') {
+        let Some((inner, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() && !after.strip_prefix(':').is_some_and(valid_port) {
             return false;
         }
-    } else if let Some((_, after)) = host_hdr.split_once(':') {
-        Some(after)
+        format!("[{inner}]")
+    } else if let Some((h, p)) = host_hdr.rsplit_once(':') {
+        if !valid_port(p) {
+            return false;
+        }
+        h.to_string()
     } else {
-        None
+        host_hdr.to_string()
     };
-    if let Some(p) = port_part {
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        if !matches!(p.parse::<u16>(), Ok(1..=65535)) {
-            return false;
-        }
-    }
-    let Ok(auth) = host_hdr.parse::<Authority>() else {
+    let is_allowed = |h: &str| {
+        ALLOWED_HOSTS.contains(
+            &h.strip_suffix('.')
+                .unwrap_or(h)
+                .to_ascii_lowercase()
+                .as_str(),
+        )
+    };
+    if !is_allowed(&raw_host) {
         return false;
-    };
-    let mut host = auth.host().to_ascii_lowercase();
-    if host.ends_with('.') && !host.starts_with('[') {
-        host.pop();
     }
-    ALLOWED_HOSTS.contains(&host.as_str())
+    Url::parse(&format!("http://{host_hdr}")).is_ok_and(|parsed| {
+        parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.port() != Some(0)
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && parsed.host_str().is_some_and(is_allowed)
+    })
 }
 
 async fn guard_middleware(
@@ -109,30 +140,53 @@ async fn guard_middleware(
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
-    let host_ok = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(host_allowed);
-    if !host_ok {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": "invalid host header"})),
-        )
-            .into_response();
+    let hosts: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
+    let host_str = match hosts.as_slice() {
+        [] => None,
+        [v] => match v.to_str() {
+            Ok(s) if host_allowed(s) => Some(s.to_string()),
+            _ => return bad_req("invalid host header"),
+        },
+        _ => return bad_req("duplicate host header"),
+    };
+    if let Some(auth) = req.uri().authority().map(|a| a.as_str()) {
+        if !host_allowed(auth)
+            || host_str
+                .as_deref()
+                .is_some_and(|h| !h.eq_ignore_ascii_case(auth))
+        {
+            return bad_req("invalid authority header");
+        }
     }
     let path = req.uri().path().to_string();
     if !path.starts_with("/v1/") {
         return next.run(req).await;
     }
-    let op = path.split('/').nth(2).unwrap_or("unknown").to_string();
-    let lane_hdr = req
-        .headers()
-        .get("x-linchpin-lane")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("human")
-        .to_string();
-
+    let op = path
+        .split('/')
+        .nth(2)
+        .filter(|s| {
+            matches!(
+                *s,
+                "views" | "query" | "diff" | "search" | "refs" | "capsule"
+            )
+        })
+        .unwrap_or("other");
+    let lane_hdrs: Vec<_> = req.headers().get_all("x-linchpin-lane").iter().collect();
+    let lane_hdr = match lane_hdrs.as_slice() {
+        [] => "human".to_string(),
+        [v] => match v.to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                state.metrics.record_request(op, "bad");
+                return bad_req("invalid traffic lane");
+            }
+        },
+        _ => {
+            state.metrics.record_request(op, "bad");
+            return bad_req("duplicate traffic lane header");
+        }
+    };
     let lane_ok = if let Some(policy) = &state.policy {
         policy.lanes().contains_key(&lane_hdr)
     } else if let Some(fq) = &state.fair_queue {
@@ -141,27 +195,18 @@ async fn guard_middleware(
         matches!(lane_hdr.as_str(), "human" | "agent" | "ci")
     };
     if !lane_ok {
-        state.metrics.record_request(&op, "bad");
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": "invalid traffic lane"})),
-        )
-            .into_response();
+        state.metrics.record_request(op, "bad");
+        return bad_req("invalid traffic lane");
     }
-
     let caller = if let Some(policy) = &state.policy {
-        let user = req
-            .headers()
-            .get("x-linchpin-user")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty());
-        let workload = req
-            .headers()
-            .get("x-linchpin-workload")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty());
-        let (Some(u), Some(w)) = (user, workload) else {
-            state.metrics.record_request(&op, "bad");
+        let hdr = |k: &str| {
+            req.headers()
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
+        };
+        let (Some(u), Some(w)) = (hdr("x-linchpin-user"), hdr("x-linchpin-workload")) else {
+            state.metrics.record_request(op, "bad");
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({"detail": "missing caller identity headers"})),
@@ -187,7 +232,7 @@ async fn guard_middleware(
     if let Some(fq) = &state.fair_queue {
         if let Err(err) = fq.admit(effective_lane) {
             state.metrics.record_shed(effective_lane);
-            state.metrics.record_request(&op, "bad");
+            state.metrics.record_request(op, "bad");
             return error_response(err);
         }
     }
@@ -198,7 +243,7 @@ async fn guard_middleware(
     } else {
         "bad"
     };
-    state.metrics.record_request(&op, outcome);
+    state.metrics.record_request(op, outcome);
     resp
 }
 
@@ -237,9 +282,9 @@ struct QueryBody {
     node: String,
     #[serde(default)]
     to: Option<String>,
-    #[serde(default = "default_depth")]
+    #[serde(default = "def_n::<6>")]
     depth: usize,
-    #[serde(default = "default_limit")]
+    #[serde(default = "def_n::<500>")]
     limit: usize,
     #[serde(default)]
     kinds: Option<Vec<String>>,
@@ -249,14 +294,8 @@ struct QueryBody {
     page_size: Option<usize>,
 }
 
-fn default_depth() -> usize {
-    6
-}
-fn default_limit() -> usize {
-    500
-}
-fn default_search_limit() -> usize {
-    20
+fn def_n<const N: usize>() -> usize {
+    N
 }
 
 fn apply_pagination(
@@ -276,8 +315,12 @@ fn apply_pagination(
             "cursor pagination requires an active GrantPolicy".to_string(),
         ));
     };
-    let secret = pol.hmac_secret();
-    let epoch = pol.epoch();
+    let (epoch, secret) = pol.epoch_and_secret();
+    if principal.epoch != epoch {
+        return Err(LinchpinError::Forbidden(
+            "principal authorization epoch is stale".to_string(),
+        ));
+    }
     let offset = match cursor {
         Some(c) => {
             verify_cursor(
@@ -297,7 +340,7 @@ fn apply_pagination(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let size = page_size.unwrap_or(edges.len());
+    let size = page_size.unwrap_or_else(|| edges.len().max(1));
     if !(1..=5000).contains(&size) {
         return Err(LinchpinError::Usage(
             "page_size must be 1..5000".to_string(),
@@ -309,18 +352,16 @@ fn apply_pagination(
     } else {
         Vec::new()
     };
-    let next_cursor = if end < edges.len() {
-        Some(sign_cursor(
+    let next_cursor = (end < edges.len()).then(|| {
+        sign_cursor(
             &secret,
             &principal.subject(),
             &epoch,
             resolved_view,
             query_key,
             end,
-        ))
-    } else {
-        None
-    };
+        )
+    });
     result["edges"] = Value::Array(slice);
     result["next_cursor"] = json!(next_cursor);
     Ok(result)
@@ -341,7 +382,7 @@ async fn post_query(
         &body.to,
         body.depth,
         body.limit,
-        &body.kinds,
+        &body.kinds
     ]));
     let kind_refs: Option<Vec<&str>> = body
         .kinds
@@ -356,21 +397,19 @@ async fn post_query(
         limit: body.limit,
         kinds: kind_refs.as_deref(),
     };
-    let res = query(state.store.as_ref(), &req, &caller.scope).and_then(|r| {
-        apply_pagination(
-            r,
-            &resolved_view,
-            &query_key,
-            body.cursor.as_deref(),
-            body.page_size,
-            &caller,
-            state.policy.as_deref(),
-        )
-    });
-    match res {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(err) => error_response(err),
-    }
+    json_resp(
+        query(state.store.as_ref(), &req, &caller.scope).and_then(|r| {
+            apply_pagination(
+                r,
+                &resolved_view,
+                &query_key,
+                body.cursor.as_deref(),
+                body.page_size,
+                &caller,
+                state.policy.as_deref(),
+            )
+        }),
+    )
 }
 
 #[derive(Deserialize)]
@@ -378,9 +417,9 @@ struct DiffBody {
     view: String,
     head: String,
     repo: String,
-    #[serde(default = "default_depth")]
+    #[serde(default = "def_n::<6>")]
     depth: usize,
-    #[serde(default = "default_limit")]
+    #[serde(default = "def_n::<500>")]
     limit: usize,
 }
 
@@ -389,7 +428,7 @@ async fn post_diff(
     Extension(caller): Extension<CallerContext>,
     Json(body): Json<DiffBody>,
 ) -> Response {
-    match diff(
+    json_resp(diff(
         state.store.as_ref(),
         &body.view,
         &body.head,
@@ -397,10 +436,7 @@ async fn post_diff(
         body.depth,
         body.limit,
         &caller.scope,
-    ) {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(err) => error_response(err),
-    }
+    ))
 }
 
 #[derive(Deserialize)]
@@ -411,7 +447,7 @@ struct SearchBody {
     repo: Option<String>,
     #[serde(default)]
     zoekt: bool,
-    #[serde(default = "default_search_limit")]
+    #[serde(default = "def_n::<20>")]
     limit: usize,
 }
 
@@ -440,10 +476,7 @@ async fn post_search(
             &caller.scope,
         )
     };
-    match res {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(err) => error_response(err),
-    }
+    json_resp(res)
 }
 
 #[derive(Deserialize)]
@@ -455,7 +488,7 @@ struct RefsBody {
     column: usize,
     #[serde(default)]
     encoding: Option<String>,
-    #[serde(default = "default_search_limit")]
+    #[serde(default = "def_n::<20>")]
     limit: usize,
     #[serde(default)]
     require_complete: bool,
@@ -476,16 +509,13 @@ async fn post_refs(
         limit: body.limit,
     };
     match run_refs(state.store.as_ref(), &req, &caller.scope) {
-        Ok(v) => {
+        Ok(v)
             if body.require_complete
-                && v.get("coverage").and_then(Value::as_str) != Some("indexed_scope")
-            {
-                (StatusCode::CONFLICT, Json(v)).into_response()
-            } else {
-                (StatusCode::OK, Json(v)).into_response()
-            }
+                && v.get("coverage").and_then(Value::as_str) != Some("indexed_scope") =>
+        {
+            (StatusCode::CONFLICT, Json(v)).into_response()
         }
-        Err(err) => error_response(err),
+        res => json_resp(res),
     }
 }
 
@@ -493,19 +523,12 @@ async fn post_refs(
 struct CapsuleBody {
     view: String,
     focus: String,
-    #[serde(default = "default_radius")]
+    #[serde(default = "def_n::<2>")]
     radius_hops: usize,
-    #[serde(default = "default_max_tokens")]
+    #[serde(default = "def_n::<3500>")]
     max_tokens: usize,
     #[serde(default)]
     include: Option<Vec<String>>,
-}
-
-fn default_radius() -> usize {
-    2
-}
-fn default_max_tokens() -> usize {
-    3500
 }
 
 async fn post_capsule(
@@ -522,10 +545,11 @@ async fn post_capsule(
         workspace_root: None,
         presubmit_policy: None,
     };
-    match crate::primitives::capsule(state.store.as_ref(), &opts, &caller.scope) {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(err) => error_response(err),
-    }
+    json_resp(crate::primitives::capsule(
+        state.store.as_ref(),
+        &opts,
+        &caller.scope,
+    ))
 }
 
 pub fn create_router(state: AppState) -> Router {
@@ -541,6 +565,11 @@ pub fn create_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard_middleware,
+        ))
+        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            REQUEST_TIMEOUT,
         ))
         .with_state(state)
 }

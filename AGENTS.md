@@ -2,9 +2,9 @@
 
 Guidelines for agents working in this repository:
 
-- **Pure Rust**: Crate root sets `#![deny(unsafe_code)]`. Do not add `unsafe` outside the two POSIX process-group calls (`setpgid(0, 0)` and `killpg(pid, SIGKILL)`) inside `src/checks.rs`.
+- **Zero `unsafe` Pure Rust**: Crate root sets `#![forbid(unsafe_code)]`. Do not add `unsafe` blocks or reintroduce `libc`; use hardened libraries (`process-wrap`, `cap-std`, `tree-sitter`, `petgraph`, `governor`, `prometheus-client`, `r2d2_sqlite`, `schemars`, `serde_jcs`, `packageurl`, `subtle`, `tower-http`, `url`, `serde_yaml_ng`).
 - **HMAC Fail-Closed Receipts (B3 / B8)**: `verify-pr`, `replay`, and `verify-rollout` require `LINCHPIN_HMAC_KEY` unless `--allow-unsigned-local` is passed explicitly.
-- **No `protoc`, no shell interpolation**: Keep protobuf decoding pure-Rust via `prost` structs matching `vendor/scip/scip.proto`. Pass command argv arrays directly via `std::process::Command::new(&argv[0])` without `sh -c`.
+- **No `protoc`, no shell interpolation**: Keep protobuf decoding pure-Rust via `prost` structs matching `vendor/scip/scip.proto`. Pass command argv arrays directly via `CommandWrap::with_new` without `sh -c`.
 - **Fixtures are immutable**: Never modify files under `examples/`. Verify with `git diff --exit-code -- examples`.
 - **Epistemic honesty (B2)**: Never swallow gaps (`PIN_MISMATCH`, `UNVERIFIED_BINDING`, `UNINDEXED`, `UNVERSIONED_SYMBOL`). Strict queries return exit `3` (CLI) / HTTP `409` (API).
 - **Zero-oracle auth (B5)**: All graph/search/capsule entrypoints must require `&AuthorizedScope` and filter `denied_nodes` before returning edges, nodes, existence booleans, or gaps.

@@ -1,17 +1,18 @@
-//! Protected named check runner with sanitized env, process-group timeout cleanup, and log redaction.
+//! Protected named check runner with sanitized env, zero-`unsafe` process-group timeout
+//! cleanup (`process-wrap`), `RegexSet` secret redaction, and `ConfinedDir` log reads.
 
-use crate::model::{env_get, sha256_hex, LinchpinError, Result};
-use regex::Regex;
+use crate::model::{env_get, sha256_hex, ConfinedDir, LinchpinError, Result};
+use process_wrap::std::{ChildWrapper, CommandWrap, ProcessGroup};
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::{mpsc, LazyLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -41,11 +42,19 @@ const ENV_ALLOWLIST: &[&str] = &[
 
 static NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$").unwrap());
-static SENSITIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(password|passwd|token|secret|api[_.-]?key|x-api-key|private[ _-]?key|credential|authorization|bearer\s|(set-)?cookie\s*:|\bA[KS]IA[0-9A-Z]{16}\b|://[^/\s]+@|github_pat_|gh[pousr]_|-----BEGIN)",
-    )
+static SENSITIVE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"(?i)(password|passwd|token|secret|credential)",
+        r"(?i)(api[_.-]?key|x-api-key|private[ _-]?key)",
+        r"(?i)(authorization|bearer\s|(set-)?cookie\s*:)",
+        r"\bA[KS]IA[0-9A-Z]{16}\b",
+        r"://[^/\s]+@",
+        r"(?i)(github_pat_|gh[pousr]_|-----BEGIN(?:\s|$))",
+    ])
     .unwrap()
+});
+static KEY_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(password|passwd|token|secret|credential|api[_.-]?key|x-api-key|authorization|(set-)?cookie)\s*[:=]\s*$").unwrap()
 });
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -94,9 +103,11 @@ fn validate_names(names: &[String], specs: &BTreeMap<String, CheckSpec>) -> Resu
     Ok(())
 }
 
-pub fn load_plan(path: &Path, names: &[String]) -> Result<(String, BTreeMap<String, CheckSpec>)> {
-    let raw = fs::read(path)?;
-    let text = std::str::from_utf8(&raw)
+pub fn load_plan_bytes(
+    raw: &[u8],
+    names: &[String],
+) -> Result<(String, BTreeMap<String, CheckSpec>)> {
+    let text = std::str::from_utf8(raw)
         .map_err(|e| LinchpinError::Usage(format!("plan is not valid UTF-8: {e}")))?;
     let val: toml::Value = toml::from_str(text)
         .map_err(|e| LinchpinError::Usage(format!("invalid TOML plan: {e}")))?;
@@ -128,41 +139,53 @@ pub fn load_plan(path: &Path, names: &[String]) -> Result<(String, BTreeMap<Stri
             )));
         }
     }
-    Ok((sha256_hex(&raw), doc.checks))
+    Ok((sha256_hex(raw), doc.checks))
+}
+
+pub fn load_plan(path: &Path, names: &[String]) -> Result<(String, BTreeMap<String, CheckSpec>)> {
+    load_plan_bytes(&fs::read(path)?, names)
 }
 
 fn sanitized_env() -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for key in ENV_ALLOWLIST {
-        if let Ok(val) = env::var(key) {
-            out.insert((*key).to_string(), val);
-        }
-    }
-    out
+    ENV_ALLOWLIST
+        .iter()
+        .filter_map(|k| env::var(k).ok().map(|v| ((*k).to_string(), v)))
+        .collect()
 }
 
-fn redact_tail(bytes: &[u8]) -> (String, bool) {
+fn redact_text(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut in_pem = false;
-    let redacted = text
-        .lines()
+    let mut redact_next = false;
+    text.lines()
         .map(|l| {
-            if l.contains("-----BEGIN ") {
+            let trimmed = l.trim();
+            if l.contains("-----BEGIN ") || l.contains("-----BEGIN\t") || trimmed == "-----BEGIN" {
                 in_pem = true;
+                redact_next = false;
                 "[REDACTED]"
             } else if in_pem {
-                if l.contains("-----END ") {
+                if l.contains("-----END") {
                     in_pem = false;
                 }
                 "[REDACTED]"
-            } else if SENSITIVE_RE.is_match(l) {
+            } else if redact_next && !trimmed.is_empty() {
+                redact_next = false;
+                "[REDACTED]"
+            } else if SENSITIVE_SET.is_match(l) {
+                redact_next = KEY_ONLY_RE.is_match(l);
                 "[REDACTED]"
             } else {
+                redact_next = false;
                 l
             }
         })
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+fn redact_tail(bytes: &[u8]) -> (String, bool) {
+    let redacted = redact_text(bytes);
     let truncated = bytes.len() > TAIL_BYTES || redacted.len() > TAIL_BYTES;
     let slice = if redacted.len() > TAIL_BYTES {
         let mut start = redacted.len() - TAIL_BYTES;
@@ -184,14 +207,22 @@ pub struct CommandOutcome {
     pub duration_ms: u128,
 }
 
-fn kill_group(pid: i32) {
-    #[allow(unsafe_code)]
-    // SAFETY: pid belongs to our spawned child's dedicated process group created by setpgid(0, 0).
-    unsafe {
-        let _ = libc::killpg(pid, libc::SIGKILL);
+struct ProcessGroupGuard {
+    child: Box<dyn ChildWrapper>,
+    reaped: bool,
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
+/// Runs `argv` directly (no shell) inside a dedicated POSIX process group via `process-wrap`.
+/// Zero `unsafe` code; avoids post-reap `killpg` PID reuse and detaches `setsid` pipe holders on timeout.
 pub fn run_isolated_command(
     argv: &[String],
     cwd: Option<&Path>,
@@ -201,34 +232,28 @@ pub fn run_isolated_command(
         return Err(LinchpinError::Usage("empty command argv".to_string()));
     }
     let start = Instant::now();
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_clear()
-        .envs(sanitized_env());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    #[allow(unsafe_code)]
-    // SAFETY: setpgid(0, 0) is async-signal-safe per POSIX.1-2008 and allocates nothing.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| LinchpinError::Io(format!("spawn {}: {e}", argv[0])))?;
-    let pid = child.id() as i32;
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let (tx_out, rx_out) = std::sync::mpsc::channel();
-    let (tx_err, rx_err) = std::sync::mpsc::channel();
+    let mut wrap = CommandWrap::with_new(&argv[0], |cmd| {
+        cmd.args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear()
+            .envs(sanitized_env());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+    });
+    wrap.wrap(ProcessGroup::leader());
+    let mut guard = ProcessGroupGuard {
+        child: wrap
+            .spawn()
+            .map_err(|e| LinchpinError::Io(format!("spawn {}: {e}", argv[0])))?,
+        reaped: false,
+    };
+    let mut stdout = guard.child.stdout().take().expect("stdout piped");
+    let mut stderr = guard.child.stderr().take().expect("stderr piped");
+    let (tx_out, rx_out) = mpsc::channel();
+    let (tx_err, rx_err) = mpsc::channel();
     let t_out = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
@@ -241,60 +266,71 @@ pub fn run_isolated_command(
     });
     let deadline = start + Duration::from_secs(timeout_secs);
     let (mut status_str, mut exit_code) = loop {
-        match child.try_wait()? {
+        match guard.child.try_wait()? {
             Some(status) => {
-                let code = status.code();
+                guard.reaped = true;
                 let st = if status.success() { "pass" } else { "fail" };
-                break (st.to_string(), code);
+                break (st.to_string(), status.code());
             }
             None if Instant::now() >= deadline => {
-                kill_group(pid);
-                let _ = child.wait();
+                let _ = guard.child.kill();
+                let _ = guard.child.wait();
+                guard.reaped = true;
                 break ("timeout".to_string(), None);
             }
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
-    let recv_bounded = |rx: &std::sync::mpsc::Receiver<Vec<u8>>| -> (Vec<u8>, bool) {
+    let recv_bounded = |rx: &mpsc::Receiver<Vec<u8>>| -> (Vec<u8>, bool) {
         let rem = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(rem) {
             Ok(buf) => (buf, false),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (Vec::new(), true),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (Vec::new(), false),
+            Err(mpsc::RecvTimeoutError::Timeout) => (Vec::new(), true),
+            Err(mpsc::RecvTimeoutError::Disconnected) => (Vec::new(), false),
         }
     };
-    let (mut combined, out_to) = recv_bounded(&rx_out);
-    let (err_bytes, err_to) = recv_bounded(&rx_err);
+    let (mut combined, mut out_to) = recv_bounded(&rx_out);
+    let (mut tail_err, mut err_to) = recv_bounded(&rx_err);
     if out_to || err_to {
         status_str = "timeout".to_string();
         exit_code = None;
+        // Terminate any lingering same-group grandchildren holding stdout/stderr open.
+        let _ = guard.child.kill();
+        if out_to {
+            if let Ok(b) = rx_out.recv_timeout(Duration::from_millis(300)) {
+                combined = b;
+                out_to = false;
+            }
+        }
+        if err_to {
+            if let Ok(b) = rx_err.recv_timeout(Duration::from_millis(300)) {
+                tail_err = b;
+                err_to = false;
+            }
+        }
     }
-    // Always terminate any lingering grandchildren holding process-group resources.
-    kill_group(pid);
-    if out_to {
-        combined = rx_out
-            .recv_timeout(Duration::from_millis(500))
-            .unwrap_or_default();
+    // Detach reader threads still blocked on `setsid` grandchildren so timeout returns promptly.
+    if !out_to {
+        let _ = t_out.join();
     }
-    let tail_err = if err_to {
-        rx_err
-            .recv_timeout(Duration::from_millis(500))
-            .unwrap_or_default()
-    } else {
-        err_bytes
-    };
-    let _ = t_out.join();
-    let _ = t_err.join();
+    if !err_to {
+        let _ = t_err.join();
+    }
     combined.extend_from_slice(&tail_err);
-    let truncated = combined.len() > KEEP_BYTES;
-    if truncated {
-        let keep_start = combined.len() - KEEP_BYTES;
-        combined.drain(..keep_start);
+    // Redact over the full buffer before truncating so PEM BEGIN markers cannot be trimmed off.
+    let mut output = redact_text(&combined).into_bytes();
+    let truncated = combined.len() > KEEP_BYTES || output.len() > KEEP_BYTES;
+    if output.len() > KEEP_BYTES {
+        let mut keep_start = output.len() - KEEP_BYTES;
+        while keep_start < output.len() && (output[keep_start] & 0xC0) == 0x80 {
+            keep_start += 1;
+        }
+        output.drain(..keep_start);
     }
     Ok(CommandOutcome {
         status: status_str,
         exit_code,
-        output: combined,
+        output,
         truncated,
         duration_ms: start.elapsed().as_millis(),
     })
@@ -344,8 +380,7 @@ pub fn run_selected(
         let spec = &specs[name];
         let out = run_isolated_command(&spec.argv, None, spec.timeout)?;
         let log_file = format!("{name}.log");
-        let log_path = dir.join(&log_file);
-        fs::write(&log_path, &out.output)?;
+        fs::write(dir.join(&log_file), &out.output)?;
         if out.status != "pass" {
             overall = "fail";
         }
@@ -380,10 +415,10 @@ pub fn read_results(run_id: &str, check_names: &[String]) -> Result<Value> {
         return Err(LinchpinError::Usage(format!("invalid run_id: {run_id:?}")));
     }
     let dir = runs_dir().join(run_id);
-    let raw = fs::read_to_string(dir.join("run.json"))
-        .map_err(|_| LinchpinError::NotFound(format!("run {run_id}")))?;
-    let dir_canon = dir
-        .canonicalize()
+    let confined =
+        ConfinedDir::open(&dir).map_err(|_| LinchpinError::NotFound(format!("run {run_id}")))?;
+    let raw = confined
+        .read_to_string("run.json")
         .map_err(|_| LinchpinError::NotFound(format!("run {run_id}")))?;
     let mut doc: Value = serde_json::from_str(&raw)?;
     if !check_names.is_empty() {
@@ -393,24 +428,23 @@ pub fn read_results(run_id: &str, check_names: &[String]) -> Result<Value> {
                 let name = item.get("name").and_then(Value::as_str).unwrap_or("");
                 if wanted.contains(name) {
                     if let Some(log_p) = item.get("log").and_then(Value::as_str) {
-                        let resolved = if Path::new(log_p).is_absolute() {
-                            let c = Path::new(log_p).canonicalize().map_err(|_| {
-                                LinchpinError::Usage(format!("invalid check log path: {log_p:?}"))
-                            })?;
-                            if !c.starts_with(&dir_canon) {
-                                return Err(LinchpinError::Usage(format!(
-                                    "check log path escapes run directory: {log_p:?}"
-                                )));
-                            }
-                            c
+                        let rel = if Path::new(log_p).is_absolute() {
+                            Path::new(log_p)
+                                .strip_prefix(confined.root())
+                                .ok()
+                                .and_then(Path::to_str)
+                                .ok_or_else(|| {
+                                    LinchpinError::Usage(format!(
+                                        "check log path escapes run directory: {log_p:?}"
+                                    ))
+                                })?
                         } else {
-                            crate::model::safe_join(&dir_canon, log_p)?
+                            log_p
                         };
-                        if let Ok(bytes) = fs::read(&resolved) {
-                            let (tail, tail_trunc) = redact_tail(&bytes);
-                            item["tail"] = json!(tail);
-                            item["tail_truncated"] = json!(tail_trunc);
-                        }
+                        let bytes = confined.read(rel)?;
+                        let (tail, tail_trunc) = redact_tail(&bytes);
+                        item["tail"] = json!(tail);
+                        item["tail_truncated"] = json!(tail_trunc);
                     }
                 }
             }

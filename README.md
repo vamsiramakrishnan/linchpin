@@ -12,7 +12,7 @@ cargo build --release
 bash ci/rebuild.sh
 ```
 
-The release binary is compiled to `target/release/linchpin` with zero `protoc` dependency (pure-Rust `prost` decoders) and bundled C SQLite + Roaring bitmap postings.
+The release binary is compiled to `target/release/linchpin` with **`#![forbid(unsafe_code)]`** (0 `unsafe` blocks), zero `protoc` dependency (pure-Rust `prost` decoders), pooled WAL C SQLite (`r2d2_sqlite`) + incremental `RwLock` Roaring bitmap postings, `tree-sitter` AST analysis (TS/JS/TSX/Rust/Python/Go), `cap-std` confinement, `petgraph` wave/bisect graphs, `governor` rate limiting, `prometheus-client` metrics, `process-wrap` process groups, `schemars` MCP schemas, `serde_jcs`, `packageurl`, `subtle`, `tower-http`, `url`, and `serde_yaml_ng`.
 
 ## Quickstart
 

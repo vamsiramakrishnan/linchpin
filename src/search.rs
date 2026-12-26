@@ -265,6 +265,8 @@ async fn query_zoekt(
     targets: &[Value],
     text: &str,
 ) -> Result<Vec<Value>> {
+    let zerr = || LinchpinError::Io("Zoekt search failed, check the service and query".to_string());
+    let bad = || LinchpinError::Usage("unexpected Zoekt response".to_string());
     let base = env_get("ZOEKT").unwrap_or_else(|| "http://127.0.0.1:6070".to_string());
     let url = format!("{}/api/search", base.trim_end_matches('/'));
     let client = reqwest::Client::builder()
@@ -277,34 +279,26 @@ async fn query_zoekt(
         .json(&json!({"Q": text, "Opts": {"MaxDocDisplayCount": work.limit + 1}}))
         .send()
         .await
-        .map_err(|_| {
-            LinchpinError::Io("Zoekt search failed, check the service and query".to_string())
-        })?;
+        .map_err(|_| zerr())?;
     if !resp.status().is_success() {
-        return Err(LinchpinError::Io(
-            "Zoekt search failed, check the service and query".to_string(),
-        ));
+        return Err(zerr());
     }
-    let bytes = resp.bytes().await.map_err(|_| {
-        LinchpinError::Io("Zoekt search failed, check the service and query".to_string())
-    })?;
+    let bytes = resp.bytes().await.map_err(|_| zerr())?;
     if bytes.len() > MAX_ZOEKT_BYTES {
         return Err(LinchpinError::Usage(
             "Zoekt reply exceeds 2 MiB, narrow the query".to_string(),
         ));
     }
-    let body: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| LinchpinError::Usage("unexpected Zoekt response".to_string()))?;
-    let result = body
-        .get("Result")
-        .ok_or_else(|| LinchpinError::Usage("unexpected Zoekt response".to_string()))?;
+    let body: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+    let result = body.get("Result").ok_or_else(bad)?;
     let files = result
         .get("Files")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let file_count = result.get("FileCount").and_then(Value::as_u64).unwrap_or(0) as usize;
-    if file_count > work.limit || files.len() > work.limit {
+    if result.get("FileCount").and_then(Value::as_u64).unwrap_or(0) as usize > work.limit
+        || files.len() > work.limit
+    {
         work.truncated = true;
     }
     if result.get("Crashes").and_then(Value::as_i64).unwrap_or(0) > 0
@@ -331,10 +325,12 @@ async fn query_zoekt(
         .collect();
     let mut hits = Vec::new();
     for f in files {
-        let Some(repo) = f.get("Repository").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(want_sha) = wanted.get(repo) else {
+        let (Some(repo), Some(want_sha)) = (
+            f.get("Repository").and_then(Value::as_str),
+            f.get("Repository")
+                .and_then(Value::as_str)
+                .and_then(|r| wanted.get(r)),
+        ) else {
             continue;
         };
         if f.get("Version").and_then(Value::as_str) != Some(want_sha.as_str()) {
@@ -353,12 +349,7 @@ async fn query_zoekt(
             .filter(|m| m.get("FileName").and_then(Value::as_bool) != Some(true))
             .filter_map(|m| m.get("LineNumber").and_then(Value::as_i64))
             .min();
-        hits.push(json!({
-            "repo": repo,
-            "commit": want_sha,
-            "file": f.get("FileName").and_then(Value::as_str).unwrap_or(""),
-            "line": line,
-        }));
+        hits.push(json!({"repo": repo, "commit": want_sha, "file": f.get("FileName").and_then(Value::as_str).unwrap_or(""), "line": line}));
     }
     hits.truncate(work.limit);
     Ok(hits)
@@ -388,14 +379,22 @@ fn finalize_summary(work: &mut Investigation<'_>, zoekt: bool, mode: &str, data:
     out
 }
 
-pub fn run_search(
-    store: &dyn Store,
+fn indexed_bids(targets: &[Value]) -> Vec<String> {
+    targets
+        .iter()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("indexed"))
+        .filter_map(|r| r.get("batch").and_then(Value::as_str).map(String::from))
+        .collect()
+}
+
+fn prepare_search<'a>(
+    store: &'a dyn Store,
     view: &str,
     text: &str,
     repo: Option<&str>,
     limit: usize,
-    scope: &AuthorizedScope,
-) -> Result<Value> {
+    scope: &'a AuthorizedScope,
+) -> Result<(Investigation<'a>, Vec<Value>)> {
     if !(1..=200).contains(&limit) {
         return Err(LinchpinError::Usage("limit must be 1..200".to_string()));
     }
@@ -409,20 +408,29 @@ pub fn run_search(
         Some(r) => work.repos.get(&repo_id(r)?).cloned().unwrap_or_default(),
         None => work.repos.values().flatten().cloned().collect(),
     };
-    let bids: Vec<String> = targets
-        .iter()
-        .filter(|r| r.get("status").and_then(Value::as_str) == Some("indexed"))
-        .filter_map(|r| r.get("batch").and_then(Value::as_str).map(String::from))
-        .collect();
-    let results = if targets.is_empty() {
+    if targets.is_empty() {
         work.gaps.insert(Gap::new(
             "UNINDEXED",
             repo.unwrap_or(view),
             "no selected repositories",
         ));
+    }
+    Ok((work, targets))
+}
+
+pub fn run_search(
+    store: &dyn Store,
+    view: &str,
+    text: &str,
+    repo: Option<&str>,
+    limit: usize,
+    scope: &AuthorizedScope,
+) -> Result<Value> {
+    let (mut work, targets) = prepare_search(store, view, text, repo, limit, scope)?;
+    let results = if targets.is_empty() {
         Vec::new()
     } else {
-        search_definitions(&mut work, &bids, text)?
+        search_definitions(&mut work, &indexed_bids(&targets), text)?
     };
     Ok(finalize_summary(
         &mut work,
@@ -440,25 +448,8 @@ pub async fn run_zoekt_search(
     limit: usize,
     scope: &AuthorizedScope,
 ) -> Result<Value> {
-    if !(1..=200).contains(&limit) {
-        return Err(LinchpinError::Usage("limit must be 1..200".to_string()));
-    }
-    if text.trim().is_empty() || text.len() > 1024 {
-        return Err(LinchpinError::Usage(
-            "search needs 1..1024 nonblank characters".to_string(),
-        ));
-    }
-    let mut work = Investigation::open(store, view, limit, scope)?;
-    let targets: Vec<Value> = match repo {
-        Some(r) => work.repos.get(&repo_id(r)?).cloned().unwrap_or_default(),
-        None => work.repos.values().flatten().cloned().collect(),
-    };
+    let (mut work, targets) = prepare_search(store, view, text, repo, limit, scope)?;
     let results = if targets.is_empty() {
-        work.gaps.insert(Gap::new(
-            "UNINDEXED",
-            repo.unwrap_or(view),
-            "no selected repositories",
-        ));
         Vec::new()
     } else {
         query_zoekt(&mut work, &targets, text).await?
@@ -486,15 +477,21 @@ pub fn run_refs(
     req: &RefsRequest<'_>,
     scope: &AuthorizedScope,
 ) -> Result<Value> {
+    if req.line == 0 || req.column == 0 {
+        return Err(LinchpinError::Usage(
+            "line and column must be >= 1".to_string(),
+        ));
+    }
     if !(1..=200).contains(&req.limit) {
         return Err(LinchpinError::Usage("limit must be 1..200".to_string()));
     }
-    if let Some(enc) = req.encoding {
-        if !matches!(enc, "utf-8" | "utf-16" | "utf-32") {
-            return Err(LinchpinError::Usage(
-                "encoding must be utf-8, utf-16, or utf-32".to_string(),
-            ));
-        }
+    if req
+        .encoding
+        .is_some_and(|e| !matches!(e, "utf-8" | "utf-16" | "utf-32"))
+    {
+        return Err(LinchpinError::Usage(
+            "encoding must be utf-8, utf-16, or utf-32".to_string(),
+        ));
     }
     let mut work = Investigation::open(store, req.view, req.limit, scope)?;
     let targets = work
@@ -502,11 +499,6 @@ pub fn run_refs(
         .get(&repo_id(req.repo)?)
         .cloned()
         .unwrap_or_default();
-    let bids: Vec<String> = targets
-        .iter()
-        .filter(|r| r.get("status").and_then(Value::as_str) == Some("indexed"))
-        .filter_map(|r| r.get("batch").and_then(Value::as_str).map(String::from))
-        .collect();
     let data = if targets.is_empty() {
         work.gaps
             .insert(Gap::new("UNINDEXED", req.repo, "no selected repositories"));
@@ -514,7 +506,7 @@ pub fn run_refs(
     } else {
         resolve_refs(
             &mut work,
-            &bids,
+            &indexed_bids(&targets),
             req.repo,
             req.file,
             req.line,
