@@ -9,14 +9,22 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
-
-const CANARY: &str = "TOP_SECRET_CANARY_OUTSIDE_ROOT";
 
 struct Fixture {
     _tmp: TempDir,
+    canary: String,
     canary_path: PathBuf,
     root: PathBuf,
+}
+
+fn gen_canary() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("CANARY_{}_{}", std::process::id(), nanos)
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) {
@@ -37,8 +45,9 @@ fn fixture() -> &'static Fixture {
     static FIX: OnceLock<Fixture> = OnceLock::new();
     FIX.get_or_init(|| {
         let tmp = TempDir::new().expect("tempdir");
+        let canary = gen_canary();
         let canary_path = tmp.path().join("canary_secret.txt");
-        fs::write(&canary_path, CANARY).expect("write canary");
+        fs::write(&canary_path, &canary).expect("write canary");
         let root = tmp.path().join("root");
         fs::create_dir_all(&root).expect("mkdir root");
         let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples");
@@ -47,31 +56,36 @@ fn fixture() -> &'static Fixture {
         }
         Fixture {
             _tmp: tmp,
+            canary,
             canary_path,
             root,
         }
     })
 }
 
-#[derive(Default)]
-struct NoopMemStore;
+struct NoopMemStore<'a> {
+    canary: &'a str,
+    check_output: bool,
+}
 
-impl Store for NoopMemStore {
+impl Store for NoopMemStore<'_> {
     fn publish(
         &self,
         name: &str,
         manifest: &Value,
         batches: &BTreeMap<String, Batch>,
     ) -> Result<()> {
-        assert!(
-            !name.contains(CANARY) && !manifest.to_string().contains(CANARY),
-            "canary leaked into published view"
-        );
-        for b in batches.values() {
+        if self.check_output {
             assert!(
-                !format!("{b:?}").contains(CANARY),
-                "canary leaked into published batch"
+                !name.contains(self.canary) && !manifest.to_string().contains(self.canary),
+                "canary leaked into published view"
             );
+            for b in batches.values() {
+                assert!(
+                    !format!("{b:?}").contains(self.canary),
+                    "canary leaked into published batch"
+                );
+            }
         }
         Ok(())
     }
@@ -110,55 +124,71 @@ impl Store for NoopMemStore {
     }
 }
 
-fn check_no_canary<T: std::fmt::Debug>(res: &Result<T>, canary_path: &Path) {
+fn check_no_canary<T: std::fmt::Debug>(res: &Result<T>, fix: &Fixture, input_has_canary: bool) {
     assert_eq!(
-        fs::read_to_string(canary_path).expect("read canary"),
-        CANARY,
+        fs::read_to_string(&fix.canary_path).expect("read canary"),
+        fix.canary,
         "canary file outside root was modified"
     );
+    if input_has_canary {
+        return;
+    }
     match res {
-        Ok(val) => assert!(!format!("{val:?}").contains(CANARY), "canary leaked in Ok"),
-        Err(e) => assert!(!e.to_string().contains(CANARY), "canary leaked in Err"),
+        Ok(val) => assert!(
+            !format!("{val:?}").contains(&fix.canary),
+            "canary leaked in Ok"
+        ),
+        Err(e) => assert!(!e.to_string().contains(&fix.canary), "canary leaked in Err"),
     }
 }
 
 fuzz_target!(|data: &[u8]| {
     let fix = fixture();
+    let input_has_canary = String::from_utf8_lossy(data).contains(&fix.canary);
     let manifest_path = fix.root.join("fuzz_manifest.json");
     if fs::write(&manifest_path, data).is_err() {
         return;
     }
 
-    let store = NoopMemStore;
+    let store = NoopMemStore {
+        canary: &fix.canary,
+        check_output: !input_has_canary,
+    };
     let ingest_res = ingest(&store, &manifest_path, None);
-    check_no_canary(&ingest_res, &fix.canary_path);
+    check_no_canary(&ingest_res, fix, input_has_canary);
 
     let art_res = ArtifactStore::open(&manifest_path);
     assert_eq!(
         fs::read_to_string(&fix.canary_path).expect("read canary"),
-        CANARY,
+        fix.canary,
         "canary file outside root was modified"
     );
     match art_res {
         Ok(art) => {
-            if let Ok(views) = art.list_views() {
-                for v in views {
-                    if let Ok(doc) = art.view(&v) {
-                        assert!(
-                            !doc.to_string().contains(CANARY),
-                            "canary leaked in ArtifactStore view"
-                        );
+            if !input_has_canary {
+                if let Ok(views) = art.list_views() {
+                    for v in views {
+                        if let Ok(doc) = art.view(&v) {
+                            assert!(
+                                !doc.to_string().contains(&fix.canary),
+                                "canary leaked in ArtifactStore view"
+                            );
+                        }
                     }
                 }
+                assert!(
+                    !format!("{:?}", art.extra_gaps()).contains(&fix.canary),
+                    "canary leaked in ArtifactStore extra_gaps"
+                );
             }
-            assert!(
-                !format!("{:?}", art.extra_gaps()).contains(CANARY),
-                "canary leaked in ArtifactStore extra_gaps"
-            );
         }
-        Err(e) => assert!(
-            !e.to_string().contains(CANARY),
-            "canary leaked in ArtifactStore Err"
-        ),
+        Err(e) => {
+            if !input_has_canary {
+                assert!(
+                    !e.to_string().contains(&fix.canary),
+                    "canary leaked in ArtifactStore Err"
+                );
+            }
+        }
     }
 });

@@ -7,14 +7,22 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
-
-const CANARY: &str = "TOP_SECRET_CANARY_OUTSIDE_ROOT";
 
 struct Fixture {
     _tmp: TempDir,
+    canary: String,
     canary_path: PathBuf,
     root: PathBuf,
+}
+
+fn gen_canary() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("CANARY_{}_{}", std::process::id(), nanos)
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) {
@@ -35,33 +43,42 @@ fn fixture() -> &'static Fixture {
     static FIX: OnceLock<Fixture> = OnceLock::new();
     FIX.get_or_init(|| {
         let tmp = TempDir::new().expect("tempdir");
+        let canary = gen_canary();
         let canary_path = tmp.path().join("canary_secret.txt");
-        fs::write(&canary_path, CANARY).expect("write canary");
+        fs::write(&canary_path, &canary).expect("write canary");
         let root = tmp.path().join("root");
         let examples_rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/runtime");
         copy_dir_all(&examples_rt, &root);
         Fixture {
             _tmp: tmp,
+            canary,
             canary_path,
             root,
         }
     })
 }
 
-fn check_no_canary<T: std::fmt::Debug>(res: &linchpin::model::Result<T>, canary_path: &Path) {
+fn check_no_canary<T: std::fmt::Debug>(
+    res: &linchpin::model::Result<T>,
+    fix: &Fixture,
+    input_has_canary: bool,
+) {
     assert_eq!(
-        fs::read_to_string(canary_path).expect("read canary"),
-        CANARY,
+        fs::read_to_string(&fix.canary_path).expect("read canary"),
+        fix.canary,
         "canary file outside root was modified"
     );
+    if input_has_canary {
+        return;
+    }
     match res {
         Ok(val) => {
             let s = format!("{val:?}");
-            assert!(!s.contains(CANARY), "canary leaked in Ok output: {s}");
+            assert!(!s.contains(&fix.canary), "canary leaked in Ok output: {s}");
         }
         Err(e) => {
             let s = e.to_string();
-            assert!(!s.contains(CANARY), "canary leaked in Err output: {s}");
+            assert!(!s.contains(&fix.canary), "canary leaked in Err output: {s}");
         }
     }
 }
@@ -95,9 +112,10 @@ fn catalog_for(kind: &str, sha: &str) -> Value {
 
 fuzz_target!(|data: &[u8]| {
     let fix = fixture();
+    let input_has_canary = String::from_utf8_lossy(data).contains(&fix.canary);
     if let Ok(val) = serde_json::from_slice::<Value>(data) {
         let res = read_runtime(&val, &fix.root);
-        check_no_canary(&res, &fix.canary_path);
+        check_no_canary(&res, fix, input_has_canary);
     }
 
     let in_path = fix.root.join("fuzz_in");
@@ -123,5 +141,5 @@ fuzz_target!(|data: &[u8]| {
         }
     };
     let res = read_runtime(&cfg, &fix.root);
-    check_no_canary(&res, &fix.canary_path);
+    check_no_canary(&res, fix, input_has_canary);
 });

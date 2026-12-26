@@ -4,34 +4,44 @@ use libfuzzer_sys::fuzz_target;
 use linchpin::auth::AuthorizedScope;
 use linchpin::model::{Batch, Edge, LinchpinError, Result};
 use linchpin::release::{
-    replay, verify_argo_rollout, verify_promotion, verify_signature_checked, ArgoRolloutOptions,
-    PromotionOptions, ReplayOptions, VerdictEnvelope,
+    replay, sign_envelope, verify_argo_rollout, verify_promotion, verify_signature_checked,
+    ArgoRolloutOptions, PromotionOptions, ReplayOptions, VerdictEnvelope,
 };
 use linchpin::store::{PointerInfo, Store};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
-const CANARY: &str = "TOP_SECRET_CANARY_OUTSIDE_ROOT";
 const SHA_REV: &str = "1111111111111111111111111111111111111111";
 const SHA_DIG: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 struct Fixture {
     _tmp: TempDir,
+    canary: String,
     canary_path: PathBuf,
     root: PathBuf,
     receipts_dir: PathBuf,
+}
+
+fn gen_canary() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("CANARY_{}_{}", std::process::id(), nanos)
 }
 
 fn fixture() -> &'static Fixture {
     static FIX: OnceLock<Fixture> = OnceLock::new();
     FIX.get_or_init(|| {
         let tmp = TempDir::new().expect("tempdir");
+        let canary = gen_canary();
         let canary_path = tmp.path().join("canary_secret.txt");
-        fs::write(&canary_path, CANARY).expect("write canary");
+        fs::write(&canary_path, &canary).expect("write canary");
         let root = tmp.path().join("root");
         let receipts_dir = tmp.path().join("receipts");
         fs::create_dir_all(&root).expect("mkdir root");
@@ -44,6 +54,7 @@ fn fixture() -> &'static Fixture {
         .expect("write quality");
         Fixture {
             _tmp: tmp,
+            canary,
             canary_path,
             root,
             receipts_dir,
@@ -92,17 +103,20 @@ impl Store for NoopStore {
     }
 }
 
-fn check_canary(canary_path: &Path, text: &str) {
+fn check_canary(fix: &Fixture, text: &str, input_has_canary: bool) {
     assert_eq!(
-        fs::read_to_string(canary_path).expect("read canary"),
-        CANARY,
+        fs::read_to_string(&fix.canary_path).expect("read canary"),
+        fix.canary,
         "canary file outside root was modified"
     );
-    assert!(!text.contains(CANARY), "canary leaked: {text}");
+    if !input_has_canary {
+        assert!(!text.contains(&fix.canary), "canary leaked: {text}");
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
     let fix = fixture();
+    let input_has_canary = String::from_utf8_lossy(data).contains(&fix.canary);
     let _ = serde_json::from_slice::<VerdictEnvelope>(data);
     let secret = b"fuzz-key";
     let digest = format!("sha256:{SHA_DIG}");
@@ -115,6 +129,13 @@ fuzz_target!(|data: &[u8]| {
             "verify_signature_checked did not fail closed without key"
         );
         let sig_ok = verify_signature_checked(&val, Some(secret), false).unwrap_or(false);
+        if sig_ok {
+            assert_eq!(
+                val.get("signature_sha256").and_then(Value::as_str),
+                Some(sign_envelope(&val, Some(secret)).as_str()),
+                "accepted receipt signature did not match canonical lowercase hex"
+            );
+        }
         let _ = verify_signature_checked(&val, None, true);
 
         let promo_strict = verify_promotion(
@@ -216,8 +237,8 @@ fuzz_target!(|data: &[u8]| {
             &scope,
         );
         match rep {
-            Ok(v) => check_canary(&fix.canary_path, &v.to_string()),
-            Err(e) => check_canary(&fix.canary_path, &e.to_string()),
+            Ok(v) => check_canary(fix, &v.to_string(), input_has_canary),
+            Err(e) => check_canary(fix, &e.to_string(), input_has_canary),
         }
     }
 });

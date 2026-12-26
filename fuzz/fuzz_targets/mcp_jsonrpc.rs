@@ -10,25 +10,34 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 
-const CANARY: &str = "TOP_SECRET_CANARY_OUTSIDE_ROOT";
-
 struct Fixture {
     _tmp: TempDir,
+    canary: String,
     canary_path: PathBuf,
     root: PathBuf,
     store: SQLiteStore,
     rt: Runtime,
 }
 
+fn gen_canary() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("CANARY_{}_{}", std::process::id(), nanos)
+}
+
 fn fixture() -> &'static Fixture {
     static FIX: OnceLock<Fixture> = OnceLock::new();
     FIX.get_or_init(|| {
         let tmp = TempDir::new().expect("tempdir");
+        let canary = gen_canary();
         let canary_path = tmp.path().join("canary_secret.txt");
-        fs::write(&canary_path, CANARY).expect("write canary");
+        fs::write(&canary_path, &canary).expect("write canary");
         let root = tmp.path().join("root");
         fs::create_dir_all(&root).expect("mkdir root");
         let demo_manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/demo.json");
@@ -39,6 +48,7 @@ fn fixture() -> &'static Fixture {
             .expect("build current-thread tokio rt");
         Fixture {
             _tmp: tmp,
+            canary,
             canary_path,
             root,
             store,
@@ -49,6 +59,7 @@ fn fixture() -> &'static Fixture {
 
 fuzz_target!(|data: &[u8]| {
     let fix = fixture();
+    let input_has_canary = String::from_utf8_lossy(data).contains(&fix.canary);
     let scope = AuthorizedScope::unrestricted_local();
     let mut out = Vec::new();
     let res = fix.rt.block_on(run_mcp_io(
@@ -60,16 +71,21 @@ fuzz_target!(|data: &[u8]| {
     ));
     assert_eq!(
         fs::read_to_string(&fix.canary_path).expect("read canary"),
-        CANARY,
+        fix.canary,
         "canary file outside root was modified"
     );
     let out_str = String::from_utf8_lossy(&out);
-    assert!(!out_str.contains(CANARY), "canary leaked in MCP output");
-    if let Err(e) = res {
+    if !input_has_canary {
         assert!(
-            !e.to_string().contains(CANARY),
-            "canary leaked in MCP error"
+            !out_str.contains(&fix.canary),
+            "canary leaked in MCP output"
         );
+        if let Err(e) = res {
+            assert!(
+                !e.to_string().contains(&fix.canary),
+                "canary leaked in MCP error"
+            );
+        }
     }
     for line in out_str.lines() {
         let val: Value = serde_json::from_str(line).expect("MCP output line must be valid JSON");
