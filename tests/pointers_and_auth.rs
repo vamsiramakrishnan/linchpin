@@ -163,19 +163,20 @@ fn cursor_epoch_revocation_and_fair_queue() {
     let secret = b"cursor-hmac-secret";
     let cur = sign_cursor(secret, "alice:ide", "ep-1", "demo", "default", 2);
     assert_eq!(
-        verify_cursor(secret, &cur, "alice:ide", "ep-1", "demo")
+        verify_cursor(secret, &cur, "alice:ide", "ep-1", "demo", "default")
             .unwrap()
             .offset,
         2
     );
-    assert!(verify_cursor(secret, &cur, "alice:ide", "ep-2", "demo").is_err());
-    assert!(verify_cursor(secret, &cur, "bob:ide", "ep-1", "demo").is_err());
-    assert!(verify_cursor(secret, &cur, "alice:ide", "ep-1", "head").is_err());
+    assert!(verify_cursor(secret, &cur, "alice:ide", "ep-1", "demo", "other").is_err());
+    assert!(verify_cursor(secret, &cur, "alice:ide", "ep-2", "demo", "default").is_err());
+    assert!(verify_cursor(secret, &cur, "bob:ide", "ep-1", "demo", "default").is_err());
+    assert!(verify_cursor(secret, &cur, "alice:ide", "ep-1", "head", "default").is_err());
     let mut tampered = cur.clone();
     let last = if tampered.ends_with('0') { '1' } else { '0' };
     tampered.pop();
     tampered.push(last);
-    assert!(verify_cursor(secret, &tampered, "alice:ide", "ep-1", "demo").is_err());
+    assert!(verify_cursor(secret, &tampered, "alice:ide", "ep-1", "demo", "default").is_err());
 
     let fq = WeightedFairQueue::new(
         BTreeMap::from([("human".to_string(), 2), ("agent".to_string(), 1)]),

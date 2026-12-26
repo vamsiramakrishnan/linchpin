@@ -38,16 +38,17 @@ export LINCHPIN_DB=/tmp/linchpin.sqlite
 ./target/release/linchpin pointer set prod head --expect demo
 ./target/release/linchpin pointer rollback prod
 
-# Protected checks, presubmit, and signed 3-axis receipt / replay
+# Protected checks, presubmit, and signed 3-axis receipt / replay (HMAC fail-closed)
+export LINCHPIN_HMAC_KEY=dev-secret
 ./target/release/linchpin check fmt lint unit
 ./target/release/linchpin presubmit demo head demo/pricing --policy presubmit.toml --plan quality.toml --run
 ./target/release/linchpin verify-pr demo demo demo/pricing --policy presubmit.toml --plan quality.toml --run
-./target/release/linchpin replay <receipt_id>
+./target/release/linchpin replay <receipt_id> --policy presubmit.toml --plan quality.toml
 
 # Changed-line mutation oracle (B4)
 ./target/release/linchpin oracle --work-dir <dir> --target pricing/index.ts --base-file examples/pricing/index.ts -- node shop/checkout.mjs
 
-# Argo CD single-source rollout & B8 digest continuity gate
+# Argo CD single-source rollout & B8 digest continuity gate (requires LINCHPIN_HMAC_KEY unless --allow-unsigned-local)
 ./target/release/linchpin verify-rollout --project core --name pricing-prod --revision <40-hex-sha> --image <repo@sha256:...> --envelope <receipt.json> --app-file <argo.json>
 ```
 
@@ -57,19 +58,19 @@ export LINCHPIN_DB=/tmp/linchpin.sqlite
 |------|---------|
 | `0` | Success (or complete `indexed_scope` when `--require-complete` is set) |
 | `1` | Execution failure, check/oracle failure, non-isomorphic replay, or I/O/storage error |
-| `2` | Invalid usage, schema/signature violation, path escape, or B8 rollout rejection |
+| `2` | Invalid usage, schema/signature violation, missing HMAC key, path escape, or B8 rollout rejection |
 | `3` | Incomplete evidence (`partial`, `unindexed`, `PIN_MISMATCH`) or presubmit fallback |
 
 ## Warm Stdio MCP Server
 
-Configure an MCP client to spawn `linchpin mcp` against a read-only SQLite URI (`9` read-only tools: `view`, `query`, `diff`, `search`, `refs`, `linchpin_capsule`, `linchpin_overlay`, `linchpin_wave`, `linchpin_bisect`):
+Configure an MCP client to spawn `linchpin mcp` against a read-only SQLite URI (`9` read-only tools: `view`, `query`, `diff`, `search`, `refs`, `linchpin_capsule`, `linchpin_overlay`, `linchpin_wave`, `linchpin_bisect`). Set `--workspace-root` or `LINCHPIN_WORKSPACE_ROOT` to enable `linchpin_overlay`:
 
 ```json
 {
   "mcpServers": {
     "linchpin": {
       "command": "/path/to/linchpin",
-      "args": ["mcp"],
+      "args": ["mcp", "--workspace-root", "/path/to/workspace"],
       "env": {
         "LINCHPIN_DB": "file:/path/to/linchpin.sqlite?mode=ro"
       }

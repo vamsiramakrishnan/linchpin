@@ -1,6 +1,6 @@
 # Linchpin 0.3.0 Architecture (Rust)
 
-Linchpin is a cross-repository symbol, build-pin, and delivery verification engine written in pure Rust (`rustc 1.100.0`, `#![deny(unsafe_code)]` crate-wide with one isolated POSIX `setpgid(0, 0)` call inside `src/checks.rs`).
+Linchpin is a cross-repository symbol, build-pin, and delivery verification engine written in pure Rust (`rustc 1.100.0`, `#![deny(unsafe_code)]` crate-wide with two minimal inner-block POSIX calls — `setpgid(0, 0)` and `killpg(pid, SIGKILL)` — inside `src/checks.rs`).
 
 ## 1. Four-Component Topology
 

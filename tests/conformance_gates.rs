@@ -8,7 +8,9 @@ use linchpin::ingestion::ingest;
 use linchpin::model::Operation;
 use linchpin::oracle::{run_oracle, OracleOptions};
 use linchpin::primitives::{capsule, CapsuleOptions};
-use linchpin::release::{sign_envelope, verify_pr, verify_promotion, VerifyPrOptions};
+use linchpin::release::{
+    sign_envelope, verify_pr, verify_promotion, PromotionOptions, VerifyPrOptions,
+};
 use linchpin::scip::utf16_to_utf8_offset;
 use linchpin::search::{run_refs, RefsRequest};
 use linchpin::store::{SQLiteStore, Store};
@@ -385,30 +387,83 @@ fn gate3_presubmit_fallback_and_b8_release_gate() {
             fresh_reviewers: None,
             receipts_dir: Some(&receipts),
             secret: Some(secret),
+            allow_unsigned: false,
         },
         &scope,
     )
     .unwrap();
     let d = env["candidate_digest"].as_str().unwrap();
     let s = env["head_commit"].as_str().unwrap();
-    assert!(verify_promotion(&env, d, s, false, &[], Some(secret)).is_err());
     assert!(verify_promotion(
         &env,
-        &format!("sha256:{}", "a".repeat(64)),
-        s,
-        true,
-        &[],
-        Some(secret)
+        &PromotionOptions {
+            rollout_digest: d,
+            pr_head: s,
+            allow_partial_with_approval: false,
+            approved_gaps: &[],
+            allow_unverified_mutation: true,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
     )
     .is_err());
-    assert!(verify_promotion(&env, d, &"b".repeat(40), true, &[], Some(secret)).is_err());
+    assert!(verify_promotion(
+        &env,
+        &PromotionOptions {
+            rollout_digest: &format!("sha256:{}", "a".repeat(64)),
+            pr_head: s,
+            allow_partial_with_approval: true,
+            approved_gaps: &[],
+            allow_unverified_mutation: true,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
+    )
+    .is_err());
+    assert!(verify_promotion(
+        &env,
+        &PromotionOptions {
+            rollout_digest: d,
+            pr_head: &"b".repeat(40),
+            allow_partial_with_approval: true,
+            approved_gaps: &[],
+            allow_unverified_mutation: true,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
+    )
+    .is_err());
     let mut forged = env.clone();
     forged["axes"]["epistemic_coverage"]["status"] = json!("COMPLETE");
-    assert!(verify_promotion(&forged, d, s, false, &[], Some(secret)).is_err());
+    assert!(verify_promotion(
+        &forged,
+        &PromotionOptions {
+            rollout_digest: d,
+            pr_head: s,
+            allow_partial_with_approval: false,
+            approved_gaps: &[],
+            allow_unverified_mutation: true,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
+    )
+    .is_err());
     let mut resign_bad = env.clone();
     resign_bad["axes"]["execution"]["status"] = json!("FAIL");
     resign_bad["signature_sha256"] = json!(sign_envelope(&resign_bad, Some(secret)));
-    assert!(verify_promotion(&resign_bad, d, s, true, &[], Some(secret)).is_err());
+    assert!(verify_promotion(
+        &resign_bad,
+        &PromotionOptions {
+            rollout_digest: d,
+            pr_head: s,
+            allow_partial_with_approval: true,
+            approved_gaps: &[],
+            allow_unverified_mutation: true,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
+    )
+    .is_err());
 }
 
 /// Gate 4: Zero-oracle scoped auth (view/query/refs/capsule), epoch revocation 403,
@@ -516,6 +571,7 @@ async fn gate4_zero_oracle_auth_rate_limits_and_atomic_pointers() {
                 .header(header::HOST, "127.0.0.1")
                 .header("x-linchpin-user", "alice")
                 .header("x-linchpin-workload", "narrow")
+                .header("x-linchpin-lane", "agent")
                 .body(Body::empty())
                 .unwrap(),
         )

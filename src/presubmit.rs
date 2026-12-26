@@ -176,7 +176,7 @@ pub fn run_presubmit(
             .cloned()
             .unwrap_or_default();
         let count = gaps.len();
-        (count, gaps.into_iter().take(10).collect())
+        (count, gaps)
     };
     let (base_cnt, base_gaps) = gap_slice("base");
     let (head_cnt, head_gaps) = gap_slice("head");

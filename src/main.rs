@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use linchpin::api::{create_router, AppState};
 use linchpin::auth::{AuthorizedScope, GrantPolicy, MetricsRegistry, WeightedFairQueue};
 use linchpin::checks::{load_plan, read_results, run_selected};
-use linchpin::engine::{diff, open_store, query, QueryRequest};
+use linchpin::engine::{diff, open_store, open_store_readonly, query, QueryRequest};
 use linchpin::ingestion::ingest;
 use linchpin::mcp::run_stdio_mcp;
 use linchpin::model::{env_get, LinchpinError, Operation, Result};
@@ -15,7 +15,9 @@ use linchpin::primitives::{
     bisect, capsule, overlay, wave, CapsuleOptions, OverlayOptions, WaveOptions,
 };
 use linchpin::ratchet;
-use linchpin::release::{replay, verify_argo_rollout, verify_pr, VerifyPrOptions};
+use linchpin::release::{
+    replay, verify_argo_rollout, verify_pr, ArgoRolloutOptions, ReplayOptions, VerifyPrOptions,
+};
 use linchpin::search::{run_refs, run_search, run_zoekt_search, RefsRequest};
 use serde_json::{json, Value};
 use std::io::Read;
@@ -247,6 +249,8 @@ enum Commands {
         run: bool,
         #[arg(long)]
         receipts_dir: Option<PathBuf>,
+        #[arg(long)]
+        allow_unsigned_local: bool,
     },
     /// Deterministically replay a signed VerdictEnvelope receipt
     Replay {
@@ -254,7 +258,13 @@ enum Commands {
         #[arg(long)]
         receipts_dir: Option<PathBuf>,
         #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        #[arg(long)]
         no_run: bool,
+        #[arg(long)]
+        allow_unsigned_local: bool,
     },
     /// Validate a single-source Argo CD Application rollout and optional B8 envelope
     VerifyRollout {
@@ -270,6 +280,10 @@ enum Commands {
         envelope: Option<PathBuf>,
         #[arg(long)]
         app_file: Option<PathBuf>,
+        #[arg(long)]
+        allow_unsigned_local: bool,
+        #[arg(long)]
+        allow_unverified_mutation: bool,
     },
     /// Serve the stateless read-only HTTP API
     Serve {
@@ -277,7 +291,10 @@ enum Commands {
         port: u16,
     },
     /// Start the persistent warm stdio MCP server (9 read-only tools)
-    Mcp,
+    Mcp {
+        #[arg(long)]
+        workspace_root: Option<PathBuf>,
+    },
 }
 
 fn brief_diff(result: &Value) -> Value {
@@ -580,6 +597,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             plan,
             run,
             receipts_dir,
+            allow_unsigned_local,
         } => {
             is_verify_pr = true;
             let store = open_store()?;
@@ -596,6 +614,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
                     fresh_reviewers: None,
                     receipts_dir: receipts_dir.as_deref(),
                     secret: None,
+                    allow_unsigned: allow_unsigned_local,
                 },
                 &scope,
             )?
@@ -603,16 +622,25 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
         Commands::Replay {
             receipt_id,
             receipts_dir,
+            policy,
+            plan,
             no_run,
+            allow_unsigned_local,
         } => {
             is_replay = true;
             let store = open_store()?;
             replay(
                 store.as_ref(),
-                &receipt_id,
-                receipts_dir.as_deref(),
-                !no_run,
-                None,
+                &ReplayOptions {
+                    receipt_id: &receipt_id,
+                    receipts_dir: receipts_dir.as_deref(),
+                    workspace_root: None,
+                    policy_override: policy.as_deref(),
+                    plan_override: plan.as_deref(),
+                    execute: !no_run,
+                    allow_unsigned: allow_unsigned_local,
+                    secret: None,
+                },
                 &scope,
             )?
         }
@@ -623,6 +651,8 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             image,
             envelope,
             app_file,
+            allow_unsigned_local,
+            allow_unverified_mutation,
         } => {
             let app_raw = match app_file {
                 Some(path) => std::fs::read_to_string(path)?,
@@ -644,15 +674,19 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             };
             verify_argo_rollout(
                 &app,
-                &project,
-                &name,
-                &revision,
-                &image,
-                env_doc.as_ref(),
-                None,
+                &ArgoRolloutOptions {
+                    project: &project,
+                    name: &name,
+                    revision: &revision,
+                    image: &image,
+                    envelope: env_doc.as_ref(),
+                    allow_unverified_mutation,
+                    allow_unsigned: allow_unsigned_local,
+                    secret: None,
+                },
             )?
         }
-        Commands::Serve { .. } | Commands::Mcp => unreachable!("handled directly"),
+        Commands::Serve { .. } | Commands::Mcp { .. } => unreachable!("handled directly"),
     };
     let code = if is_oracle {
         if value.get("status").and_then(Value::as_str) == Some("pass") {
@@ -677,11 +711,11 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             0
         }
     } else if is_replay {
+        let rep_run = value
+            .pointer("/replayed/run_status")
+            .and_then(Value::as_str);
         if value.get("isomorphic").and_then(Value::as_bool) != Some(true)
-            || value
-                .pointer("/replayed/run_status")
-                .and_then(Value::as_str)
-                == Some("fail")
+            || !matches!(rep_run, Some("pass") | Some("dry_run"))
         {
             1
         } else if value
@@ -751,10 +785,22 @@ async fn main() -> ExitCode {
                 },
                 None => None,
             };
+            let fair_queue = match &policy {
+                Some(p) => {
+                    match WeightedFairQueue::new(p.lanes(), std::time::Duration::from_secs(1)) {
+                        Ok(q) => Arc::new(q),
+                        Err(e) => {
+                            eprintln!("linchpin: {e}");
+                            return ExitCode::from(e.exit_code() as u8);
+                        }
+                    }
+                }
+                None => Arc::new(WeightedFairQueue::default_fleet()),
+            };
             let app = create_router(AppState {
                 store,
                 policy,
-                fair_queue: Some(Arc::new(WeightedFairQueue::default_fleet())),
+                fair_queue: Some(fair_queue),
                 metrics: Arc::new(MetricsRegistry::default()),
             });
             let addr = format!("127.0.0.1:{port}");
@@ -771,16 +817,17 @@ async fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Commands::Mcp => {
-            let store = match open_store() {
+        Commands::Mcp { workspace_root } => {
+            let store = match open_store_readonly() {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("linchpin: {e}");
                     return ExitCode::from(e.exit_code() as u8);
                 }
             };
+            let ws_root = workspace_root.or_else(|| env_get("WORKSPACE_ROOT").map(PathBuf::from));
             let scope = AuthorizedScope::unrestricted_local();
-            if let Err(e) = run_stdio_mcp(store.as_ref(), &scope).await {
+            if let Err(e) = run_stdio_mcp(store.as_ref(), &scope, ws_root.as_deref()).await {
                 eprintln!("linchpin: {e}");
                 return ExitCode::from(e.exit_code() as u8);
             }

@@ -5,12 +5,13 @@ use crate::auth::{
     sign_cursor, verify_cursor, AuthorizedScope, GrantPolicy, MetricsRegistry, Principal,
     WeightedFairQueue,
 };
-use crate::engine::{diff, query, QueryRequest};
-use crate::model::{LinchpinError, Operation};
+use crate::engine::{diff, filter_view_for_scope, query, QueryRequest};
+use crate::model::{digest, LinchpinError, Operation};
 use crate::search::{run_refs, run_search, run_zoekt_search, RefsRequest};
 use crate::store::Store;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::uri::Authority;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -20,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const ALLOWED_HOSTS: &[&str] = &["localhost", "127.0.0.1"];
+const ALLOWED_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
 
 #[derive(Clone)]
 pub struct AppState {
@@ -69,8 +70,38 @@ fn error_response(err: LinchpinError) -> Response {
 }
 
 fn host_allowed(host_hdr: &str) -> bool {
-    let bare = host_hdr.split(':').next().unwrap_or(host_hdr);
-    ALLOWED_HOSTS.contains(&bare)
+    if host_hdr.contains('@') || host_hdr.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let port_part = if let Some((_, after)) = host_hdr.split_once(']') {
+        if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        }
+    } else if let Some((_, after)) = host_hdr.split_once(':') {
+        Some(after)
+    } else {
+        None
+    };
+    if let Some(p) = port_part {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if !matches!(p.parse::<u16>(), Ok(1..=65535)) {
+            return false;
+        }
+    }
+    let Ok(auth) = host_hdr.parse::<Authority>() else {
+        return false;
+    };
+    let mut host = auth.host().to_ascii_lowercase();
+    if host.ends_with('.') && !host.starts_with('[') {
+        host.pop();
+    }
+    ALLOWED_HOSTS.contains(&host.as_str())
 }
 
 async fn guard_middleware(
@@ -101,6 +132,22 @@ async fn guard_middleware(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("human")
         .to_string();
+
+    let lane_ok = if let Some(policy) = &state.policy {
+        policy.lanes().contains_key(&lane_hdr)
+    } else if let Some(fq) = &state.fair_queue {
+        fq.lane_names().contains(&lane_hdr)
+    } else {
+        matches!(lane_hdr.as_str(), "human" | "agent" | "ci")
+    };
+    if !lane_ok {
+        state.metrics.record_request(&op, "bad");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "invalid traffic lane"})),
+        )
+            .into_response();
+    }
 
     let caller = if let Some(policy) = &state.policy {
         let user = req
@@ -174,19 +221,11 @@ async fn get_view(
     AxumPath(name): AxumPath<String>,
 ) -> Response {
     match state.store.view(&name) {
-        Ok(mut data) => {
-            if !caller.scope.is_unrestricted() {
-                if let Some(targets) = data.get_mut("targets").and_then(Value::as_array_mut) {
-                    targets.retain(|t| {
-                        t.get("status").and_then(Value::as_str) == Some("evidence")
-                            || caller
-                                .scope
-                                .allows_repo(t.get("repo").and_then(Value::as_str).unwrap_or(""))
-                    });
-                }
-            }
-            (StatusCode::OK, Json(data)).into_response()
-        }
+        Ok(data) => (
+            StatusCode::OK,
+            Json(filter_view_for_scope(data, &caller.scope)),
+        )
+            .into_response(),
         Err(err) => error_response(err),
     }
 }
@@ -222,7 +261,8 @@ fn default_search_limit() -> usize {
 
 fn apply_pagination(
     mut result: Value,
-    view_name: &str,
+    resolved_view: &str,
+    query_key: &str,
     cursor: Option<&str>,
     page_size: Option<usize>,
     caller: &CallerContext,
@@ -239,7 +279,17 @@ fn apply_pagination(
     let secret = pol.hmac_secret();
     let epoch = pol.epoch();
     let offset = match cursor {
-        Some(c) => verify_cursor(&secret, c, &principal.subject(), &epoch, view_name)?.offset,
+        Some(c) => {
+            verify_cursor(
+                &secret,
+                c,
+                &principal.subject(),
+                &epoch,
+                resolved_view,
+                query_key,
+            )?
+            .offset
+        }
         None => 0,
     };
     let edges = result
@@ -264,8 +314,8 @@ fn apply_pagination(
             &secret,
             &principal.subject(),
             &epoch,
-            view_name,
-            "default",
+            resolved_view,
+            query_key,
             end,
         ))
     } else {
@@ -281,12 +331,24 @@ async fn post_query(
     Extension(caller): Extension<CallerContext>,
     Json(body): Json<QueryBody>,
 ) -> Response {
+    let resolved_view = match state.store.resolve_view_name(&body.view) {
+        Ok(v) => v,
+        Err(err) => return error_response(err),
+    };
+    let query_key = digest(&json!([
+        body.op.as_str(),
+        &body.node,
+        &body.to,
+        body.depth,
+        body.limit,
+        &body.kinds,
+    ]));
     let kind_refs: Option<Vec<&str>> = body
         .kinds
         .as_ref()
         .map(|ks| ks.iter().map(String::as_str).collect());
     let req = QueryRequest {
-        view: &body.view,
+        view: &resolved_view,
         op: body.op,
         node: &body.node,
         to: body.to.as_deref(),
@@ -297,7 +359,8 @@ async fn post_query(
     let res = query(state.store.as_ref(), &req, &caller.scope).and_then(|r| {
         apply_pagination(
             r,
-            &body.view,
+            &resolved_view,
+            &query_key,
             body.cursor.as_deref(),
             body.page_size,
             &caller,

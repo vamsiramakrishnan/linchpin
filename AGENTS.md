@@ -2,7 +2,8 @@
 
 Guidelines for agents working in this repository:
 
-- **Pure Rust**: Crate root sets `#![deny(unsafe_code)]`. Do not add `unsafe` outside the single async-signal-safe `setpgid(0, 0)` call in `src/checks.rs`.
+- **Pure Rust**: Crate root sets `#![deny(unsafe_code)]`. Do not add `unsafe` outside the two POSIX process-group calls (`setpgid(0, 0)` and `killpg(pid, SIGKILL)`) inside `src/checks.rs`.
+- **HMAC Fail-Closed Receipts (B3 / B8)**: `verify-pr`, `replay`, and `verify-rollout` require `LINCHPIN_HMAC_KEY` unless `--allow-unsigned-local` is passed explicitly.
 - **No `protoc`, no shell interpolation**: Keep protobuf decoding pure-Rust via `prost` structs matching `vendor/scip/scip.proto`. Pass command argv arrays directly via `std::process::Command::new(&argv[0])` without `sh -c`.
 - **Fixtures are immutable**: Never modify files under `examples/`. Verify with `git diff --exit-code -- examples`.
 - **Epistemic honesty (B2)**: Never swallow gaps (`PIN_MISMATCH`, `UNVERIFIED_BINDING`, `UNINDEXED`, `UNVERSIONED_SYMBOL`). Strict queries return exit `3` (CLI) / HTTP `409` (API).

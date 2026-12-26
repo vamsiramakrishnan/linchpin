@@ -19,6 +19,39 @@ pub fn open_store() -> Result<Box<dyn Store>> {
     Ok(Box::new(SQLiteStore::open(&db)?))
 }
 
+/// Opens the configured store strictly read-only (never creates an empty SQLite file).
+pub fn open_store_readonly() -> Result<Box<dyn Store>> {
+    if let Some(manifest) = env_get("MANIFEST") {
+        return Ok(Box::new(ArtifactStore::open(Path::new(&manifest))?));
+    }
+    let db = env_get("DB").unwrap_or_else(|| "linchpin.sqlite".to_string());
+    let uri = if db.starts_with("file:") {
+        db
+    } else {
+        format!("file:{db}?mode=ro")
+    };
+    Ok(Box::new(SQLiteStore::open(&uri)?))
+}
+
+/// Removes unauthorized targets and unauthorized provider entries in `pins` (Invariant B5).
+pub fn filter_view_for_scope(mut data: Value, scope: &AuthorizedScope) -> Value {
+    if scope.is_unrestricted() {
+        return data;
+    }
+    if let Some(targets) = data.get_mut("targets").and_then(Value::as_array_mut) {
+        targets.retain(|t| {
+            t.get("status").and_then(Value::as_str) == Some("evidence")
+                || scope.allows_repo(t.get("repo").and_then(Value::as_str).unwrap_or(""))
+        });
+        for t in targets.iter_mut() {
+            if let Some(pins) = t.get_mut("pins").and_then(Value::as_object_mut) {
+                pins.retain(|provider, _| scope.allows_repo(provider));
+            }
+        }
+    }
+    data
+}
+
 fn check_bounds(depth: usize, limit: usize) -> Result<()> {
     if !(1..=32).contains(&depth) || !(1..=5000).contains(&limit) {
         return Err(LinchpinError::Usage(
@@ -55,6 +88,13 @@ pub fn node_allowed(node: &str, scope: &AuthorizedScope, denied_nodes: &BTreeSet
     }
     if denied_nodes.contains(node) {
         return false;
+    }
+    if let Some(rest) = node.strip_prefix("contract:") {
+        let first = rest.split('/').next().unwrap_or(rest);
+        let decoded = percent_encoding::percent_decode_str(first).decode_utf8_lossy();
+        if denied_nodes.contains(decoded.as_ref()) {
+            return false;
+        }
     }
     if let Some(allowed) = scope.allowed_repos() {
         if node.starts_with("repo:") {

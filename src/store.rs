@@ -261,6 +261,14 @@ fn swap_pointer(
     expected_view: Option<&str>,
 ) -> Result<PointerInfo> {
     verify_view_batches(conn, view_name)?;
+    let view_collision: Option<i64> = conn
+        .query_row("SELECT 1 FROM views WHERE name = ?", [alias], |r| r.get(0))
+        .optional()?;
+    if view_collision.is_some() {
+        return Err(LinchpinError::Usage(format!(
+            "pointer alias collides with immutable view name: {alias:?}"
+        )));
+    }
     let old: Option<String> = conn
         .query_row(
             "SELECT view_name FROM view_pointers WHERE alias = ?",
@@ -303,6 +311,18 @@ impl Store for SQLiteStore {
         let body = canonical(manifest);
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if has_pointer_table(&tx) {
+            let ptr_collision: Option<i64> = tx
+                .query_row("SELECT 1 FROM view_pointers WHERE alias = ?", [name], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if ptr_collision.is_some() {
+                return Err(LinchpinError::Usage(format!(
+                    "immutable view name collides with existing pointer alias: {name:?}"
+                )));
+            }
+        }
         let old: Option<String> = tx
             .query_row("SELECT body FROM views WHERE name = ?", [name], |r| {
                 r.get(0)

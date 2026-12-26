@@ -2,7 +2,8 @@ use linchpin::auth::AuthorizedScope;
 use linchpin::ingestion::ingest;
 use linchpin::oracle::{run_oracle, OracleOptions};
 use linchpin::release::{
-    replay, sign_envelope, verify_argo_rollout, verify_pr, verify_promotion, VerifyPrOptions,
+    replay, sign_envelope, verify_argo_rollout, verify_pr, verify_promotion, ArgoRolloutOptions,
+    PromotionOptions, ReplayOptions, VerifyPrOptions,
 };
 use linchpin::store::SQLiteStore;
 use serde_json::{json, Value};
@@ -274,6 +275,7 @@ fn verify_pr_replay_promotion_b8_and_argo_rollout() {
             fresh_reviewers: None,
             receipts_dir: Some(&receipts),
             secret: Some(secret),
+            allow_unsigned: false,
         },
         &scope,
     )
@@ -281,11 +283,15 @@ fn verify_pr_replay_promotion_b8_and_argo_rollout() {
     assert_eq!(dry_env["axes"]["execution"]["status"], "DRY_RUN");
     assert!(verify_promotion(
         &dry_env,
-        dry_env["candidate_digest"].as_str().unwrap(),
-        dry_env["head_commit"].as_str().unwrap(),
-        false,
-        &[],
-        Some(secret),
+        &PromotionOptions {
+            rollout_digest: dry_env["candidate_digest"].as_str().unwrap(),
+            pr_head: dry_env["head_commit"].as_str().unwrap(),
+            allow_partial_with_approval: false,
+            approved_gaps: &[],
+            allow_unverified_mutation: false,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
     )
     .is_err());
 
@@ -303,6 +309,7 @@ fn verify_pr_replay_promotion_b8_and_argo_rollout() {
             fresh_reviewers: None,
             receipts_dir: Some(&receipts),
             secret: Some(secret),
+            allow_unsigned: false,
         },
         &scope,
     )
@@ -319,10 +326,16 @@ fn verify_pr_replay_promotion_b8_and_argo_rollout() {
 
     let rep = replay(
         store.as_ref(),
-        rcpt,
-        Some(&receipts),
-        true,
-        Some(secret),
+        &ReplayOptions {
+            receipt_id: rcpt,
+            receipts_dir: Some(&receipts),
+            workspace_root: Some(dir.path()),
+            policy_override: Some(&policy),
+            plan_override: Some(&plan),
+            execute: true,
+            allow_unsigned: false,
+            secret: Some(secret),
+        },
         &scope,
     )
     .unwrap();
@@ -332,27 +345,51 @@ fn verify_pr_replay_promotion_b8_and_argo_rollout() {
     // Wrong HMAC key or tampered file rejected.
     assert!(replay(
         store.as_ref(),
-        rcpt,
-        Some(&receipts),
-        false,
-        Some(b"wrong-key"),
-        &scope
+        &ReplayOptions {
+            receipt_id: rcpt,
+            receipts_dir: Some(&receipts),
+            workspace_root: Some(dir.path()),
+            policy_override: Some(&policy),
+            plan_override: Some(&plan),
+            execute: false,
+            allow_unsigned: false,
+            secret: Some(b"wrong-key"),
+        },
+        &scope,
     )
     .is_err());
     assert!(replay(
         store.as_ref(),
-        "../evil",
-        Some(&receipts),
-        false,
-        Some(secret),
-        &scope
+        &ReplayOptions {
+            receipt_id: "../evil",
+            receipts_dir: Some(&receipts),
+            workspace_root: Some(dir.path()),
+            policy_override: Some(&policy),
+            plan_override: Some(&plan),
+            execute: false,
+            allow_unsigned: false,
+            secret: Some(secret),
+        },
+        &scope,
     )
     .is_err());
     let mut tampered = env.clone();
     tampered["axes"]["execution"]["status"] = json!("FAIL");
-    assert!(verify_promotion(&tampered, dig, sha, false, &[], Some(secret)).is_err());
+    assert!(verify_promotion(
+        &tampered,
+        &PromotionOptions {
+            rollout_digest: dig,
+            pr_head: sha,
+            allow_partial_with_approval: false,
+            approved_gaps: &[],
+            allow_unverified_mutation: false,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
+    )
+    .is_err());
 
-    // Executed replay detects check run status drift (pass -> fail).
+    // Executed replay detects plan digest drift without running tampered commands.
     let rcpt_path = receipts.join(format!("{rcpt}.json"));
     let orig_rcpt = fs::read_to_string(&rcpt_path).unwrap();
     fs::write(
@@ -362,14 +399,21 @@ fn verify_pr_replay_promotion_b8_and_argo_rollout() {
     .unwrap();
     let drifted = replay(
         store.as_ref(),
-        rcpt,
-        Some(&receipts),
-        true,
-        Some(secret),
+        &ReplayOptions {
+            receipt_id: rcpt,
+            receipts_dir: Some(&receipts),
+            workspace_root: Some(dir.path()),
+            policy_override: Some(&policy),
+            plan_override: Some(&plan),
+            execute: true,
+            allow_unsigned: false,
+            secret: Some(secret),
+        },
         &scope,
     )
     .unwrap();
     assert_eq!(drifted["isomorphic"], false);
+    assert_eq!(drifted["drift_reason"], "policy_or_plan_digest_changed");
     fs::write(
         &plan,
         "[checks.ok]\nargv = [\"python3\", \"-c\", \"print('ok')\"]\ntimeout = 10\n",
@@ -381,23 +425,77 @@ fn verify_pr_replay_promotion_b8_and_argo_rollout() {
     fs::write(&rcpt_path, serde_json::to_vec(&disk_tamper).unwrap()).unwrap();
     assert!(replay(
         store.as_ref(),
-        rcpt,
-        Some(&receipts),
-        false,
-        Some(secret),
-        &scope
+        &ReplayOptions {
+            receipt_id: rcpt,
+            receipts_dir: Some(&receipts),
+            workspace_root: Some(dir.path()),
+            policy_override: Some(&policy),
+            plan_override: Some(&plan),
+            execute: false,
+            allow_unsigned: false,
+            secret: Some(secret),
+        },
+        &scope,
     )
     .is_err());
 
     // B8 admission checks: exact match, bad digest, stale SHA, MUTATION_FAILED.
-    assert!(verify_promotion(&env, dig, sha, false, &[], Some(secret)).is_ok());
+    assert!(verify_promotion(
+        &env,
+        &PromotionOptions {
+            rollout_digest: dig,
+            pr_head: sha,
+            allow_partial_with_approval: false,
+            approved_gaps: &[],
+            allow_unverified_mutation: false,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
+    )
+    .is_ok());
     let wrong_dig = format!("sha256:{}", "0".repeat(64));
-    assert!(verify_promotion(&env, &wrong_dig, sha, false, &[], Some(secret)).is_err());
-    assert!(verify_promotion(&env, dig, &"f".repeat(40), false, &[], Some(secret)).is_err());
+    assert!(verify_promotion(
+        &env,
+        &PromotionOptions {
+            rollout_digest: &wrong_dig,
+            pr_head: sha,
+            allow_partial_with_approval: false,
+            approved_gaps: &[],
+            allow_unverified_mutation: false,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
+    )
+    .is_err());
+    assert!(verify_promotion(
+        &env,
+        &PromotionOptions {
+            rollout_digest: dig,
+            pr_head: &"f".repeat(40),
+            allow_partial_with_approval: false,
+            approved_gaps: &[],
+            allow_unverified_mutation: false,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
+    )
+    .is_err());
     let mut mut_fail = env.clone();
     mut_fail["axes"]["behavioral_strength"]["status"] = json!("MUTATION_FAILED");
     mut_fail["signature_sha256"] = json!(sign_envelope(&mut_fail, Some(secret)));
-    assert!(verify_promotion(&mut_fail, dig, sha, false, &[], Some(secret)).is_err());
+    assert!(verify_promotion(
+        &mut_fail,
+        &PromotionOptions {
+            rollout_digest: dig,
+            pr_head: sha,
+            allow_partial_with_approval: false,
+            approved_gaps: &[],
+            allow_unverified_mutation: false,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
+    )
+    .is_err());
 
     // Partial receipt requires explicit gap approval.
     let partial_env = verify_pr(
@@ -413,6 +511,7 @@ fn verify_pr_replay_promotion_b8_and_argo_rollout() {
             fresh_reviewers: None,
             receipts_dir: Some(&receipts),
             secret: Some(secret),
+            allow_unsigned: false,
         },
         &scope,
     )
@@ -423,8 +522,32 @@ fn verify_pr_replay_promotion_b8_and_argo_rollout() {
         partial_env["axes"]["epistemic_coverage"]["status"],
         "PARTIAL_FALLBACK"
     );
-    assert!(verify_promotion(&partial_env, pdig, psha, false, &[], Some(secret)).is_err());
-    assert!(verify_promotion(&partial_env, pdig, psha, true, &[], Some(secret)).is_err());
+    assert!(verify_promotion(
+        &partial_env,
+        &PromotionOptions {
+            rollout_digest: pdig,
+            pr_head: psha,
+            allow_partial_with_approval: false,
+            approved_gaps: &[],
+            allow_unverified_mutation: true,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
+    )
+    .is_err());
+    assert!(verify_promotion(
+        &partial_env,
+        &PromotionOptions {
+            rollout_digest: pdig,
+            pr_head: psha,
+            allow_partial_with_approval: true,
+            approved_gaps: &[],
+            allow_unverified_mutation: true,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
+    )
+    .is_err());
     let approved_codes: Vec<String> = partial_env["axes"]["epistemic_coverage"]["gaps"]
         .as_array()
         .unwrap()
@@ -439,11 +562,15 @@ fn verify_pr_replay_promotion_b8_and_argo_rollout() {
         .collect();
     assert!(verify_promotion(
         &partial_env,
-        pdig,
-        psha,
-        true,
-        &approved_codes,
-        Some(secret)
+        &PromotionOptions {
+            rollout_digest: pdig,
+            pr_head: psha,
+            allow_partial_with_approval: true,
+            approved_gaps: &approved_codes,
+            allow_unverified_mutation: true,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
     )
     .is_ok());
 
@@ -461,42 +588,78 @@ fn verify_pr_replay_promotion_b8_and_argo_rollout() {
     });
     assert!(verify_argo_rollout(
         &argo_app,
-        "core",
-        "pricing-prod",
-        sha,
-        &image,
-        Some(&env),
-        Some(secret),
+        &ArgoRolloutOptions {
+            project: "core",
+            name: "pricing-prod",
+            revision: sha,
+            image: &image,
+            envelope: Some(&env),
+            allow_unverified_mutation: false,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
     )
     .is_ok());
 
     // Multi-source, mutable tag, wrong digest, unhealthy rejected.
     let mut multi = argo_app.clone();
     multi["spec"]["sources"] = json!([{}]);
-    assert!(verify_argo_rollout(&multi, "core", "pricing-prod", sha, &image, None, None).is_err());
+    assert!(verify_argo_rollout(
+        &multi,
+        &ArgoRolloutOptions {
+            project: "core",
+            name: "pricing-prod",
+            revision: sha,
+            image: &image,
+            envelope: None,
+            allow_unverified_mutation: false,
+            allow_unsigned: false,
+            secret: None,
+        }
+    )
+    .is_err());
     assert!(verify_argo_rollout(
         &argo_app,
-        "core",
-        "pricing-prod",
-        sha,
-        "ghcr.io/demo/pricing:latest",
-        None,
-        None
+        &ArgoRolloutOptions {
+            project: "core",
+            name: "pricing-prod",
+            revision: sha,
+            image: "ghcr.io/demo/pricing:latest",
+            envelope: None,
+            allow_unverified_mutation: false,
+            allow_unsigned: false,
+            secret: None,
+        }
     )
     .is_err());
     let mut unhealthy = argo_app.clone();
     unhealthy["status"]["health"]["status"] = json!("Degraded");
-    assert!(
-        verify_argo_rollout(&unhealthy, "core", "pricing-prod", sha, &image, None, None).is_err()
-    );
+    assert!(verify_argo_rollout(
+        &unhealthy,
+        &ArgoRolloutOptions {
+            project: "core",
+            name: "pricing-prod",
+            revision: sha,
+            image: &image,
+            envelope: None,
+            allow_unverified_mutation: false,
+            allow_unsigned: false,
+            secret: None,
+        }
+    )
+    .is_err());
     assert!(verify_argo_rollout(
         &argo_app,
-        "core",
-        "pricing-prod",
-        sha,
-        &image,
-        Some(&partial_env),
-        Some(secret),
+        &ArgoRolloutOptions {
+            project: "core",
+            name: "pricing-prod",
+            revision: sha,
+            image: &image,
+            envelope: Some(&partial_env),
+            allow_unverified_mutation: true,
+            allow_unsigned: false,
+            secret: Some(secret),
+        }
     )
     .is_err());
 }
@@ -543,7 +706,7 @@ fn cli_exit_codes_for_oracle_verify_pr_replay_and_rollout() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(1));
 
-    // verify-pr & replay
+    // verify-pr & replay (fail closed without HMAC key)
     let plan = dir.path().join("quality.toml");
     let policy = dir.path().join("presubmit.toml");
     let receipts = dir.path().join("receipts");
@@ -557,7 +720,28 @@ fn cli_exit_codes_for_oracle_verify_pr_replay_and_rollout() {
         "mandatory = [\"ok\"]\nfallback = [\"ok\"]\n\n[repos]\n\"demo/pricing\" = [\"ok\"]\n\"demo/shop\" = [\"ok\"]\n",
     )
     .unwrap();
+    let no_hmac = Command::new(bin)
+        .env_remove("LINCHPIN_HMAC_KEY")
+        .env("LINCHPIN_DB", &db)
+        .env("LINCHPIN_RUNS", dir.path().join("runs"))
+        .args([
+            "verify-pr",
+            "demo",
+            "demo_complete",
+            "demo/pricing",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--plan",
+            plan.to_str().unwrap(),
+            "--receipts-dir",
+            receipts.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_hmac.status.code(), Some(2));
+
     let vp_ok = Command::new(bin)
+        .env("LINCHPIN_HMAC_KEY", "cli-test-secret")
         .env("LINCHPIN_DB", &db)
         .env("LINCHPIN_RUNS", dir.path().join("runs"))
         .args([
@@ -580,14 +764,25 @@ fn cli_exit_codes_for_oracle_verify_pr_replay_and_rollout() {
     let rcpt = env_val["receipt_id"].as_str().unwrap();
 
     let rep_ok = Command::new(bin)
+        .env("LINCHPIN_HMAC_KEY", "cli-test-secret")
         .env("LINCHPIN_DB", &db)
         .env("LINCHPIN_RUNS", dir.path().join("runs"))
-        .args(["replay", rcpt, "--receipts-dir", receipts.to_str().unwrap()])
+        .args([
+            "replay",
+            rcpt,
+            "--receipts-dir",
+            receipts.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "--plan",
+            plan.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_eq!(rep_ok.status.code(), Some(0));
 
     let vp_partial = Command::new(bin)
+        .env("LINCHPIN_HMAC_KEY", "cli-test-secret")
         .env("LINCHPIN_DB", &db)
         .env("LINCHPIN_RUNS", dir.path().join("runs"))
         .args([
@@ -629,6 +824,7 @@ fn cli_exit_codes_for_oracle_verify_pr_replay_and_rollout() {
     )
     .unwrap();
     let ro_ok = Command::new(bin)
+        .env("LINCHPIN_HMAC_KEY", "cli-test-secret")
         .args([
             "verify-rollout",
             "--project",
@@ -643,6 +839,7 @@ fn cli_exit_codes_for_oracle_verify_pr_replay_and_rollout() {
             env_path.to_str().unwrap(),
             "--app-file",
             app_path.to_str().unwrap(),
+            "--allow-unverified-mutation",
         ])
         .output()
         .unwrap();

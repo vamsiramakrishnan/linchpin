@@ -2,7 +2,9 @@
 //! cryptographic rollout digest continuity gate (B8).
 
 use crate::auth::AuthorizedScope;
-use crate::model::{canonical, digest, env_get, repo_id, sha256_hex, LinchpinError, Result};
+use crate::model::{
+    canonical, digest, env_get, repo_id, safe_join, sha256_hex, LinchpinError, Result,
+};
 use crate::presubmit::{run_presubmit, PresubmitRequest};
 use crate::store::Store;
 use chrono::Utc;
@@ -41,38 +43,66 @@ fn resolve_secret(explicit: Option<&[u8]>) -> Option<Vec<u8>> {
         .or_else(|| env_get("HMAC_KEY").map(String::into_bytes))
 }
 
-pub fn sign_envelope(envelope: &Value, secret: Option<&[u8]>) -> String {
+fn sign_canonical(envelope: &Value, key: Option<&[u8]>) -> (&'static str, String) {
     let mut map: Map<String, Value> = envelope.as_object().cloned().unwrap_or_default();
     map.remove("signature_sha256");
     let canon = canonical(&Value::Object(map));
-    if let Some(key) = resolve_secret(secret) {
-        let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC accepts any key length");
+    if let Some(k) = key {
+        let mut mac = HmacSha256::new_from_slice(k).expect("HMAC accepts any key length");
         mac.update(canon.as_bytes());
-        hex::encode(mac.finalize().into_bytes())
+        ("hmac-sha256", hex::encode(mac.finalize().into_bytes()))
     } else {
-        sha256_hex(canon.as_bytes())
+        ("unsigned-sha256", sha256_hex(canon.as_bytes()))
     }
 }
 
-pub fn verify_signature(envelope: &Value, secret: Option<&[u8]>) -> bool {
+pub fn sign_envelope(envelope: &Value, secret: Option<&[u8]>) -> String {
+    let key = resolve_secret(secret);
+    sign_canonical(envelope, key.as_deref()).1
+}
+
+pub fn verify_signature_checked(
+    envelope: &Value,
+    secret: Option<&[u8]>,
+    allow_unsigned: bool,
+) -> Result<bool> {
+    let key = resolve_secret(secret);
+    let alg = envelope.get("signature_alg").and_then(Value::as_str);
+    if key.is_none() && !allow_unsigned {
+        return Err(LinchpinError::Usage(
+            "HMAC key required (set LINCHPIN_HMAC_KEY or pass --allow-unsigned-local)".to_string(),
+        ));
+    }
+    match alg {
+        Some("hmac-sha256") if key.is_none() => return Ok(false),
+        Some("unsigned-sha256") if key.is_some() || !allow_unsigned => return Ok(false),
+        Some("hmac-sha256") | Some("unsigned-sha256") => {}
+        None if key.is_some() => {} // Back-compat with signed envelopes omitting signature_alg
+        None if allow_unsigned => {}
+        _ => return Ok(false),
+    }
     let Some(sig_hex) = envelope.get("signature_sha256").and_then(Value::as_str) else {
-        return false;
+        return Ok(false);
     };
     let Ok(provided) = hex::decode(sig_hex) else {
-        return false;
+        return Ok(false);
     };
-    let expected_hex = sign_envelope(envelope, secret);
+    let (_, expected_hex) = sign_canonical(envelope, key.as_deref());
     let Ok(expected) = hex::decode(expected_hex) else {
-        return false;
+        return Ok(false);
     };
     if provided.len() != expected.len() {
-        return false;
+        return Ok(false);
     }
     let mut diff_byte = 0u8;
     for (a, b) in provided.iter().zip(expected.iter()) {
         diff_byte |= a ^ b;
     }
-    diff_byte == 0
+    Ok(diff_byte == 0)
+}
+
+pub fn verify_signature(envelope: &Value, secret: Option<&[u8]>) -> bool {
+    verify_signature_checked(envelope, secret, false).unwrap_or(false)
 }
 
 pub fn compute_candidate_digest(
@@ -142,6 +172,15 @@ pub struct VerifyPrOptions<'a> {
     pub fresh_reviewers: Option<&'a Value>,
     pub receipts_dir: Option<&'a Path>,
     pub secret: Option<&'a [u8]>,
+    pub allow_unsigned: bool,
+}
+
+fn expected_exec_status(run_status: Option<&str>) -> &'static str {
+    match run_status {
+        Some("pass") => "PASS",
+        Some("dry_run") => "DRY_RUN",
+        _ => "FAIL",
+    }
 }
 
 pub fn verify_pr(
@@ -149,6 +188,12 @@ pub fn verify_pr(
     opts: &VerifyPrOptions<'_>,
     scope: &AuthorizedScope,
 ) -> Result<Value> {
+    let key = resolve_secret(opts.secret);
+    if key.is_none() && !opts.allow_unsigned {
+        return Err(LinchpinError::Usage(
+            "HMAC key required (set LINCHPIN_HMAC_KEY or pass --allow-unsigned-local)".to_string(),
+        ));
+    }
     let pre = run_presubmit(
         store,
         &PresubmitRequest {
@@ -165,11 +210,7 @@ pub fn verify_pr(
     let plan_sha = pre["plan_sha256"].as_str().unwrap_or("");
     let (candidate_digest, head_commit) =
         compute_candidate_digest(store, opts.head, opts.repo, policy_sha, plan_sha)?;
-    let exec_status = match pre.pointer("/run/status").and_then(Value::as_str) {
-        Some("pass") => "PASS",
-        Some("dry_run") => "DRY_RUN",
-        _ => "FAIL",
-    };
+    let exec_status = expected_exec_status(pre.pointer("/run/status").and_then(Value::as_str));
     let coverage = pre["coverage"].as_str().unwrap_or("partial");
     let mut gap_list = Vec::new();
     for side in ["base", "head"] {
@@ -215,6 +256,11 @@ pub fn verify_pr(
             "rules": exec_status,
         })
     });
+    let sig_alg = if key.is_some() {
+        "hmac-sha256"
+    } else {
+        "unsigned-sha256"
+    };
     let mut envelope = json!({
         "receipt_id": receipt_id,
         "candidate_digest": candidate_digest,
@@ -226,6 +272,7 @@ pub fn verify_pr(
         "plan_sha256": plan_sha,
         "policy_path": opts.policy_path.to_string_lossy(),
         "plan_path": opts.plan_path.to_string_lossy(),
+        "signature_alg": sig_alg,
         "axes": {
             "execution": {
                 "status": exec_status,
@@ -246,7 +293,8 @@ pub fn verify_pr(
         "presubmit": pre,
         "reproduce_locally": format!("linchpin replay {receipt_id}"),
     });
-    envelope["signature_sha256"] = json!(sign_envelope(&envelope, opts.secret));
+    let (_, sig) = sign_canonical(&envelope, key.as_deref());
+    envelope["signature_sha256"] = json!(sig);
 
     let dir = receipts_dir(opts.receipts_dir);
     fs::create_dir_all(&dir)?;
@@ -257,29 +305,115 @@ pub fn verify_pr(
     Ok(envelope)
 }
 
+pub struct ReplayOptions<'a> {
+    pub receipt_id: &'a str,
+    pub receipts_dir: Option<&'a Path>,
+    pub workspace_root: Option<&'a Path>,
+    pub policy_override: Option<&'a Path>,
+    pub plan_override: Option<&'a Path>,
+    pub execute: bool,
+    pub allow_unsigned: bool,
+    pub secret: Option<&'a [u8]>,
+}
+
 pub fn replay(
     store: &dyn Store,
-    receipt_id: &str,
-    receipts_override: Option<&Path>,
-    execute: bool,
-    secret: Option<&[u8]>,
+    opts: &ReplayOptions<'_>,
     scope: &AuthorizedScope,
 ) -> Result<Value> {
-    validate_receipt_id(receipt_id)?;
-    let path = receipts_dir(receipts_override).join(format!("{receipt_id}.json"));
+    validate_receipt_id(opts.receipt_id)?;
+    let path = receipts_dir(opts.receipts_dir).join(format!("{}.json", opts.receipt_id));
     let raw = fs::read_to_string(&path)
-        .map_err(|_| LinchpinError::NotFound(format!("receipt {receipt_id}")))?;
+        .map_err(|_| LinchpinError::NotFound(format!("receipt {}", opts.receipt_id)))?;
     let recorded: Value = serde_json::from_str(&raw)?;
-    if !verify_signature(&recorded, secret) {
+    if !verify_signature_checked(&recorded, opts.secret, opts.allow_unsigned)? {
         return Err(LinchpinError::Usage(
             "tampered or invalid receipt signature".to_string(),
         ));
     }
+    if recorded.get("receipt_id").and_then(Value::as_str) != Some(opts.receipt_id) {
+        return Err(LinchpinError::Usage(
+            "receipt_id inside envelope does not match requested receipt".to_string(),
+        ));
+    }
+    let rec_run = recorded
+        .pointer("/presubmit/run/status")
+        .and_then(Value::as_str);
+    let rec_exec_axis = recorded
+        .pointer("/axes/execution/status")
+        .and_then(Value::as_str);
+    if rec_exec_axis != Some(expected_exec_status(rec_run)) {
+        return Err(LinchpinError::Usage(
+            "receipt execution axis disagrees with presubmit run status".to_string(),
+        ));
+    }
+    let rec_cov = recorded.pointer("/presubmit/coverage");
+    let rec_fb = recorded.pointer("/presubmit/fallback_reasons");
+    let want_epi = if rec_cov.and_then(Value::as_str) == Some("indexed_scope")
+        && rec_fb.and_then(Value::as_array).is_none_or(Vec::is_empty)
+    {
+        "COMPLETE"
+    } else {
+        "PARTIAL_FALLBACK"
+    };
+    if recorded
+        .pointer("/axes/epistemic_coverage/status")
+        .and_then(Value::as_str)
+        != Some(want_epi)
+    {
+        return Err(LinchpinError::Usage(
+            "receipt epistemic_coverage axis disagrees with presubmit coverage".to_string(),
+        ));
+    }
+
     let base = recorded["base"].as_str().unwrap_or("");
     let head = recorded["head"].as_str().unwrap_or("");
     let repo = recorded["repo"].as_str().unwrap_or("");
-    let policy_path = PathBuf::from(recorded["policy_path"].as_str().unwrap_or("presubmit.toml"));
-    let plan_path = PathBuf::from(recorded["plan_path"].as_str().unwrap_or("quality.toml"));
+    let cwd = std::env::current_dir()?;
+    let trusted_root = opts.workspace_root.unwrap_or(&cwd);
+    let policy_path = match opts.policy_override {
+        Some(p) => p.to_path_buf(),
+        None => safe_join(
+            trusted_root,
+            recorded["policy_path"].as_str().unwrap_or("presubmit.toml"),
+        )?,
+    };
+    let plan_path = match opts.plan_override {
+        Some(p) => p.to_path_buf(),
+        None => safe_join(
+            trusted_root,
+            recorded["plan_path"].as_str().unwrap_or("quality.toml"),
+        )?,
+    };
+
+    // Never execute commands from a policy or plan whose bytes changed since signing.
+    let policy_sha = sha256_hex(&fs::read(&policy_path)?);
+    let plan_sha = sha256_hex(&fs::read(&plan_path)?);
+    let rec_policy_sha = recorded["policy_sha256"].as_str().unwrap_or("");
+    let rec_plan_sha = recorded["plan_sha256"].as_str().unwrap_or("");
+    if opts.execute && (policy_sha != rec_policy_sha || plan_sha != rec_plan_sha) {
+        let (replayed_digest, _) =
+            compute_candidate_digest(store, head, repo, &policy_sha, &plan_sha)?;
+        return Ok(json!({
+            "receipt_id": opts.receipt_id,
+            "signature_valid": true,
+            "isomorphic": false,
+            "drift_reason": "policy_or_plan_digest_changed",
+            "recorded": {
+                "candidate_digest": recorded["candidate_digest"],
+                "coverage": rec_cov,
+                "fallback_reasons": rec_fb,
+                "run_status": rec_run,
+            },
+            "replayed": {
+                "candidate_digest": replayed_digest,
+                "coverage": Value::Null,
+                "fallback_reasons": [],
+                "run_status": "skipped_digest_mismatch",
+            },
+        }));
+    }
+
     let replayed_pre = run_presubmit(
         store,
         &PresubmitRequest {
@@ -288,7 +422,7 @@ pub fn replay(
             repo,
             policy_path: &policy_path,
             plan_path: &plan_path,
-            execute,
+            execute: opts.execute,
         },
         scope,
     )?;
@@ -299,16 +433,15 @@ pub fn replay(
         replayed_pre["policy_sha256"].as_str().unwrap_or(""),
         replayed_pre["plan_sha256"].as_str().unwrap_or(""),
     )?;
-    let rec_cov = recorded.pointer("/presubmit/coverage");
     let rep_cov = replayed_pre.get("coverage");
-    let rec_fb = recorded.pointer("/presubmit/fallback_reasons");
     let rep_fb = replayed_pre.get("fallback_reasons");
-    let rec_run = recorded
-        .pointer("/presubmit/run/status")
-        .and_then(Value::as_str);
     let rep_run = replayed_pre.pointer("/run/status").and_then(Value::as_str);
-    let run_ok = if execute && matches!(rec_run, Some("pass") | Some("fail")) {
-        rep_run == rec_run
+    let run_ok = if opts.execute {
+        if rec_run == Some("dry_run") {
+            rep_run == Some("pass")
+        } else {
+            rep_run == rec_run
+        }
     } else {
         true
     };
@@ -317,50 +450,61 @@ pub fn replay(
         && rec_fb == rep_fb
         && run_ok;
     Ok(json!({
-        "receipt_id": receipt_id,
+        "receipt_id": opts.receipt_id,
         "signature_valid": true,
         "isomorphic": isomorphic,
         "recorded": {
             "candidate_digest": recorded["candidate_digest"],
             "coverage": rec_cov,
             "fallback_reasons": rec_fb,
-            "run_status": recorded.pointer("/presubmit/run/status"),
+            "run_status": rec_run,
         },
         "replayed": {
             "candidate_digest": replayed_digest,
             "coverage": rep_cov,
             "fallback_reasons": rep_fb,
-            "run_status": replayed_pre.pointer("/run/status"),
+            "run_status": rep_run,
         },
     }))
 }
 
+pub struct PromotionOptions<'a> {
+    pub rollout_digest: &'a str,
+    pub pr_head: &'a str,
+    pub allow_partial_with_approval: bool,
+    pub approved_gaps: &'a [String],
+    pub allow_unverified_mutation: bool,
+    pub allow_unsigned: bool,
+    pub secret: Option<&'a [u8]>,
+}
+
 /// Invariant B8: release controller admits container bytes D only when a valid signed
-/// VerdictEnvelope attests D at exact `pr_head` with green execution and zero unapproved gaps.
-pub fn verify_promotion(
-    envelope: &Value,
-    rollout_digest: &str,
-    pr_head: &str,
-    allow_partial_with_approval: bool,
-    approved_gaps: &[String],
-    secret: Option<&[u8]>,
-) -> Result<Value> {
-    if !verify_signature(envelope, secret) {
+/// VerdictEnvelope attests D at exact `pr_head` with green execution, verified mutation
+/// strength (allowlist), and zero unapproved gaps or fallback reasons.
+pub fn verify_promotion(envelope: &Value, opts: &PromotionOptions<'_>) -> Result<Value> {
+    if !verify_signature_checked(envelope, opts.secret, opts.allow_unsigned)? {
         return Err(LinchpinError::Usage(
             "invalid VerdictEnvelope signature".to_string(),
         ));
     }
-    if !DIGEST_RE.is_match(rollout_digest) {
+    if !DIGEST_RE.is_match(opts.rollout_digest) {
         return Err(LinchpinError::Usage(format!(
-            "rollout_digest must match sha256:<64hex>, got {rollout_digest:?}"
+            "rollout_digest must match sha256:<64hex>, got {:?}",
+            opts.rollout_digest
         )));
     }
-    if envelope.get("candidate_digest").and_then(Value::as_str) != Some(rollout_digest) {
+    if !REV_RE.is_match(opts.pr_head) {
+        return Err(LinchpinError::Usage(format!(
+            "pr_head must be a full 40- or 64-hex commit SHA, got {:?}",
+            opts.pr_head
+        )));
+    }
+    if envelope.get("candidate_digest").and_then(Value::as_str) != Some(opts.rollout_digest) {
         return Err(LinchpinError::Usage(
             "candidate_digest mismatch against rollout_digest".to_string(),
         ));
     }
-    if envelope.get("head_commit").and_then(Value::as_str) != Some(pr_head) {
+    if envelope.get("head_commit").and_then(Value::as_str) != Some(opts.pr_head) {
         return Err(LinchpinError::Usage(
             "stale receipt: head_commit does not match pr_head".to_string(),
         ));
@@ -374,71 +518,117 @@ pub fn verify_promotion(
             "execution axis is not PASS".to_string(),
         ));
     }
-    if envelope
+    let strength = envelope
         .pointer("/axes/behavioral_strength/status")
-        .and_then(Value::as_str)
-        == Some("MUTATION_FAILED")
-    {
-        return Err(LinchpinError::Usage(
-            "mutation oracle axis failed".to_string(),
-        ));
+        .and_then(Value::as_str);
+    let strength_ok = match strength {
+        Some("MUTATION_VERIFIED") => true,
+        Some("NOT_RUN") if opts.allow_unverified_mutation => true,
+        _ => false,
+    };
+    if !strength_ok {
+        return Err(LinchpinError::Usage(format!(
+            "behavioral_strength axis not admitted: {strength:?}"
+        )));
     }
     let epi = envelope
         .pointer("/axes/epistemic_coverage/status")
         .and_then(Value::as_str)
         .unwrap_or("PARTIAL_FALLBACK");
     if epi != "COMPLETE" {
-        if !allow_partial_with_approval {
+        if !opts.allow_partial_with_approval {
             return Err(LinchpinError::Usage(
                 "epistemic_coverage is not COMPLETE and partial approval not granted".to_string(),
             ));
         }
-        let approved: BTreeSet<&str> = approved_gaps.iter().map(String::as_str).collect();
+        let approved: BTreeSet<&str> = opts.approved_gaps.iter().map(String::as_str).collect();
         let gaps = envelope
             .pointer("/axes/epistemic_coverage/gaps")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for g in gaps {
+        if let Some(counts) = envelope
+            .pointer("/presubmit/gap_counts")
+            .and_then(Value::as_object)
+        {
+            let base_cnt = counts.get("base").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let head_cnt = counts.get("head").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if base_cnt + head_cnt != gaps.len() {
+                return Err(LinchpinError::Usage(format!(
+                    "truncated epistemic gaps in envelope: expected {}, found {}",
+                    base_cnt + head_cnt,
+                    gaps.len()
+                )));
+            }
+        }
+        let fallback_reasons: Vec<String> = envelope
+            .pointer("/axes/epistemic_coverage/fallback_reasons")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        if gaps.is_empty() && fallback_reasons.is_empty() {
+            return Err(LinchpinError::Usage(
+                "PARTIAL_FALLBACK without enumerable gaps or fallback reasons".to_string(),
+            ));
+        }
+        for g in &gaps {
             let code = g.get("code").and_then(Value::as_str).unwrap_or("");
             let target = g.get("target").and_then(Value::as_str).unwrap_or("");
+            if code.is_empty() || target.is_empty() {
+                return Err(LinchpinError::Usage(
+                    "malformed gap entry missing code or target".to_string(),
+                ));
+            }
             let pair = format!("{code}:{target}");
-            if !approved.contains(pair.as_str()) && !approved.contains(code) {
+            if !approved.contains(pair.as_str()) {
                 return Err(LinchpinError::Usage(format!("unapproved gap: {pair}")));
+            }
+        }
+        for reason in &fallback_reasons {
+            if reason != "incomplete" && !approved.contains(reason.as_str()) {
+                return Err(LinchpinError::Usage(format!(
+                    "unapproved fallback reason: {reason}"
+                )));
             }
         }
     }
     Ok(json!({
         "admitted": true,
         "receipt_id": envelope["receipt_id"],
-        "candidate_digest": rollout_digest,
-        "head_commit": pr_head,
+        "candidate_digest": opts.rollout_digest,
+        "head_commit": opts.pr_head,
     }))
 }
 
+pub struct ArgoRolloutOptions<'a> {
+    pub project: &'a str,
+    pub name: &'a str,
+    pub revision: &'a str,
+    pub image: &'a str,
+    pub envelope: Option<&'a Value>,
+    pub allow_unverified_mutation: bool,
+    pub allow_unsigned: bool,
+    pub secret: Option<&'a [u8]>,
+}
+
 /// Validates a single-source Argo CD Application observation and optionally binds it to a B8 envelope.
-pub fn verify_argo_rollout(
-    app: &Value,
-    project: &str,
-    name: &str,
-    revision: &str,
-    image: &str,
-    envelope: Option<&Value>,
-    secret: Option<&[u8]>,
-) -> Result<Value> {
-    if !REV_RE.is_match(revision) {
+pub fn verify_argo_rollout(app: &Value, opts: &ArgoRolloutOptions<'_>) -> Result<Value> {
+    if !REV_RE.is_match(opts.revision) {
         return Err(LinchpinError::Usage(
             "use the full GitOps commit".to_string(),
         ));
     }
-    if !IMAGE_RE.is_match(image) {
+    if !IMAGE_RE.is_match(opts.image) {
         return Err(LinchpinError::Usage(
             "use a digest-pinned image".to_string(),
         ));
     }
     if app.get("kind").and_then(Value::as_str) != Some("Application")
-        || app.pointer("/metadata/name").and_then(Value::as_str) != Some(name)
-        || app.pointer("/spec/project").and_then(Value::as_str) != Some(project)
+        || app.pointer("/metadata/name").and_then(Value::as_str) != Some(opts.name)
+        || app.pointer("/spec/project").and_then(Value::as_str) != Some(opts.project)
     {
         return Err(LinchpinError::Usage(
             "unexpected application or project".to_string(),
@@ -449,7 +639,7 @@ pub fn verify_argo_rollout(
             "only single-source applications are supported".to_string(),
         ));
     }
-    if app.pointer("/status/sync/revision").and_then(Value::as_str) != Some(revision)
+    if app.pointer("/status/sync/revision").and_then(Value::as_str) != Some(opts.revision)
         || app.pointer("/status/sync/status").and_then(Value::as_str) != Some("Synced")
     {
         return Err(LinchpinError::Usage(
@@ -465,21 +655,32 @@ pub fn verify_argo_rollout(
         .pointer("/status/summary/images")
         .and_then(Value::as_array)
         .ok_or_else(|| LinchpinError::Usage("missing Argo summary images".to_string()))?;
-    if !images.iter().any(|i| i.as_str() == Some(image)) {
+    if !images.iter().any(|i| i.as_str() == Some(opts.image)) {
         return Err(LinchpinError::Usage(
             "expected image absent from Argo summary".to_string(),
         ));
     }
     let mut out = json!({
-        "app": name,
-        "project": project,
-        "revision": revision,
-        "image": image,
+        "app": opts.name,
+        "project": opts.project,
+        "revision": opts.revision,
+        "image": opts.image,
         "evidence": "argo_summary",
     });
-    if let Some(env) = envelope {
-        let (_, img_digest) = image.split_once('@').unwrap_or(("", ""));
-        let promo = verify_promotion(env, img_digest, revision, false, &[], secret)?;
+    if let Some(env) = opts.envelope {
+        let (_, img_digest) = opts.image.split_once('@').unwrap_or(("", ""));
+        let promo = verify_promotion(
+            env,
+            &PromotionOptions {
+                rollout_digest: img_digest,
+                pr_head: opts.revision,
+                allow_partial_with_approval: false,
+                approved_gaps: &[],
+                allow_unverified_mutation: opts.allow_unverified_mutation,
+                allow_unsigned: opts.allow_unsigned,
+                secret: opts.secret,
+            },
+        )?;
         out["promotion"] = promo;
     }
     Ok(out)

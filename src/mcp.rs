@@ -2,7 +2,7 @@
 //! Opens the read-only store once at startup and exposes strictly 9 read-only tools.
 
 use crate::auth::AuthorizedScope;
-use crate::engine::{diff, query, QueryRequest};
+use crate::engine::{diff, filter_view_for_scope, query, QueryRequest};
 use crate::model::{LinchpinError, Operation, Result};
 use crate::primitives::{
     bisect, capsule, overlay, wave, CapsuleOptions, OverlayOptions, WaveOptions,
@@ -182,9 +182,12 @@ async fn dispatch_tool(
     name: &str,
     args: &Value,
     scope: &AuthorizedScope,
+    allowed_workspace_root: Option<&Path>,
 ) -> Result<Value> {
     match name {
-        "view" => store.view(req_str(args, "name")?),
+        "view" => store
+            .view(req_str(args, "name")?)
+            .map(|data| filter_view_for_scope(data, scope)),
         "query" => {
             let op = Operation::from_str(req_str(args, "op")?)?;
             let kinds: Option<Vec<&str>> = args
@@ -264,6 +267,28 @@ async fn dispatch_tool(
             )
         }
         "linchpin_overlay" => {
+            let Some(root) = allowed_workspace_root else {
+                return Err(LinchpinError::Forbidden(
+                    "linchpin_overlay requires server-configured --workspace-root or LINCHPIN_WORKSPACE_ROOT".to_string(),
+                ));
+            };
+            let root_canon = root
+                .canonicalize()
+                .map_err(|e| LinchpinError::Usage(format!("invalid configured root: {e}")))?;
+            let ws_path = match args.get("workspace_root").and_then(Value::as_str) {
+                Some(caller_ws) => {
+                    let c = Path::new(caller_ws).canonicalize().map_err(|e| {
+                        LinchpinError::Usage(format!("invalid workspace_root: {e}"))
+                    })?;
+                    if !c.starts_with(&root_canon) {
+                        return Err(LinchpinError::Forbidden(
+                            "workspace_root escapes server-configured root".to_string(),
+                        ));
+                    }
+                    c
+                }
+                None => root_canon,
+            };
             let dirty: Vec<String> = args
                 .get("dirty_paths")
                 .and_then(Value::as_array)
@@ -276,7 +301,7 @@ async fn dispatch_tool(
                 store,
                 &OverlayOptions {
                     base_view: req_str(args, "base_view")?,
-                    workspace_root: Path::new(req_str(args, "workspace_root")?),
+                    workspace_root: &ws_path,
                     dirty_paths: &dirty,
                     repo: args.get("repo").and_then(Value::as_str),
                     check_contracts: args
@@ -320,7 +345,11 @@ async fn dispatch_tool(
     }
 }
 
-pub async fn run_stdio_mcp(store: &dyn Store, scope: &AuthorizedScope) -> Result<()> {
+pub async fn run_stdio_mcp(
+    store: &dyn Store,
+    scope: &AuthorizedScope,
+    workspace_root: Option<&Path>,
+) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -367,7 +396,7 @@ pub async fn run_stdio_mcp(store: &dyn Store, scope: &AuthorizedScope) -> Result
                 let params = &req["params"];
                 let tname = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let targs = params.get("arguments").unwrap_or(&Value::Null);
-                match dispatch_tool(store, tname, targs, scope).await {
+                match dispatch_tool(store, tname, targs, scope, workspace_root).await {
                     Ok(val) => json!({
                         "jsonrpc": "2.0",
                         "id": id,

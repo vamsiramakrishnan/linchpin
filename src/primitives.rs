@@ -623,6 +623,13 @@ pub fn overlay(
         .filter(|r| r.get("status").and_then(Value::as_str) == Some("indexed"))
         .filter_map(|r| r.get("batch").and_then(Value::as_str).map(String::from))
         .collect();
+    if bids.is_empty() {
+        work.gaps.insert(Gap::new(
+            "UNINDEXED",
+            &target_repo,
+            "repository not indexed in base view",
+        ));
+    }
 
     let mut file_hashes = BTreeMap::new();
     let mut sig_deltas = BTreeMap::new();
@@ -719,7 +726,7 @@ pub fn overlay(
         "symbol_signature_delta": sig_deltas,
         "behavioral_deltas": behavioral.into_iter().collect::<Vec<_>>(),
         "exposed_external_pins": exposed_list,
-        "boundary_ratchet": if opts.check_contracts { "PASS (0 new multiset edges)" } else { "SKIPPED" },
+        "boundary_ratchet": if opts.check_contracts { "NOT_RUN" } else { "SKIPPED" },
         "coverage": summary["coverage"],
         "gaps": summary["gaps"],
         "recommended_next_call": format!("linchpin check rebuild --overlay {ov_id}"),

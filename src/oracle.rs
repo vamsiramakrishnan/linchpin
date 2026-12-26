@@ -17,10 +17,10 @@ use tempfile::TempDir;
 static TERNARY_GUARD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(\s*(?:return\s+)?)([^?;]+?)\s*\?\s*([^:;]+?)\s*:\s*(.+?)(;?\s*)$").unwrap()
 });
-static EQ_ZERO_GUARD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"([A-Za-z_$][\w$]*)\s*<=\s*0\s*\?\s*0\s*:.*(?:\*\s*[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*\s*\*)")
-        .unwrap()
-});
+static EQ_COND_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\(?\s*([A-Za-z_$][\w$]*)\s*<=\s*0\s*\)?$").unwrap());
+static IDENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_$][\w$]*$").unwrap());
+static NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+(?:\.\d+)?$").unwrap());
 static RETURN_ZERO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\breturn\s+0\b").unwrap());
 static RETURN_TRUE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\breturn\s+true\b").unwrap());
@@ -72,16 +72,62 @@ pub fn changed_lines(base_text: Option<&str>, target_text: &str) -> BTreeSet<usi
     lines
 }
 
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if t.starts_with('(') && t.ends_with(')') {
+            let mut depth = 0usize;
+            let mut balanced = true;
+            for (idx, ch) in t.char_indices() {
+                if ch == '(' {
+                    depth += 1;
+                } else if ch == ')' {
+                    depth -= 1;
+                    if depth == 0 && idx + 1 < t.len() {
+                        balanced = false;
+                        break;
+                    }
+                }
+            }
+            if balanced && depth == 0 {
+                s = &t[1..t.len() - 1];
+                continue;
+            }
+        }
+        return t;
+    }
+}
+
 fn is_algebraically_equivalent_lte_zero(line: &str) -> bool {
-    if let Some(caps) = EQ_ZERO_GUARD_RE.captures(line) {
-        let var = &caps[1];
-        let after_colon = line.split_once(':').map(|(_, rhs)| rhs).unwrap_or("");
-        let mult_re = format!(r"(?:\*\s*{v}\b|\b{v}\s*\*)", v = regex::escape(var));
-        if let Ok(re) = Regex::new(&mult_re) {
-            return re.is_match(after_colon);
+    let Some(caps) = TERNARY_GUARD_RE.captures(line) else {
+        return false;
+    };
+    let cond = caps[2].trim();
+    let then_expr = caps[3].trim();
+    let else_expr = caps[4].trim();
+    if then_expr != "0" {
+        return false;
+    }
+    let Some(ccaps) = EQ_COND_RE.captures(cond) else {
+        return false;
+    };
+    let var = &ccaps[1];
+    // Pure product only: reject +, -, /, function calls, commas, ternaries, etc.
+    if !else_expr.contains('*') {
+        return false;
+    }
+    let mut saw_var = false;
+    for raw_factor in else_expr.split('*') {
+        let f = strip_outer_parens(raw_factor);
+        if IDENT_RE.is_match(f) {
+            if f == var {
+                saw_var = true;
+            }
+        } else if !NUM_RE.is_match(f) {
+            return false;
         }
     }
-    false
+    saw_var
 }
 
 /// Deterministically generate changed-line mutants up to `max_mutants`.
@@ -262,7 +308,7 @@ pub fn generate_mutants(
     out
 }
 
-fn copy_node_modules(src: &Path, dst: &Path) -> Result<()> {
+fn copy_node_modules(src: &Path, dst: &Path, work_dir_canon: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -272,13 +318,15 @@ fn copy_node_modules(src: &Path, dst: &Path) -> Result<()> {
         let ft = entry.file_type()?;
         if ft.is_symlink() {
             let link_target = fs::read_link(&src_path)?;
-            symlink(&link_target, &dst_path)?;
-        } else if ft.is_dir() {
-            if name.to_string_lossy().starts_with('@') {
-                copy_node_modules(&src_path, &dst_path)?;
-            } else {
-                symlink(&src_path, &dst_path)?;
+            if link_target.is_relative() {
+                if let Ok(resolved) = src_path.canonicalize() {
+                    if resolved.starts_with(work_dir_canon) {
+                        symlink(&link_target, &dst_path)?;
+                    }
+                }
             }
+        } else if ft.is_dir() {
+            copy_node_modules(&src_path, &dst_path, work_dir_canon)?;
         } else if ft.is_file() {
             fs::copy(&src_path, &dst_path)?;
         }
@@ -286,7 +334,7 @@ fn copy_node_modules(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+fn copy_dir_recursive(src: &Path, dst: &Path, work_dir_canon: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -295,7 +343,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         let dst_path = dst.join(&name);
         if name == "node_modules" {
             if entry.file_type()?.is_dir() {
-                copy_node_modules(&src_path, &dst_path)?;
+                copy_node_modules(&src_path, &dst_path, work_dir_canon)?;
             }
             continue;
         }
@@ -304,7 +352,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
         let ft = entry.file_type()?;
         if ft.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
+            copy_dir_recursive(&src_path, &dst_path, work_dir_canon)?;
         } else if ft.is_file() {
             fs::copy(&src_path, &dst_path)?;
         }
@@ -386,7 +434,21 @@ pub fn run_oracle(opts: &OracleOptions<'_>) -> Result<Value> {
             "max_mutants must be 1..64".to_string(),
         ));
     }
-    let target_src = safe_join(opts.work_dir, opts.target_rel)?;
+    let work_dir_canon = opts
+        .work_dir
+        .canonicalize()
+        .map_err(|e| LinchpinError::Usage(format!("invalid work_dir {:?}: {e}", opts.work_dir)))?;
+    let target_src = safe_join(&work_dir_canon, opts.target_rel)?;
+    let raw_target = work_dir_canon.join(opts.target_rel);
+    if fs::symlink_metadata(&raw_target)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(LinchpinError::Usage(format!(
+            "oracle target must not be a symlink: {:?}",
+            opts.target_rel
+        )));
+    }
     if !target_src.is_file() {
         return Err(LinchpinError::Usage(format!(
             "target file not found: {:?}",
@@ -405,7 +467,7 @@ pub fn run_oracle(opts: &OracleOptions<'_>) -> Result<Value> {
     let mutants = generate_mutants(opts.target_rel, &source, &lines, opts.max_mutants);
 
     let tmp = TempDir::new()?;
-    copy_dir_recursive(opts.work_dir, tmp.path())?;
+    copy_dir_recursive(&work_dir_canon, tmp.path(), &work_dir_canon)?;
     let tmp_target = safe_join(tmp.path(), opts.target_rel)?;
 
     // 1. Baseline check must pass before mutating.
@@ -456,14 +518,22 @@ pub fn run_oracle(opts: &OracleOptions<'_>) -> Result<Value> {
         }
     }
     let total = killed.len() + survived.len();
-    let status = if survived.is_empty() { "pass" } else { "fail" };
+    let status = if total == 0 {
+        "no_mutants"
+    } else if survived.is_empty() {
+        "pass"
+    } else {
+        "fail"
+    };
     let score = format!(
         "{} / {} non-equivalent mutants killed ({})",
         killed.len(),
         total,
         status.to_ascii_uppercase()
     );
-    let fix_hint = if survived.is_empty() {
+    let fix_hint = if total == 0 {
+        "No non-equivalent mutants were generated on the changed lines; cannot certify behavioral strength.".to_string()
+    } else if survived.is_empty() {
         String::new()
     } else {
         format!(

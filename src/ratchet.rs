@@ -35,8 +35,17 @@ pub fn extract(tool: &str, report: &Value) -> Result<BTreeMap<Finding, usize>> {
             let total_cruised = summary
                 .get("totalCruised")
                 .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let errors = summary.get("error").and_then(Value::as_u64).unwrap_or(0);
+                .ok_or_else(|| {
+                    LinchpinError::Usage("Failed or empty dependency-cruiser analysis".to_string())
+                })?;
+            let errors = summary
+                .get("error")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    LinchpinError::Usage(
+                        "Invalid or missing dependency-cruiser summary.error".to_string(),
+                    )
+                })?;
             if total_cruised == 0 || errors > 0 {
                 return Err(LinchpinError::Usage(
                     "Failed or empty dependency-cruiser analysis".to_string(),
@@ -51,15 +60,27 @@ pub fn extract(tool: &str, report: &Value) -> Result<BTreeMap<Finding, usize>> {
                     "Dependency-cruiser environment issue".to_string(),
                 ));
             }
-            let unresolved = modules.iter().any(|m| {
-                m.get("dependencies")
+            for m in modules {
+                for d in m
+                    .get("dependencies")
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
-                    .any(|d| d.get("couldNotResolve").and_then(Value::as_bool) == Some(true))
-            });
-            if unresolved {
-                return Err(LinchpinError::Usage("Unresolved module".to_string()));
+                {
+                    if let Some(val) = d.get("couldNotResolve") {
+                        match val {
+                            Value::Bool(false) => {}
+                            Value::Bool(true) => {
+                                return Err(LinchpinError::Usage("Unresolved module".to_string()));
+                            }
+                            _ => {
+                                return Err(LinchpinError::Usage(
+                                    "Invalid non-boolean couldNotResolve field".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             let violations = summary
                 .get("violations")

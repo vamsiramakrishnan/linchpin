@@ -21,10 +21,32 @@ fn read_artifact(root: &Path, rel: &str) -> Result<(Vec<u8>, Value)> {
 /// Validates a canonical, versioned PURL (`pkg:<type>/...<name>@<version>`).
 pub fn require_purl(raw: Option<&str>, fallback_version: Option<&str>) -> Result<String> {
     let s = raw.ok_or_else(|| LinchpinError::Usage("missing PURL".to_string()))?;
-    if !s.starts_with("pkg:") || s.contains('?') || s.contains('#') {
+    if !s.starts_with("pkg:")
+        || s.contains('?')
+        || s.contains('#')
+        || s.chars()
+            .any(|c| (c as u32) < 32 || c == '\x7f' || c.is_whitespace())
+    {
         return Err(LinchpinError::Usage(format!(
             "expected canonical versioned PURL, got {s:?}"
         )));
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return Err(LinchpinError::Usage(format!(
+                    "malformed percent-encoding in PURL: {s:?}"
+                )));
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
     }
     let body = &s[4..];
     let (pkg_type, rest) = body
@@ -33,14 +55,26 @@ pub fn require_purl(raw: Option<&str>, fallback_version: Option<&str>) -> Result
     if pkg_type.is_empty() || rest.is_empty() {
         return Err(LinchpinError::Usage(format!("malformed PURL: {s:?}")));
     }
-    let (_, version) = rest
+    let (name_part, version) = rest
         .rsplit_once('@')
         .ok_or_else(|| LinchpinError::Usage(format!("unversioned PURL: {s:?}")))?;
+    if name_part.is_empty() || name_part.ends_with('/') {
+        return Err(LinchpinError::Usage(format!(
+            "missing package name in PURL: {s:?}"
+        )));
+    }
+    let ver_low = version.to_ascii_lowercase();
     if version.is_empty()
         || version.contains('*')
         || version.starts_with('^')
         || version.starts_with('~')
-        || matches!(version.to_ascii_lowercase().as_str(), "latest" | "head")
+        || ver_low.starts_with("workspace:")
+        || ver_low.starts_with("file:")
+        || ver_low.starts_with("link:")
+        || ver_low.starts_with("git:")
+        || ver_low.starts_with("http:")
+        || ver_low.starts_with("https:")
+        || matches!(ver_low.as_str(), "latest" | "head" | "next")
     {
         return Err(LinchpinError::Usage(format!(
             "non-exact PURL version: {s:?}"

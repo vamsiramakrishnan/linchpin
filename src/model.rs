@@ -280,7 +280,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Validates and percent-encodes one canonical identifier segment.
 pub fn part(s: &str) -> Result<String> {
-    if s.trim().is_empty() || s == "." || s == ".." || s.chars().any(|c| (c as u32) < 32) {
+    if s.trim().is_empty()
+        || s == "."
+        || s == ".."
+        || s.chars().any(|c| (c as u32) < 32 || c == '\x7f')
+    {
         return Err(LinchpinError::Usage(format!(
             "invalid identifier component: {s:?}"
         )));
@@ -310,7 +314,10 @@ pub fn file_id(repo: &str, path: &str) -> Result<String> {
 }
 
 pub fn symbol_id(symbol: &str) -> Result<String> {
-    if symbol.is_empty() || symbol.starts_with("local ") || symbol.chars().any(|c| (c as u32) < 32)
+    if symbol.trim().is_empty()
+        || symbol == "local"
+        || symbol.starts_with("local ")
+        || symbol.chars().any(|c| (c as u32) < 32 || c == '\x7f')
     {
         return Err(LinchpinError::Usage(
             "requires a global SCIP identifier".to_string(),

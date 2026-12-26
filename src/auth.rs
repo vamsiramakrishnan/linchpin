@@ -61,7 +61,7 @@ pub struct Principal {
 
 impl Principal {
     pub fn subject(&self) -> String {
-        format!("{}:{}", self.user, self.workload)
+        canonical(&[&self.user, &self.workload])
     }
 
     pub fn scope(&self) -> AuthorizedScope {
@@ -168,6 +168,14 @@ impl GrantPolicy {
             .clone()
     }
 
+    pub fn lanes(&self) -> BTreeMap<String, usize> {
+        self.inner
+            .read()
+            .expect("policy lock poisoned")
+            .lanes
+            .clone()
+    }
+
     pub fn authorize(&self, user: &str, workload: &str, lane: &str) -> Principal {
         let guard = self.inner.read().expect("policy lock poisoned");
         let allowed_repos = match (guard.users.get(user), guard.workloads.get(workload)) {
@@ -177,7 +185,7 @@ impl GrantPolicy {
         let chosen_lane = if guard.lanes.contains_key(lane) {
             lane.to_string()
         } else {
-            "agent".to_string()
+            "unknown".to_string()
         };
         Principal {
             user: user.to_string(),
@@ -247,6 +255,7 @@ pub fn verify_cursor(
     subject: &str,
     epoch: &str,
     view: &str,
+    expected_sort_key: &str,
 ) -> Result<CursorPayload> {
     let deny = || LinchpinError::Forbidden("cursor revoked or invalid".to_string());
     let (encoded, sig_hex) = cursor.split_once('.').ok_or_else(deny)?;
@@ -259,7 +268,11 @@ pub fn verify_cursor(
     mac.verify_slice(&sig_bytes).map_err(|_| deny())?;
     let decoded = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| deny())?;
     let payload: CursorPayload = serde_json::from_slice(&decoded).map_err(|_| deny())?;
-    if payload.subject != subject || payload.epoch != epoch || payload.view != view {
+    if payload.subject != subject
+        || payload.epoch != epoch
+        || payload.view != view
+        || payload.sort_key != expected_sort_key
+    {
         return Err(deny());
     }
     Ok(payload)
@@ -296,13 +309,17 @@ impl WeightedFairQueue {
         }
     }
 
+    pub fn lane_names(&self) -> BTreeSet<String> {
+        self.limits.keys().cloned().collect()
+    }
+
     pub fn admit(&self, lane: &str) -> Result<()> {
-        let key = if self.limits.contains_key(lane) {
-            lane
+        let (key, cap) = if let Some(&c) = self.limits.get(lane) {
+            (lane, c)
         } else {
-            "agent"
+            let min_cap = self.limits.values().copied().min().unwrap_or(1).max(1);
+            ("unknown", min_cap)
         };
-        let cap = *self.limits.get(key).unwrap_or(&1);
         let now = Instant::now();
         let mut guard = self.events.lock().expect("fair queue lock poisoned");
         let bucket = guard.entry(key.to_string()).or_default();
@@ -343,6 +360,12 @@ struct MetricsInner {
     sheds: BTreeMap<String, u64>,
 }
 
+fn escape_prom_label(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
 impl MetricsRegistry {
     pub fn record_request(&self, op: &str, outcome: &str) {
         let mut guard = self.inner.lock().expect("metrics lock poisoned");
@@ -373,7 +396,9 @@ impl MetricsRegistry {
         );
         for ((op, outcome), count) in &guard.requests {
             out.push_str(&format!(
-                "linchpin_requests_total{{op=\"{op}\",outcome=\"{outcome}\"}} {count}\n"
+                "linchpin_requests_total{{op=\"{}\",outcome=\"{}\"}} {count}\n",
+                escape_prom_label(op),
+                escape_prom_label(outcome),
             ));
         }
         out.push_str(
@@ -381,7 +406,10 @@ impl MetricsRegistry {
              # TYPE linchpin_429_total counter\n",
         );
         for (lane, count) in &guard.sheds {
-            out.push_str(&format!("linchpin_429_total{{lane=\"{lane}\"}} {count}\n"));
+            out.push_str(&format!(
+                "linchpin_429_total{{lane=\"{}\"}} {count}\n",
+                escape_prom_label(lane),
+            ));
         }
         out
     }
