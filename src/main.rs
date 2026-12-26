@@ -1,4 +1,4 @@
-//! Linchpin 0.4.0 CLI: single JSON document on stdout.
+//! Linchpin 0.4.1 CLI: single JSON document on stdout.
 //! Exit 0 success, 1 failure/I/O, 2 usage, 3 incomplete evidence or presubmit fallback.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -34,7 +34,7 @@ use std::sync::Arc;
 #[command(
     name = "linchpin",
     version,
-    about = "Cross-Repository Symbol, Build-Pin & Delivery Verification (0.4.0 Rust)"
+    about = "Cross-Repository Symbol, Build-Pin & Delivery Verification (0.4.1 Rust)"
 )]
 struct Cli {
     #[command(subcommand)]

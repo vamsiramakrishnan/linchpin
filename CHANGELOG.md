@@ -3,6 +3,12 @@
 All notable changes to `linchpin` are documented in this file.
 CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/receipt schemas are preserved across `0.3.0` → `0.4.0`.
 
+## [0.4.1] - 2026-12-26
+
+### Fixes & CI
+- Tracked the three unmodified immutable `examples/*/index.scip` fixture artifacts (`examples/pricing/index.scip`, `examples/pricing-next/index.scip`, `examples/shop/index.scip`, previously ignored by per-subdir `.gitignore` rules) so fresh-clone GitHub Actions `CI` runs pass all 369 tests.
+- Wired tracked `fuzz/seeds/<target>` directories (alongside writable `/tmp/fuzz-corpus/<target>` directories) into `.github/workflows/ci.yml` (`pr-fuzz`) and `.github/workflows/nightly.yml` (`long-fuzz`) so CI fuzzers start from curated seeds.
+
 ## [0.4.0] - 2026-12-26
 
 ### Security & Correctness
