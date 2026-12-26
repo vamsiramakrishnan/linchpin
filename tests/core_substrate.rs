@@ -27,25 +27,24 @@ fn setup_store() -> (TempDir, SQLiteStore) {
     (dir, store)
 }
 
+fn quote_reverse_request() -> QueryRequest<'static> {
+    QueryRequest {
+        view: "demo",
+        op: Operation::Reverse,
+        node: QUOTE,
+        to: None,
+        depth: 6,
+        limit: 500,
+        kinds: Some(&["references"]),
+    }
+}
+
 #[test]
-fn ingest_query_refs_and_diff_match_spec_fixtures() {
+fn query_reverse_references_returns_expected_files() {
     let (_dir, store) = setup_store();
     let scope = AuthorizedScope::unrestricted_local();
 
-    let res = query(
-        &store,
-        &QueryRequest {
-            view: "demo",
-            op: Operation::Reverse,
-            node: QUOTE,
-            to: None,
-            depth: 6,
-            limit: 500,
-            kinds: Some(&["references"]),
-        },
-        &scope,
-    )
-    .unwrap();
+    let res = query(&store, &quote_reverse_request(), &scope).unwrap();
     assert_eq!(res["coverage"], "indexed_scope");
     let srcs: BTreeSet<_> = res["edges"]
         .as_array()
@@ -60,6 +59,12 @@ fn ingest_query_refs_and_diff_match_spec_fixtures() {
             "file:demo/shop/preview.ts".to_string(),
         ])
     );
+}
+
+#[test]
+fn query_path_finds_dependency_to_advisory() {
+    let (_dir, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
 
     let path_res = query(
         &store,
@@ -79,6 +84,12 @@ fn ingest_query_refs_and_diff_match_spec_fixtures() {
         path_res["path"],
         json!([SHOP, PRICING, "advisory:OSV-TEST-1"])
     );
+}
+
+#[test]
+fn refs_returns_five_spans_and_excludes_decoy() {
+    let (_dir, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
 
     let refs = run_refs(
         &store,
@@ -101,6 +112,12 @@ fn ingest_query_refs_and_diff_match_spec_fixtures() {
         .unwrap()
         .iter()
         .all(|r| r["file"] != "decoy.ts"));
+}
+
+#[test]
+fn refs_returns_empty_without_gaps_for_unreferenced_symbol() {
+    let (_dir, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
 
     let zero = run_refs(
         &store,
@@ -119,6 +136,12 @@ fn ingest_query_refs_and_diff_match_spec_fixtures() {
     assert_eq!(zero["coverage"], "indexed_scope");
     assert_eq!(zero["results"].as_array().unwrap().len(), 0);
     assert!(zero["gaps"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn diff_reports_partial_coverage_impacted_repos_and_gaps() {
+    let (_dir, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
 
     let impact = diff(&store, "demo", "head", "demo/pricing", 6, 500, &scope).unwrap();
     assert_eq!(impact["coverage"], "partial");
@@ -131,6 +154,12 @@ fn ingest_query_refs_and_diff_match_spec_fixtures() {
         .collect();
     assert!(head_codes.contains("PIN_MISMATCH"));
     assert!(head_codes.contains("UNVERIFIED_BINDING"));
+}
+
+#[test]
+fn search_finds_pricing_quote_symbol() {
+    let (_dir, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
 
     let found = run_search(&store, "demo", "quote", Some("demo/pricing"), 20, &scope).unwrap();
     assert!(found["results"]
@@ -141,24 +170,21 @@ fn ingest_query_refs_and_diff_match_spec_fixtures() {
 }
 
 #[test]
-fn artifact_store_parity_and_readonly_sqlite_uri() {
-    let (dir, _store) = setup_store();
+fn artifact_store_query_matches_indexed_scope_without_durable_graph() {
     let scope = AuthorizedScope::unrestricted_local();
     let artifacts = ArtifactStore::open(&root().join("examples/demo.json")).unwrap();
-    let req = QueryRequest {
-        view: "demo",
-        op: Operation::Reverse,
-        node: QUOTE,
-        to: None,
-        depth: 6,
-        limit: 500,
-        kinds: Some(&["references"]),
-    };
+    let req = quote_reverse_request();
     let res = query(&artifacts, &req, &scope).unwrap();
     assert_eq!(res["coverage"], "indexed_scope");
     assert_eq!(res["edges"].as_array().unwrap().len(), 5);
     assert_eq!(res["execution"]["durable_graph"], false);
+}
 
+#[test]
+fn readonly_sqlite_uri_serves_reverse_reference_query() {
+    let (dir, _store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
+    let req = quote_reverse_request();
     let ro_uri = format!("file:{}?mode=ro", dir.path().join("test.sqlite").display());
     let ro = SQLiteStore::open(&ro_uri).unwrap();
     let ro_res = query(&ro, &req, &scope).unwrap();

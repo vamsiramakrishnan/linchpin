@@ -10,10 +10,15 @@ fn root() -> &'static Path {
 }
 
 #[test]
-fn parses_real_ts_and_go_scip_fixtures() {
+fn scip_documents_lists_pricing_index_ts() {
     let pricing_scip = root().join("examples/pricing/index.scip");
     let docs = documents(&pricing_scip).unwrap();
     assert_eq!(docs, vec!["index.ts"]);
+}
+
+#[test]
+fn parses_ts_pricing_scip_definitions_and_signatures() {
+    let pricing_scip = root().join("examples/pricing/index.scip");
     let p_batch = read_scip(&pricing_scip, "demo/pricing").unwrap();
     assert!(p_batch.gaps.is_empty(), "gaps: {:?}", p_batch.gaps);
     assert!(p_batch
@@ -23,7 +28,10 @@ fn parses_real_ts_and_go_scip_fixtures() {
     for edge in &p_batch.edges {
         validate_edge_signature(edge).unwrap();
     }
+}
 
+#[test]
+fn parses_ts_shop_scip_references_excluding_decoy() {
     let shop_scip = root().join("examples/shop/index.scip");
     let s_batch = read_scip(&shop_scip, "demo/shop").unwrap();
     assert!(s_batch.gaps.is_empty(), "gaps: {:?}", s_batch.gaps);
@@ -36,18 +44,25 @@ fn parses_real_ts_and_go_scip_fixtures() {
         .collect();
     assert_eq!(quote_refs.len(), 5);
     assert!(quote_refs.iter().all(|e| !e.src.ends_with("decoy.ts")));
+}
 
+#[test]
+fn parses_go_pricing_scip_without_gaps() {
     let go_pricing = read_scip(
         &root().join("examples/go/pricing/index.scip"),
         "example.org/pricing",
     )
     .unwrap();
+    assert!(go_pricing.gaps.is_empty(), "{:?}", go_pricing.gaps);
+}
+
+#[test]
+fn parses_go_shop_scip_without_gaps() {
     let go_shop = read_scip(
         &root().join("examples/go/shop/index.scip"),
         "example.org/shop",
     )
     .unwrap();
-    assert!(go_pricing.gaps.is_empty(), "{:?}", go_pricing.gaps);
     assert!(go_shop.gaps.is_empty(), "{:?}", go_shop.gaps);
 }
 
@@ -65,7 +80,7 @@ fn utf16_surrogate_and_crlf_conversion() {
 }
 
 #[test]
-fn parses_real_supply_and_bazel_fixtures() {
+fn parses_supply_fixtures_and_validates_edge_signatures() {
     let cfg = json!({
         "npm": "npm-tree.json",
         "sbom": ["demo.spdx.json", "demo.cdx.json"],
@@ -82,14 +97,20 @@ fn parses_real_supply_and_bazel_fixtures() {
     for edge in &batch.edges {
         validate_edge_signature(edge).unwrap();
     }
+}
 
+#[test]
+fn parses_bazel_build_xml_fixture() {
     let bazel = json!({
         "bazel": "bazel/build.xml",
         "workspace": "demo",
     });
     let b_batch = read_supply(&bazel, &root().join("examples/supply")).unwrap();
     assert!(b_batch.edges.iter().any(|e| e.kind == "build_depends_on"));
+}
 
+#[test]
+fn require_purl_rejects_unpinned_versions() {
     assert!(require_purl(Some("pkg:npm/foo@latest"), None).is_err());
     assert!(require_purl(Some("pkg:npm/foo@^1.0.0"), None).is_err());
     assert!(require_purl(Some("pkg:npm/foo"), None).is_err());

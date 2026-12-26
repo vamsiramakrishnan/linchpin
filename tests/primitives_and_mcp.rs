@@ -36,9 +36,67 @@ fn setup_store() -> (TempDir, std::path::PathBuf, Arc<SQLiteStore>) {
     (dir, db, store)
 }
 
+fn setup_dirty_workspace(dir: &Path) -> std::path::PathBuf {
+    let ws = dir.join("ws_pricing");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::copy(
+        root().join("examples/pricing-next/index.ts"),
+        ws.join("index.ts"),
+    )
+    .unwrap();
+    ws
+}
+
+struct McpClient {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    reader: BufReader<std::process::ChildStdout>,
+}
+
+impl McpClient {
+    fn spawn_readonly(db: &Path) -> Self {
+        let bin = env!("CARGO_BIN_EXE_linchpin");
+        let mut child = Command::new(bin)
+            .env("LINCHPIN_DB", format!("file:{}?mode=ro", db.display()))
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            reader,
+        }
+    }
+
+    fn rpc(&mut self, msg: Value) -> Value {
+        writeln!(self.stdin, "{msg}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        self.reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn init(&mut self) -> Value {
+        self.rpc(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+        }))
+    }
+
+    fn close(self) -> std::process::ExitStatus {
+        let mut child = self.child;
+        drop(self.stdin);
+        child.wait().unwrap()
+    }
+}
+
 #[test]
-fn capsule_overlay_wave_and_bisect_end_to_end() {
-    let (dir, _db, store) = setup_store();
+fn capsule_focus_by_symbol_name_returns_complete_verified_callers() {
+    let (_dir, _db, store) = setup_store();
     let scope = AuthorizedScope::unrestricted_local();
 
     let cap = capsule(
@@ -59,6 +117,12 @@ fn capsule_overlay_wave_and_bisect_end_to_end() {
     assert_eq!(cap["coverage"], "indexed_scope");
     assert_eq!(cap["verified_callers"].as_array().unwrap().len(), 5);
     assert_eq!(cap["capsule_sha256"].as_str().unwrap().len(), 64);
+}
+
+#[test]
+fn capsule_focus_by_file_cursor_resolves_symbol() {
+    let (_dir, _db, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
 
     let cap_cur = capsule(
         store.as_ref(),
@@ -75,6 +139,12 @@ fn capsule_overlay_wave_and_bisect_end_to_end() {
     )
     .unwrap();
     assert_eq!(cap_cur["symbol"], QUOTE);
+}
+
+#[test]
+fn capsule_truncates_callers_under_tight_token_budget() {
+    let (_dir, _db, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
 
     let tight = capsule(
         store.as_ref(),
@@ -92,7 +162,11 @@ fn capsule_overlay_wave_and_bisect_end_to_end() {
     .unwrap();
     assert_eq!(tight["truncated"], true);
     assert!(tight["verified_callers"].as_array().unwrap().len() < 5);
+}
 
+#[test]
+fn capsule_zero_oracle_hides_unauthorized_repo() {
+    let (_dir, _db, store) = setup_store();
     // Zero-oracle capsule hides demo/shop
     let scoped = AuthorizedScope::from_repos(std::collections::BTreeSet::from([
         "demo/pricing".to_string()
@@ -112,15 +186,14 @@ fn capsule_overlay_wave_and_bisect_end_to_end() {
     )
     .unwrap();
     assert!(!bob_cap.to_string().contains("demo/shop"));
+}
 
+#[test]
+fn overlay_detects_behavioral_delta_and_exposed_external_pins() {
+    let (dir, _db, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
     // Overlay against dirty workspace
-    let ws = dir.path().join("ws_pricing");
-    std::fs::create_dir_all(&ws).unwrap();
-    std::fs::copy(
-        root().join("examples/pricing-next/index.ts"),
-        ws.join("index.ts"),
-    )
-    .unwrap();
+    let ws = setup_dirty_workspace(dir.path());
     let ov = overlay(
         store.as_ref(),
         &OverlayOptions {
@@ -146,6 +219,13 @@ fn capsule_overlay_wave_and_bisect_end_to_end() {
         .unwrap()
         .iter()
         .any(|p| p["repo"] == "demo/shop"));
+}
+
+#[test]
+fn overlay_rejects_path_traversal_dirty_path() {
+    let (dir, _db, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
+    let ws = setup_dirty_workspace(dir.path());
     assert!(overlay(
         store.as_ref(),
         &OverlayOptions {
@@ -158,7 +238,12 @@ fn capsule_overlay_wave_and_bisect_end_to_end() {
         &scope,
     )
     .is_err());
+}
 
+#[test]
+fn wave_plan_on_complete_view_is_unblocked() {
+    let (_dir, _db, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
     // Wave plan
     let w = wave(
         store.as_ref(),
@@ -176,7 +261,12 @@ fn capsule_overlay_wave_and_bisect_end_to_end() {
     assert_eq!(w["requires_design_doc"], false);
     assert_eq!(w["waves"][1]["repo"], "demo/shop");
     assert_eq!(w["waves"][2]["blocked_by_gaps"], false);
+}
 
+#[test]
+fn wave_plan_on_partial_view_blocks_final_wave_on_gaps() {
+    let (_dir, _db, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
     let hw = wave(
         store.as_ref(),
         &WaveOptions {
@@ -193,7 +283,12 @@ fn capsule_overlay_wave_and_bisect_end_to_end() {
         hw["waves"][hw["waves"].as_array().unwrap().len() - 1]["blocked_by_gaps"],
         true
     );
+}
 
+#[test]
+fn bisect_identifies_suspect_repo_and_rollback_target() {
+    let (_dir, _db, store) = setup_store();
+    let scope = AuthorizedScope::unrestricted_local();
     // Bisect
     let bis = bisect(
         store.as_ref(),
@@ -234,11 +329,11 @@ async fn http_capsule_endpoint_works() {
 }
 
 #[test]
-fn real_binary_cli_and_warm_stdio_mcp_roundtrip() {
+fn cli_refs_exits_zero_with_five_spans_on_complete_view() {
     let (_dir, db, _store) = setup_store();
     let bin = env!("CARGO_BIN_EXE_linchpin");
 
-    // CLI refs exit 0 on complete demo, exit 3 on stale head
+    // CLI refs exit 0 on complete demo
     let out = Command::new(bin)
         .env("LINCHPIN_DB", &db)
         .args([
@@ -262,7 +357,14 @@ fn real_binary_cli_and_warm_stdio_mcp_roundtrip() {
     assert_eq!(out.status.code(), Some(0));
     let refs_val: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(refs_val["results"].as_array().unwrap().len(), 5);
+}
 
+#[test]
+fn cli_diff_exits_three_when_require_complete_hits_partial_view() {
+    let (_dir, db, _store) = setup_store();
+    let bin = env!("CARGO_BIN_EXE_linchpin");
+
+    // CLI diff exit 3 on stale head
     let out_diff = Command::new(bin)
         .env("LINCHPIN_DB", &db)
         .args([
@@ -276,33 +378,25 @@ fn real_binary_cli_and_warm_stdio_mcp_roundtrip() {
         .output()
         .unwrap();
     assert_eq!(out_diff.status.code(), Some(3));
+}
 
+#[test]
+fn mcp_initialize_reports_server_name() {
+    let (_dir, db, _store) = setup_store();
     // Warm stdio MCP subprocess against read-only SQLite URI
-    let mut child = Command::new(bin)
-        .env("LINCHPIN_DB", format!("file:{}?mode=ro", db.display()))
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
-
-    let mut rpc = |msg: Value| -> Value {
-        writeln!(stdin, "{msg}").unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
-    };
-
-    let init = rpc(json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
-    }));
+    let mut mcp = McpClient::spawn_readonly(&db);
+    let init = mcp.init();
     assert_eq!(init["result"]["serverInfo"]["name"], "linchpin");
+    let status = mcp.close();
+    assert!(status.success());
+}
 
-    let list = rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+#[test]
+fn mcp_tools_list_exposes_nine_readonly_non_destructive_tools() {
+    let (_dir, db, _store) = setup_store();
+    let mut mcp = McpClient::spawn_readonly(&db);
+    let _ = mcp.init();
+    let list = mcp.rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 9);
     assert!(tools
@@ -311,21 +405,35 @@ fn real_binary_cli_and_warm_stdio_mcp_roundtrip() {
     assert!(tools
         .iter()
         .all(|t| t["annotations"]["destructiveHint"] == false));
+    let status = mcp.close();
+    assert!(status.success());
+}
 
-    let call = rpc(json!({
+#[test]
+fn mcp_tools_call_linchpin_capsule_returns_structured_symbol() {
+    let (_dir, db, _store) = setup_store();
+    let mut mcp = McpClient::spawn_readonly(&db);
+    let _ = mcp.init();
+    let call = mcp.rpc(json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
         "params": {"name": "linchpin_capsule", "arguments": {"view": "demo", "focus": "demo/pricing/index.ts#quote"}}
     }));
     assert_eq!(call["result"]["isError"], false);
     assert_eq!(call["result"]["structuredContent"]["symbol"], QUOTE);
+    let status = mcp.close();
+    assert!(status.success());
+}
 
-    let err_call = rpc(json!({
+#[test]
+fn mcp_tools_call_missing_view_returns_error_flag() {
+    let (_dir, db, _store) = setup_store();
+    let mut mcp = McpClient::spawn_readonly(&db);
+    let _ = mcp.init();
+    let err_call = mcp.rpc(json!({
         "jsonrpc": "2.0", "id": 4, "method": "tools/call",
         "params": {"name": "view", "arguments": {"name": "does-not-exist"}}
     }));
     assert_eq!(err_call["result"]["isError"], true);
-
-    drop(stdin);
-    let status = child.wait().unwrap();
+    let status = mcp.close();
     assert!(status.success());
 }

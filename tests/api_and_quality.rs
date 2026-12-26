@@ -10,7 +10,7 @@ use linchpin::ratchet;
 use linchpin::store::SQLiteStore;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -36,20 +36,7 @@ fn setup_store() -> (TempDir, Arc<SQLiteStore>) {
     (dir, store)
 }
 
-async fn send_json(
-    app: &axum::Router,
-    req: Request<Body>,
-) -> (StatusCode, Value, axum::http::HeaderMap) {
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (status, val, headers)
-}
-
-#[test]
-fn checks_presubmit_and_ratchet_invariants() {
+fn setup_quality_fixtures() -> (TempDir, PathBuf, PathBuf, PathBuf) {
     let dir = TempDir::new().unwrap();
     let runs = dir.path().join("runs");
 
@@ -80,84 +67,22 @@ fallback = ["ok"]
 "#,
     )
     .unwrap();
+    (dir, runs, plan_path, policy_path)
+}
 
-    let (sha, specs) = load_plan(&plan_path, &["ok".to_string(), "slow".to_string()]).unwrap();
-    let res = run_selected_in(&["ok".to_string()], &sha, &specs, false, &runs).unwrap();
-    assert_eq!(res["status"], "pass");
-    let run_id = res["run_id"].as_str().unwrap();
-    let fetched = read_results_in(run_id, &["ok".to_string()], &runs).unwrap();
-    let tail = fetched["checks"][0]["tail"].as_str().unwrap();
-    assert!(tail.contains("hello"));
-    assert!(tail.contains("[REDACTED]"));
-    assert!(!tail.contains("abc123"));
-
-    let timed = run_selected_in(&["slow".to_string()], &sha, &specs, false, &runs).unwrap();
-    assert_eq!(timed["status"], "fail");
-    assert_eq!(timed["checks"][0]["status"], "timeout");
-
-    // Two-axis presubmit: all checks pass, yet PIN_MISMATCH forces fallback_reasons non-empty!
-    let (_sdir, store) = setup_store();
-    let scope = linchpin::auth::AuthorizedScope::unrestricted_local();
-    let pre = run_presubmit_in(
-        store.as_ref(),
-        &PresubmitRequest {
-            base: "demo",
-            head: "head",
-            repo: "demo/pricing",
-            policy_path: &policy_path,
-            plan_path: &plan_path,
-            execute: true,
-        },
-        &scope,
-        &runs,
-    )
-    .unwrap();
-    assert_eq!(pre["run"]["status"], "pass");
-    assert_eq!(pre["coverage"], "partial");
-    assert!(pre["fallback_reasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r == "incomplete"));
-
-    // Multiset ratchet rejects trading one violation for a new one
+fn setup_ratchet_base() -> (TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
     let base_file = dir.path().join("base.json");
     std::fs::write(
         &base_file,
         json!([["dependency-cruiser", "no-ui-in-core", "a.ts", "b.ts"]]).to_string(),
     )
     .unwrap();
-    let swapped = json!({
-        "modules": [{"dependencies": []}],
-        "summary": {
-            "totalCruised": 1,
-            "error": 0,
-            "environment": {"issues": []},
-            "violations": [{"rule": {"name": "no-ui-in-core"}, "from": "c.ts", "to": "d.ts"}]
-        }
-    });
-    assert!(ratchet::check("dependency-cruiser", &swapped, &base_file, None).is_err());
-
-    let unchanged = json!({
-        "modules": [{"dependencies": []}],
-        "summary": {
-            "totalCruised": 1,
-            "error": 0,
-            "environment": {"issues": []},
-            "violations": [{"rule": {"name": "no-ui-in-core"}, "from": "a.ts", "to": "b.ts"}]
-        }
-    });
-    assert_eq!(
-        ratchet::check("dependency-cruiser", &unchanged, &base_file, None)
-            .unwrap()
-            .len(),
-        1
-    );
+    (dir, base_file)
 }
 
-#[tokio::test]
-async fn fleet_http_api_auth_cursors_409_429_and_metrics() {
-    let (_dir, store) = setup_store();
+fn setup_fleet_app() -> (TempDir, Arc<GrantPolicy>, axum::Router) {
+    let (dir, store) = setup_store();
     let policy = Arc::new(
         GrantPolicy::new(
             "ep-1",
@@ -194,7 +119,123 @@ async fn fleet_http_api_auth_cursors_409_429_and_metrics() {
         fair_queue: Some(fq),
         metrics,
     });
+    (dir, policy, app)
+}
 
+fn agent_view_request() -> Request<Body> {
+    Request::builder()
+        .uri("/v1/views/demo")
+        .header(header::HOST, "127.0.0.1")
+        .header("x-linchpin-user", "alice")
+        .header("x-linchpin-workload", "ide")
+        .header("x-linchpin-lane", "agent")
+        .body(Body::empty())
+        .unwrap()
+}
+
+async fn send_json(
+    app: &axum::Router,
+    req: Request<Body>,
+) -> (StatusCode, Value, axum::http::HeaderMap) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, val, headers)
+}
+
+#[test]
+fn checks_run_and_read_redacts_secrets() {
+    let (_dir, runs, plan_path, _policy_path) = setup_quality_fixtures();
+    let (sha, specs) = load_plan(&plan_path, &["ok".to_string(), "slow".to_string()]).unwrap();
+    let res = run_selected_in(&["ok".to_string()], &sha, &specs, false, &runs).unwrap();
+    assert_eq!(res["status"], "pass");
+    let run_id = res["run_id"].as_str().unwrap();
+    let fetched = read_results_in(run_id, &["ok".to_string()], &runs).unwrap();
+    let tail = fetched["checks"][0]["tail"].as_str().unwrap();
+    assert!(tail.contains("hello"));
+    assert!(tail.contains("[REDACTED]"));
+    assert!(!tail.contains("abc123"));
+}
+
+#[test]
+fn checks_timeout_fails_with_timeout_status() {
+    let (_dir, runs, plan_path, _policy_path) = setup_quality_fixtures();
+    let (sha, specs) = load_plan(&plan_path, &["ok".to_string(), "slow".to_string()]).unwrap();
+    let timed = run_selected_in(&["slow".to_string()], &sha, &specs, false, &runs).unwrap();
+    assert_eq!(timed["status"], "fail");
+    assert_eq!(timed["checks"][0]["status"], "timeout");
+}
+
+#[test]
+fn presubmit_forces_incomplete_fallback_when_checks_pass_on_partial_coverage() {
+    let (_dir, runs, plan_path, policy_path) = setup_quality_fixtures();
+    // Two-axis presubmit: all checks pass, yet PIN_MISMATCH forces fallback_reasons non-empty!
+    let (_sdir, store) = setup_store();
+    let scope = linchpin::auth::AuthorizedScope::unrestricted_local();
+    let pre = run_presubmit_in(
+        store.as_ref(),
+        &PresubmitRequest {
+            base: "demo",
+            head: "head",
+            repo: "demo/pricing",
+            policy_path: &policy_path,
+            plan_path: &plan_path,
+            execute: true,
+        },
+        &scope,
+        &runs,
+    )
+    .unwrap();
+    assert_eq!(pre["run"]["status"], "pass");
+    assert_eq!(pre["coverage"], "partial");
+    assert!(pre["fallback_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "incomplete"));
+}
+
+#[test]
+fn ratchet_rejects_swapped_violation() {
+    // Multiset ratchet rejects trading one violation for a new one
+    let (_dir, base_file) = setup_ratchet_base();
+    let swapped = json!({
+        "modules": [{"dependencies": []}],
+        "summary": {
+            "totalCruised": 1,
+            "error": 0,
+            "environment": {"issues": []},
+            "violations": [{"rule": {"name": "no-ui-in-core"}, "from": "c.ts", "to": "d.ts"}]
+        }
+    });
+    assert!(ratchet::check("dependency-cruiser", &swapped, &base_file, None).is_err());
+}
+
+#[test]
+fn ratchet_allows_unchanged_violation() {
+    let (_dir, base_file) = setup_ratchet_base();
+    let unchanged = json!({
+        "modules": [{"dependencies": []}],
+        "summary": {
+            "totalCruised": 1,
+            "error": 0,
+            "environment": {"issues": []},
+            "violations": [{"rule": {"name": "no-ui-in-core"}, "from": "a.ts", "to": "b.ts"}]
+        }
+    });
+    assert_eq!(
+        ratchet::check("dependency-cruiser", &unchanged, &base_file, None)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn fleet_api_healthz_returns_ok() {
+    let (_dir, _policy, app) = setup_fleet_app();
     // healthz open
     let (st, _, _) = send_json(
         &app,
@@ -206,7 +247,11 @@ async fn fleet_http_api_auth_cursors_409_429_and_metrics() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+}
 
+#[tokio::test]
+async fn fleet_api_rejects_invalid_host_header() {
+    let (_dir, _policy, app) = setup_fleet_app();
     // Host header validation
     let (st, _, _) = send_json(
         &app,
@@ -218,7 +263,11 @@ async fn fleet_http_api_auth_cursors_409_429_and_metrics() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
 
+#[tokio::test]
+async fn fleet_api_rejects_missing_auth_headers_with_403() {
+    let (_dir, _policy, app) = setup_fleet_app();
     // Missing auth headers -> 403
     let (st, _, _) = send_json(
         &app,
@@ -230,7 +279,11 @@ async fn fleet_http_api_auth_cursors_409_429_and_metrics() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+}
 
+#[tokio::test]
+async fn fleet_api_view_filters_out_unauthorized_repo() {
+    let (_dir, _policy, app) = setup_fleet_app();
     // Bob sees only demo/pricing in view
     let (st, body, _) = send_json(
         &app,
@@ -245,7 +298,11 @@ async fn fleet_http_api_auth_cursors_409_429_and_metrics() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(!body.to_string().contains("demo/shop"));
+}
 
+#[tokio::test]
+async fn fleet_api_strict_refs_on_complete_view_returns_ok() {
+    let (_dir, _policy, app) = setup_fleet_app();
     // Strict refs on demo succeeds (200, 5 spans)
     let (st, body, _) = send_json(
         &app,
@@ -268,7 +325,11 @@ async fn fleet_http_api_auth_cursors_409_429_and_metrics() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body["results"].as_array().unwrap().len(), 5);
+}
 
+#[tokio::test]
+async fn fleet_api_strict_refs_on_partial_view_returns_409() {
+    let (_dir, _policy, app) = setup_fleet_app();
     // Strict refs on head returns 409 Conflict with partial gaps
     let (st, body, _) = send_json(
         &app,
@@ -291,7 +352,11 @@ async fn fleet_http_api_auth_cursors_409_429_and_metrics() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(body["coverage"], "partial");
+}
 
+#[tokio::test]
+async fn fleet_api_paginated_query_rejects_cursor_after_epoch_rotation() {
+    let (_dir, policy, app) = setup_fleet_app();
     // Paginated query + mid-pagination epoch rotation -> 403
     let (st, p1, _) = send_json(
         &app,
@@ -337,29 +402,30 @@ async fn fleet_http_api_auth_cursors_409_429_and_metrics() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+}
 
+#[tokio::test]
+async fn fleet_api_agent_lane_rate_limits_with_429_and_retry_after() {
+    let (_dir, _policy, app) = setup_fleet_app();
     // Agent lane burst -> 429 + Retry-After
     for expected in [
         StatusCode::OK,
         StatusCode::OK,
         StatusCode::TOO_MANY_REQUESTS,
     ] {
-        let (st, _, hdrs) = send_json(
-            &app,
-            Request::builder()
-                .uri("/v1/views/demo")
-                .header(header::HOST, "127.0.0.1")
-                .header("x-linchpin-user", "alice")
-                .header("x-linchpin-workload", "ide")
-                .header("x-linchpin-lane", "agent")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (st, _, hdrs) = send_json(&app, agent_view_request()).await;
         assert_eq!(st, expected);
         if expected == StatusCode::TOO_MANY_REQUESTS {
             assert!(hdrs.contains_key(header::RETRY_AFTER));
         }
+    }
+}
+
+#[tokio::test]
+async fn fleet_api_metrics_exposes_request_and_429_counters() {
+    let (_dir, _policy, app) = setup_fleet_app();
+    for _ in 0..3 {
+        let _ = send_json(&app, agent_view_request()).await;
     }
 
     // Prometheus metrics
