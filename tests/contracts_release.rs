@@ -1717,3 +1717,109 @@ fn compute_candidate_digest_matches_exact_repo_first_commit_and_ignores_unrelate
     // Invalid repo identifier fails closed.
     assert!(compute_candidate_digest(&store, "v1", "../escape", POLICY_SHA, PLAN_SHA).is_err());
 }
+
+#[test]
+fn verify_pr_and_replay_fail_closed_when_repo_outside_authorized_scope() {
+    let fixture = setup_replay_fixture("print('ok')", false);
+    let nobody = AuthorizedScope::from_repos(std::collections::BTreeSet::new());
+    let empty_receipts = fixture.dir.path().join("nobody-receipts");
+    std::fs::create_dir_all(&empty_receipts).unwrap();
+
+    let vp_res = verify_pr(
+        fixture.store.as_ref(),
+        &VerifyPrOptions {
+            base: "demo",
+            head: "demo_complete",
+            repo: "demo/pricing",
+            policy_path: &fixture.policy,
+            plan_path: &fixture.plan,
+            execute: false,
+            oracle_result: None,
+            fresh_reviewers: None,
+            receipts_dir: Some(&empty_receipts),
+            secret: Some(RELEASE_SECRET),
+            allow_unsigned: false,
+        },
+        &nobody,
+    );
+    assert!(
+        matches!(vp_res, Err(LinchpinError::Forbidden(_))),
+        "expected Forbidden from verify_pr for out-of-scope repo, got {vp_res:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&empty_receipts).unwrap().count(),
+        0,
+        "out-of-scope verify_pr must not write receipts"
+    );
+
+    let receipt_id = fixture.env["receipt_id"].as_str().unwrap();
+    let rp_res = replay(
+        fixture.store.as_ref(),
+        &ReplayOptions {
+            receipt_id,
+            receipts_dir: Some(&fixture.receipts),
+            workspace_root: Some(fixture.dir.path()),
+            policy_override: Some(&fixture.policy),
+            plan_override: Some(&fixture.plan),
+            execute: false,
+            allow_unsigned: false,
+            secret: Some(RELEASE_SECRET),
+        },
+        &nobody,
+    );
+    assert!(
+        matches!(rp_res, Err(LinchpinError::Forbidden(_))),
+        "expected Forbidden from replay for out-of-scope repo, got {rp_res:?}"
+    );
+
+    // Real CLI verify-pr with LINCHPIN_AUTH_POLICY and user=nobody must exit 1 without leaking commit SHA.
+    let (dir, db, _store) = setup_store();
+    let (receipts, policy, plan) = write_configs(dir.path(), "print('ok')");
+    let auth_policy = dir.path().join("auth-policy.json");
+    std::fs::write(
+        &auth_policy,
+        json!({
+            "epoch": "ep-1",
+            "hmac_secret": "rel-auth-secret",
+            "users": { "nobody": [] },
+            "workloads": { "ide": ["demo/pricing"] }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = cli_cmd(&db, dir.path())
+        .env("LINCHPIN_AUTH_POLICY", &auth_policy)
+        .env("LINCHPIN_USER", "nobody")
+        .env("LINCHPIN_WORKLOAD", "ide")
+        .env("LINCHPIN_HMAC_KEY", "test-hmac-key")
+        .args([
+            "verify-pr",
+            "demo",
+            "demo_complete",
+            "demo/pricing",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--plan",
+            plan.to_str().unwrap(),
+            "--receipts-dir",
+            receipts.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !combined.contains("89ab61f4ee611432ab2762797dd8dc69f05f2858"),
+        "CLI verify-pr leaked commit SHA to nobody: {combined}"
+    );
+}

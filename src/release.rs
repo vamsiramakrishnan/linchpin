@@ -2,6 +2,7 @@
 //! cryptographic rollout digest continuity gate (B8).
 
 use crate::auth::AuthorizedScope;
+use crate::engine::filter_view_for_scope;
 use crate::model::{
     canonical, digest, env_get, repo_id, sha256_hex, ConfinedDir, LinchpinError, Result,
 };
@@ -304,15 +305,21 @@ pub fn verify_signature(envelope: &Value, secret: Option<&[u8]>) -> bool {
     verify_signature_checked(envelope, secret, false).unwrap_or(false)
 }
 
-pub fn compute_candidate_digest(
+fn compute_candidate_digest_scoped(
     store: &dyn Store,
     head_view: &str,
     repo: &str,
     policy_sha256: &str,
     plan_sha256: &str,
+    scope: &AuthorizedScope,
 ) -> Result<(String, Option<String>)> {
+    if !scope.allows_repo(repo) {
+        return Err(LinchpinError::Forbidden(format!(
+            "repository {repo:?} outside caller authorization scope"
+        )));
+    }
     let rid = repo_id(repo)?;
-    let manifest = store.view(head_view)?;
+    let manifest = filter_view_for_scope(store.view(head_view)?, scope);
     let mut targets = Vec::new();
     let mut head_commit = None;
     for t in manifest
@@ -351,6 +358,23 @@ pub fn compute_candidate_digest(
     Ok((d, head_commit))
 }
 
+pub fn compute_candidate_digest(
+    store: &dyn Store,
+    head_view: &str,
+    repo: &str,
+    policy_sha256: &str,
+    plan_sha256: &str,
+) -> Result<(String, Option<String>)> {
+    compute_candidate_digest_scoped(
+        store,
+        head_view,
+        repo,
+        policy_sha256,
+        plan_sha256,
+        &AuthorizedScope::unrestricted_local(),
+    )
+}
+
 fn validate_receipt_id(receipt_id: &str) -> Result<()> {
     if !RECEIPT_ID_RE.is_match(receipt_id) {
         return Err(LinchpinError::Usage(format!(
@@ -380,6 +404,12 @@ pub fn verify_pr(
     scope: &AuthorizedScope,
 ) -> Result<Value> {
     let key = require_key(opts.secret, opts.allow_unsigned)?;
+    if !scope.allows_repo(opts.repo) {
+        return Err(LinchpinError::Forbidden(format!(
+            "repository {:?} outside caller authorization scope",
+            opts.repo
+        )));
+    }
     let pre = run_presubmit(
         store,
         &PresubmitRequest {
@@ -395,7 +425,7 @@ pub fn verify_pr(
     let policy_sha = pre["policy_sha256"].as_str().unwrap_or("");
     let plan_sha = pre["plan_sha256"].as_str().unwrap_or("");
     let (candidate_digest, head_commit) =
-        compute_candidate_digest(store, opts.head, opts.repo, policy_sha, plan_sha)?;
+        compute_candidate_digest_scoped(store, opts.head, opts.repo, policy_sha, plan_sha, scope)?;
     let exec_status =
         ExecutionAxisStatus::from_run_status(pre.pointer("/run/status").and_then(Value::as_str));
     let coverage = pre["coverage"].as_str().unwrap_or("partial");
@@ -554,6 +584,12 @@ pub fn replay(
             "receipt_id inside envelope does not match requested receipt",
         ));
     }
+    if !scope.allows_repo(&recorded.repo) {
+        return Err(LinchpinError::Forbidden(format!(
+            "repository {:?} outside caller authorization scope",
+            recorded.repo
+        )));
+    }
     let (rec_run, rec_cov, rec_fb) = validate_axes_consistency(&recorded)?;
     let cwd = std::env::current_dir()?;
     let root_dir = ConfinedDir::open(opts.workspace_root.unwrap_or(&cwd))?;
@@ -568,12 +604,13 @@ pub fn replay(
     };
     let (policy_sha, plan_sha) = (sha256_hex(&policy_raw), sha256_hex(&plan_raw));
     if opts.execute && (policy_sha != recorded.policy_sha256 || plan_sha != recorded.plan_sha256) {
-        let (replayed_digest, _) = compute_candidate_digest(
+        let (replayed_digest, _) = compute_candidate_digest_scoped(
             store,
             &recorded.head,
             &recorded.repo,
             &policy_sha,
             &plan_sha,
+            scope,
         )?;
         return Ok(json!({
             "receipt_id": opts.receipt_id,
@@ -594,12 +631,13 @@ pub fn replay(
         opts.execute,
         scope,
     )?;
-    let (replayed_digest, _) = compute_candidate_digest(
+    let (replayed_digest, _) = compute_candidate_digest_scoped(
         store,
         &recorded.head,
         &recorded.repo,
         replayed_pre["policy_sha256"].as_str().unwrap_or(""),
         replayed_pre["plan_sha256"].as_str().unwrap_or(""),
+        scope,
     )?;
     let (rep_cov, rep_fb) = (
         replayed_pre.get("coverage"),
