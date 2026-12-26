@@ -24,13 +24,32 @@ use tempfile::NamedTempFile;
 
 type HmacSha256 = Hmac<Sha256>;
 
+#[expect(
+    clippy::expect_used,
+    reason = "compile-time constant regex literal verified by tests"
+)]
 static RECEIPT_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^rcpt_[a-zA-Z0-9_-]+$").unwrap());
-static DIGEST_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^sha256:[0-9a-f]{64}$").unwrap());
-static REV_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}([0-9a-f]{24})?$").unwrap());
-static IMAGE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[^@\s]+@sha256:[0-9a-f]{64}$").unwrap());
+    LazyLock::new(|| Regex::new(r"^rcpt_[a-zA-Z0-9_-]+$").expect("valid static regex literal"));
+#[expect(
+    clippy::expect_used,
+    reason = "compile-time constant regex literal verified by tests"
+)]
+static DIGEST_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^sha256:[0-9a-f]{64}$").expect("valid static regex literal"));
+#[expect(
+    clippy::expect_used,
+    reason = "compile-time constant regex literal verified by tests"
+)]
+static REV_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[0-9a-f]{40}([0-9a-f]{24})?$").expect("valid static regex literal")
+});
+#[expect(
+    clippy::expect_used,
+    reason = "compile-time constant regex literal verified by tests"
+)]
+static IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[^@\s]+@sha256:[0-9a-f]{64}$").expect("valid static regex literal")
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -233,6 +252,10 @@ fn sign_canonical(envelope: &Value, key: Option<&[u8]>) -> (SignatureAlg, String
     map.remove("signature_sha256");
     let canon = canonical(&Value::Object(map));
     if let Some(k) = key {
+        #[expect(
+            clippy::expect_used,
+            reason = "RFC 2104 HMAC-SHA256 accepts any key length; KeyInit::new_from_slice is infallible for Hmac<Sha256>"
+        )]
         let mut mac = HmacSha256::new_from_slice(k).expect("HMAC accepts any key length");
         mac.update(canon.as_bytes());
         (
@@ -851,4 +874,18 @@ pub fn verify_argo_rollout(app: &Value, opts: &ArgoRolloutOptions<'_>) -> Result
         out["promotion"] = promo;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_regexes_compile_and_match() {
+        assert!(RECEIPT_ID_RE.is_match("rcpt_20261226_abc1234_deadbeef"));
+        let zeros = "0".repeat(64);
+        assert!(DIGEST_RE.is_match(&format!("sha256:{zeros}")));
+        assert!(REV_RE.is_match(&"a".repeat(40)));
+        assert!(IMAGE_RE.is_match(&format!("ghcr.io/demo/app@sha256:{zeros}")));
+    }
 }

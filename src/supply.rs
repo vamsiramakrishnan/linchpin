@@ -261,7 +261,12 @@ fn parse_sbom(doc: &Value, proof: &Value, out: &mut Batch) -> Result<BTreeSet<(S
                 .filter(|r| jstr(r, "referenceType") == Some("purl"))
                 .filter_map(|r| jstr(r, "referenceLocator"))
                 .collect();
-            let chosen = (purls.len() == 1).then(|| purls.into_iter().next().unwrap().to_string());
+            let chosen = {
+                let mut it = purls.into_iter();
+                it.next()
+                    .filter(|_| it.next().is_none())
+                    .map(str::to_string)
+            };
             pkgs.push((jstr(pkg, "SPDXID").map(String::from), chosen, None));
         }
         for rel in json_arr(doc, "relationships") {

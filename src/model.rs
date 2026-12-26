@@ -255,9 +255,19 @@ pub fn env_get(suffix: &str) -> Option<String> {
         .or_else(|| env::var(format!("DEPWALK_{suffix}")).ok())
 }
 
+/// Fallible RFC 8785 JSON Canonicalization Scheme (`serde_jcs`).
+pub fn try_canonical<T: Serialize + ?Sized>(value: &T) -> Result<String> {
+    serde_jcs::to_string(value)
+        .map_err(|e| LinchpinError::Usage(format!("canonical JSON serialization failed: {e}")))
+}
+
 /// RFC 8785 JSON Canonicalization Scheme (`serde_jcs`).
+#[expect(
+    clippy::expect_used,
+    reason = "only called on serde_json::Value and finite-field structs where RFC 8785 JCS serialization is infallible; callers with untrusted floats should use try_canonical"
+)]
 pub fn canonical<T: Serialize + ?Sized>(value: &T) -> String {
-    serde_jcs::to_string(value).expect("RFC 8785 canonical JSON serialization succeeds")
+    try_canonical(value).expect("RFC 8785 canonical JSON serialization succeeds")
 }
 
 /// Lowercase SHA-256 hex digest over `canonical(value)`.
@@ -532,5 +542,13 @@ mod tests {
             EpistemicCoverage::from_state(true, true),
             EpistemicCoverage::Partial
         );
+    }
+
+    #[test]
+    fn try_canonical_rejects_non_finite_floats() {
+        assert!(try_canonical(&f64::NAN).is_err());
+        assert!(try_canonical(&f64::INFINITY).is_err());
+        assert!(try_canonical(&f64::NEG_INFINITY).is_err());
+        assert_eq!(try_canonical(&42).unwrap(), "42");
     }
 }

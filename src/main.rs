@@ -1,5 +1,7 @@
 //! Linchpin 0.3.0 CLI: single JSON document on stdout.
 //! Exit 0 success, 1 failure/I/O, 2 usage, 3 incomplete evidence or presubmit fallback.
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use clap::{Parser, Subcommand};
 use linchpin::api::{create_router, AppState};
@@ -723,7 +725,11 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
                 },
             )?
         }
-        Commands::Serve { .. } | Commands::Mcp { .. } => unreachable!("handled directly"),
+        Commands::Serve { .. } | Commands::Mcp { .. } => {
+            return Err(LinchpinError::Usage(
+                "serve and mcp commands are dispatched directly".to_string(),
+            ));
+        }
     };
     let code = exit_status(&value, strict, kind);
     Ok((value, code))

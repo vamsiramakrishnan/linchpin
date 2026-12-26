@@ -684,13 +684,13 @@ fn join_pair(
                 wire.clone(),
             );
             if let Some(choices) = index.get(&key) {
-                if choices.len() == 1 {
-                    let cid = choices.iter().next().unwrap().clone();
+                let mut it = choices.iter();
+                if let (Some(cid), None) = (it.next(), it.next()) {
                     proof["contract"] = json!(cid);
                     batch.edges.push(Edge::new(
                         consumer.service.clone(),
                         "observed_use",
-                        cid,
+                        cid.clone(),
                         proof.clone(),
                     ));
                 } else {

@@ -248,6 +248,10 @@ pub fn sign_cursor(
         offset,
     };
     let encoded = URL_SAFE_NO_PAD.encode(canonical(&payload).as_bytes());
+    #[expect(
+        clippy::expect_used,
+        reason = "RFC 2104 HMAC-SHA256 accepts any key length; KeyInit::new_from_slice is infallible for Hmac<Sha256>"
+    )]
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(encoded.as_bytes());
     let sig = hex::encode(mac.finalize().into_bytes());
@@ -271,7 +275,7 @@ pub fn verify_cursor(
         return Err(deny());
     }
     let sig_bytes = hex::decode(sig_hex).map_err(|_| deny())?;
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| deny())?;
     mac.update(encoded.as_bytes());
     mac.verify_slice(&sig_bytes).map_err(|_| deny())?;
     let decoded = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| deny())?;
@@ -320,6 +324,10 @@ impl WeightedFairQueue {
         Ok(Self { limiters, window })
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time constant non-zero fleet quotas (human=60, agent=225, ci=15, window=1s)"
+    )]
     pub fn default_fleet() -> Self {
         Self::new(
             BTreeMap::from([
@@ -423,5 +431,19 @@ impl MetricsRegistry {
         let mut out = String::new();
         let _ = encode(&mut out, &self.registry);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_fleet_quotas_initialize() {
+        let fq = WeightedFairQueue::default_fleet();
+        assert_eq!(
+            fq.lane_names(),
+            BTreeSet::from(["agent".to_string(), "ci".to_string(), "human".to_string()])
+        );
     }
 }

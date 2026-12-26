@@ -504,11 +504,12 @@ impl<'a> Investigation<'a> {
         }
         for sym in unseen {
             let targets = choices.remove(&sym).unwrap_or_default();
-            if targets.len() == 1 {
-                let val = targets.into_values().next().unwrap();
+            let count = targets.len();
+            let mut vals = targets.into_values();
+            if let (Some(val), None) = (vals.next(), vals.next()) {
                 self.definitions.insert(sym, Some(val));
             } else {
-                let code = if targets.is_empty() {
+                let code = if count == 0 {
                     "UNINDEXED_SYMBOL"
                 } else {
                     "AMBIGUOUS_DEFINITION"
@@ -516,7 +517,7 @@ impl<'a> Investigation<'a> {
                 self.gaps.insert(Gap::new(
                     code,
                     sym.clone(),
-                    format!("{} definitions in selected targets", targets.len()),
+                    format!("{count} definitions in selected targets"),
                 ));
                 self.definitions.insert(sym, None);
             }
@@ -830,7 +831,7 @@ impl<'a> Investigation<'a> {
         if let Some(dest) = opts.to {
             if found.contains_key(dest) {
                 let mut rev = vec![dest.to_string()];
-                while let Some(Some(parent)) = found.get(rev.last().unwrap()) {
+                while let Some(Some(parent)) = rev.last().and_then(|n| found.get(n)) {
                     rev.push(parent.clone());
                 }
                 rev.reverse();

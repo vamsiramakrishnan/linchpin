@@ -24,11 +24,26 @@ use std::sync::LazyLock;
 
 const DEFAULT_INCLUDE: &[&str] = &["callers", "pins", "design_invariants", "tests", "gaps"];
 
-static CURSOR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.+):(\d+):(\d+)$").unwrap());
-static SCIP_PARAM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([A-Za-z_$][\w$]*)\(\)\.\(([^)]+)\)$").unwrap());
-static SCIP_FN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([A-Za-z_$][\w$]*)\(\)\.$").unwrap());
+#[expect(
+    clippy::expect_used,
+    reason = "compile-time constant regex literal verified by tests"
+)]
+static CURSOR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(.+):(\d+):(\d+)$").expect("valid static regex literal"));
+#[expect(
+    clippy::expect_used,
+    reason = "compile-time constant regex literal verified by tests"
+)]
+static SCIP_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([A-Za-z_$][\w$]*)\(\)\.\(([^)]+)\)$").expect("valid static regex literal")
+});
+#[expect(
+    clippy::expect_used,
+    reason = "compile-time constant regex literal verified by tests"
+)]
+static SCIP_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([A-Za-z_$][\w$]*)\(\)\.$").expect("valid static regex literal")
+});
 
 fn indexed_batches(work: &Investigation<'_>, repo: &str) -> Result<Vec<String>> {
     Ok(work
@@ -430,12 +445,13 @@ fn infer_overlay_repo(work: &Investigation<'_>, rel_paths: &[String]) -> Result<
             cands.insert(repo.to_string());
         }
     }
-    if cands.len() != 1 {
-        return Err(LinchpinError::Usage(format!(
-            "cannot uniquely infer repo for {rel_paths:?}; found {cands:?}"
-        )));
+    let mut it = cands.iter().cloned();
+    if let (Some(only), None) = (it.next(), it.next()) {
+        return Ok(only);
     }
-    Ok(cands.into_iter().next().unwrap())
+    Err(LinchpinError::Usage(format!(
+        "cannot uniquely infer repo for {rel_paths:?}; found {cands:?}"
+    )))
 }
 
 fn git_head_text(workspace_root: &Path, rel: &str) -> Option<String> {
@@ -950,8 +966,8 @@ fn collect_runtime_repos(
         let g = work
             .gaps
             .iter()
-            .map(|x| serde_json::to_value(x).unwrap())
-            .collect();
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         return Ok((BTreeMap::new(), Vec::new(), g, work.truncated));
     }
     let opts = WalkOptions {
@@ -1142,4 +1158,16 @@ pub fn bisect(
         "coverage": coverage,
         "gaps": all_gaps,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_regexes_compile_and_match() {
+        assert!(CURSOR_RE.is_match("src/lib.rs:10:4"));
+        assert!(SCIP_PARAM_RE.is_match("price().(amount)"));
+        assert!(SCIP_FN_RE.is_match("price()."));
+    }
 }

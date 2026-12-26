@@ -206,8 +206,11 @@ pub fn resolve_refs(
             anchors.push((bid, edge));
         }
     }
-    if symbols.len() != 1 {
-        let code = if symbols.is_empty() {
+    let sym_len = symbols.len();
+    let mut sym_it = symbols.into_iter();
+    let symbol_opt = sym_it.next().filter(|_| sym_it.next().is_none());
+    let Some(symbol) = symbol_opt else {
+        let code = if sym_len == 0 {
             "NO_INDEXED_OCCURRENCE"
         } else {
             "AMBIGUOUS_OCCURRENCE"
@@ -215,15 +218,14 @@ pub fn resolve_refs(
         work.gaps.insert(Gap::new(
             code,
             node,
-            format!("{} global symbols at {line},{column}", symbols.len()),
+            format!("{sym_len} global symbols at {line},{column}"),
         ));
         return Ok(None);
-    }
+    };
     let anchor_count = anchors.len();
     if work.checked(anchors)?.len() != anchor_count {
         return Ok(None);
     }
-    let symbol = symbols.into_iter().next().unwrap();
     let raw_refs = work.take_symbol_refs(&symbol, Some(SCAN_BUDGET))?;
     let mut refs = work.checked(raw_refs)?;
     refs.sort_by(|a, b| {

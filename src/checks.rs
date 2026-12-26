@@ -40,8 +40,17 @@ const ENV_ALLOWLIST: &[&str] = &[
     "PYTHONPATH",
 ];
 
-static NAME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$").unwrap());
+#[expect(
+    clippy::expect_used,
+    reason = "compile-time constant regex literal verified by tests"
+)]
+static NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$").expect("valid static regex literal")
+});
+#[expect(
+    clippy::expect_used,
+    reason = "compile-time constant regex literal verified by tests"
+)]
 static SENSITIVE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"(?i)(password|passwd|token|secret|credential)",
@@ -51,10 +60,14 @@ static SENSITIVE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
         r"://[^/\s]+@",
         r"(?i)(github_pat_|gh[pousr]_|-----BEGIN(?:\s|$))",
     ])
-    .unwrap()
+    .expect("valid static regex set literal")
 });
+#[expect(
+    clippy::expect_used,
+    reason = "compile-time constant regex literal verified by tests"
+)]
 static KEY_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(password|passwd|token|secret|credential|api[_.-]?key|x-api-key|authorization|(set-)?cookie)\s*[:=]\s*$").unwrap()
+    Regex::new(r"(?i)(password|passwd|token|secret|credential|api[_.-]?key|x-api-key|authorization|(set-)?cookie)\s*[:=]\s*$").expect("valid static regex literal")
 });
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -503,8 +516,16 @@ pub fn run_isolated_command(
             .map_err(|e| LinchpinError::Io(format!("spawn {}: {e}", argv[0])))?,
         reaped: false,
     };
-    let stdout = guard.child.stdout().take().expect("stdout piped");
-    let stderr = guard.child.stderr().take().expect("stderr piped");
+    let stdout = guard
+        .child
+        .stdout()
+        .take()
+        .ok_or_else(|| LinchpinError::Io("child stdout pipe unavailable".to_string()))?;
+    let stderr = guard
+        .child
+        .stderr()
+        .take()
+        .ok_or_else(|| LinchpinError::Io("child stderr pipe unavailable".to_string()))?;
     let (tx_out, rx_out) = mpsc::channel();
     let (tx_err, rx_err) = mpsc::channel();
     let t_out = std::thread::spawn(move || {
@@ -727,4 +748,17 @@ pub fn read_results_in(run_id: &str, check_names: &[String], runs_root: &Path) -
 
 pub fn read_results(run_id: &str, check_names: &[String]) -> Result<Value> {
     read_results_in(run_id, check_names, &runs_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_regexes_compile_and_match() {
+        assert!(NAME_RE.is_match("unit-check_1.0"));
+        assert!(!NAME_RE.is_match("../escape"));
+        assert!(SENSITIVE_SET.is_match("Authorization: Bearer abc"));
+        assert!(KEY_ONLY_RE.is_match("password:"));
+    }
 }

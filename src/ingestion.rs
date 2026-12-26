@@ -144,11 +144,16 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
     let scip_rel = raw.get("scip").and_then(Value::as_str);
     let indexer = raw.get("indexer").and_then(Value::as_str);
     let sha_expected = raw.get("sha256").and_then(Value::as_str);
+    let (Some(scip_rel), Some(indexer), Some(expected_sha)) = (scip_rel, indexer, sha_expected)
+    else {
+        let reason = raw
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("build check, indexer or artifact missing");
+        return unindexed_target(row, repo, target, reason);
+    };
     if raw.get("status").and_then(Value::as_str) != Some("indexed")
         || raw.get("verified").and_then(Value::as_bool) != Some(true)
-        || scip_rel.is_none()
-        || indexer.is_none()
-        || sha_expected.is_none()
     {
         let reason = raw
             .get("reason")
@@ -156,11 +161,10 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
             .unwrap_or("build check, indexer or artifact missing");
         return unindexed_target(row, repo, target, reason);
     }
-    let scip_path = safe_join(root, scip_rel.unwrap())?;
+    let scip_path = safe_join(root, scip_rel)?;
     if !scip_path.is_file() {
         return unindexed_target(row, repo, target, "SCIP file absent");
     }
-    let expected_sha = sha_expected.unwrap();
     if preview {
         if let Some(checksums) = raw.get("checksums").and_then(Value::as_object) {
             let mut files = Map::new();
@@ -215,7 +219,7 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
     let expected_tool = raw
         .get("tool_name")
         .and_then(Value::as_str)
-        .unwrap_or(indexer.unwrap());
+        .unwrap_or(indexer);
     if batch
         .edges
         .iter()
