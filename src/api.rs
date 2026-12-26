@@ -210,12 +210,18 @@ async fn guard_middleware(
         state.metrics.record_request(op, "bad");
         return bad_req("invalid traffic lane");
     }
+    for hdr_name in ["x-linchpin-user", "x-linchpin-workload"] {
+        if req.headers().get_all(hdr_name).iter().count() > 1 {
+            state.metrics.record_request(op, "bad");
+            return bad_req("duplicate identity header");
+        }
+    }
     let caller = if let Some(policy) = &state.policy {
         let hdr = |k: &str| {
             req.headers()
                 .get(k)
                 .and_then(|v| v.to_str().ok())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
         };
         let (Some(u), Some(w)) = (hdr("x-linchpin-user"), hdr("x-linchpin-workload")) else {
             state.metrics.record_request(op, "bad");
@@ -412,7 +418,8 @@ async fn post_query(
         kinds: kind_refs.as_deref(),
     };
     strict_json_resp(
-        query(state.store.as_ref(), &req, &caller.scope).and_then(|r| {
+        query(state.store.as_ref(), &req, &caller.scope).and_then(|mut r| {
+            r["view"] = json!(&body.view);
             apply_pagination(
                 r,
                 &resolved_view,

@@ -217,3 +217,234 @@ fn cli_and_mcp_honor_auth_policy_env_and_fail_closed_without_caller() {
     );
     assert!(mcp_txt.contains("demo/pricing"));
 }
+
+const ENV_CLEAR: &[&str] = &[
+    "LINCHPIN_DB",
+    "LINCHPIN_MANIFEST",
+    "LINCHPIN_AUTH_POLICY",
+    "LINCHPIN_USER",
+    "LINCHPIN_WORKLOAD",
+    "LINCHPIN_LANE",
+    "LINCHPIN_WORKSPACE_ROOT",
+    "LINCHPIN_ZOEKT",
+    "LINCHPIN_HMAC_KEY",
+    "DEPWALK_DB",
+    "DEPWALK_MANIFEST",
+    "DEPWALK_AUTH_POLICY",
+    "DEPWALK_USER",
+    "DEPWALK_WORKLOAD",
+    "DEPWALK_LANE",
+    "DEPWALK_WORKSPACE_ROOT",
+    "DEPWALK_ZOEKT",
+    "DEPWALK_HMAC_KEY",
+];
+
+fn write_auth_policy(dir: &Path) -> PathBuf {
+    let policy_path = dir.join("auth-policy.json");
+    std::fs::write(
+        &policy_path,
+        json!({
+            "epoch": "ep-1",
+            "hmac_secret": "parity-secret",
+            "users": {
+                "alice": ["demo/pricing"],
+                "nobody": []
+            },
+            "workloads": {
+                "ide": ["demo/pricing"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    policy_path
+}
+
+fn clean_cli(db: &Path, policy: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_linchpin"));
+    for k in ENV_CLEAR {
+        cmd.env_remove(k);
+    }
+    cmd.env("LINCHPIN_DB", db)
+        .env("LINCHPIN_AUTH_POLICY", policy);
+    cmd
+}
+
+#[test]
+fn cli_ingest_and_pointer_fail_closed_under_auth_policy() {
+    use linchpin::store::Store;
+
+    let (dir, db, store) = setup_store();
+    store.set_pointer("live", "demo", None).unwrap();
+    let policy_path = write_auth_policy(dir.path());
+    let manifest_path = dir.path().join("injected.json");
+    std::fs::write(
+        &manifest_path,
+        json!({"view": "v_injected", "targets": []}).to_string(),
+    )
+    .unwrap();
+
+    for (label, args) in [
+        ("ingest", vec!["ingest", manifest_path.to_str().unwrap()]),
+        ("pointer get", vec!["pointer", "get", "live"]),
+        ("pointer set", vec!["pointer", "set", "pwned", "demo"]),
+        ("pointer rollback", vec!["pointer", "rollback", "live"]),
+    ] {
+        let out = clean_cli(&db, &policy_path)
+            .env("LINCHPIN_USER", "nobody")
+            .env("LINCHPIN_WORKLOAD", "ide")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label} should exit 1 under LINCHPIN_AUTH_POLICY: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    assert!(
+        store.view("v_injected").is_err(),
+        "unauthorized ingest must not create view v_injected"
+    );
+    assert_eq!(store.get_pointer("live").unwrap().view, "demo");
+    assert!(
+        store.get_pointer("pwned").is_err(),
+        "unauthorized pointer set must not create pwned"
+    );
+}
+
+#[test]
+fn cli_and_mcp_reject_invalid_lane_and_whitespace_caller_env() {
+    let (dir, db, _store) = setup_store();
+    let policy_path = write_auth_policy(dir.path());
+
+    // Whitespace-only USER or WORKLOAD -> exit 1 (Forbidden) on CLI and MCP.
+    for (label, u, w) in [
+        ("whitespace user", "   ", "ide"),
+        ("whitespace workload", "alice", "   "),
+    ] {
+        let out = clean_cli(&db, &policy_path)
+            .env("LINCHPIN_USER", u)
+            .env("LINCHPIN_WORKLOAD", w)
+            .args(["view", "demo"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "CLI {label} should exit 1: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mcp_ws = clean_cli(&db, &policy_path)
+        .env("LINCHPIN_USER", "   ")
+        .env("LINCHPIN_WORKLOAD", "ide")
+        .arg("mcp")
+        .output()
+        .unwrap();
+    assert_eq!(
+        mcp_ws.status.code(),
+        Some(1),
+        "MCP whitespace user should exit 1: stderr={}",
+        String::from_utf8_lossy(&mcp_ws.stderr)
+    );
+
+    // Invalid or empty LINCHPIN_LANE -> exit 2 (Usage) on CLI and MCP.
+    for lane in ["bogus", ""] {
+        let out = clean_cli(&db, &policy_path)
+            .env("LINCHPIN_USER", "alice")
+            .env("LINCHPIN_WORKLOAD", "ide")
+            .env("LINCHPIN_LANE", lane)
+            .args(["view", "demo"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "CLI lane={lane:?} should exit 2: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mcp_lane = clean_cli(&db, &policy_path)
+        .env("LINCHPIN_USER", "alice")
+        .env("LINCHPIN_WORKLOAD", "ide")
+        .env("LINCHPIN_LANE", "bogus")
+        .arg("mcp")
+        .output()
+        .unwrap();
+    assert_eq!(
+        mcp_lane.status.code(),
+        Some(2),
+        "MCP lane='bogus' should exit 2: stderr={}",
+        String::from_utf8_lossy(&mcp_lane.stderr)
+    );
+}
+
+#[tokio::test]
+async fn http_rejects_duplicate_user_or_workload_headers_with_400() {
+    use linchpin::auth::{GrantPolicy, MetricsRegistry};
+
+    let (dir, _db, store) = setup_store();
+    let policy_path = write_auth_policy(dir.path());
+    let policy = Arc::new(GrantPolicy::from_file(&policy_path).unwrap());
+    let app = create_router(AppState {
+        store,
+        policy: Some(policy),
+        fair_queue: None,
+        metrics: Arc::new(MetricsRegistry::default()),
+    });
+
+    for (label, hdrs, expected) in [
+        (
+            "dup user alice then nobody",
+            vec![
+                ("x-linchpin-user", "alice"),
+                ("x-linchpin-user", "nobody"),
+                ("x-linchpin-workload", "ide"),
+            ],
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "dup user nobody then alice",
+            vec![
+                ("x-linchpin-user", "nobody"),
+                ("x-linchpin-user", "alice"),
+                ("x-linchpin-workload", "ide"),
+            ],
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "dup workload",
+            vec![
+                ("x-linchpin-user", "alice"),
+                ("x-linchpin-workload", "ide"),
+                ("x-linchpin-workload", "ci"),
+            ],
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "whitespace user",
+            vec![("x-linchpin-user", "   "), ("x-linchpin-workload", "ide")],
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri("/v1/views/demo")
+            .header(header::HOST, "127.0.0.1");
+        for (k, v) in hdrs {
+            builder = builder.header(k, v);
+        }
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected, "{label}");
+    }
+}

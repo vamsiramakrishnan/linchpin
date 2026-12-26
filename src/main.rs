@@ -345,8 +345,8 @@ fn resolve_cli_scope() -> Result<AuthorizedScope> {
         return Ok(AuthorizedScope::unrestricted_local());
     };
     let policy = GrantPolicy::from_file(std::path::Path::new(&policy_path))?;
-    let user = env_get("USER").filter(|s| !s.is_empty());
-    let workload = env_get("WORKLOAD").filter(|s| !s.is_empty());
+    let user = env_get("USER").filter(|s| !s.trim().is_empty());
+    let workload = env_get("WORKLOAD").filter(|s| !s.trim().is_empty());
     let (Some(u), Some(w)) = (user, workload) else {
         return Err(LinchpinError::Forbidden(
             "LINCHPIN_USER and LINCHPIN_WORKLOAD required when LINCHPIN_AUTH_POLICY is set"
@@ -354,6 +354,11 @@ fn resolve_cli_scope() -> Result<AuthorizedScope> {
         ));
     };
     let lane = env_get("LANE").unwrap_or_else(|| "human".to_string());
+    if !policy.lanes().contains_key(&lane) {
+        return Err(LinchpinError::Usage(format!(
+            "invalid traffic lane: {lane:?}"
+        )));
+    }
     Ok(policy.authorize(&u, &w, &lane).scope())
 }
 
@@ -458,10 +463,20 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             }
         }
         Commands::Ingest { manifest, base } => {
+            if !scope.is_unrestricted() {
+                return Err(LinchpinError::Forbidden(
+                    "ingest and pointer operations require unrestricted local access".to_string(),
+                ));
+            }
             ingest(open_store()?.as_ref(), &manifest, base.as_deref())?
         }
         Commands::View { name } => filter_view_for_scope(open_store()?.view(&name)?, &scope),
         Commands::Pointer { action } => {
+            if !scope.is_unrestricted() {
+                return Err(LinchpinError::Forbidden(
+                    "ingest and pointer operations require unrestricted local access".to_string(),
+                ));
+            }
             let store = open_store()?;
             let info = match action {
                 PointerAction::Set {

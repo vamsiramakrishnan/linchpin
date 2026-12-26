@@ -920,3 +920,77 @@ async fn parity_capsule() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn parity_query_preserves_pointer_alias_view_name() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("alias-parity.sqlite");
+    let store = Arc::new(SQLiteStore::open(db.to_str().unwrap()).unwrap());
+    ingest(
+        store.as_ref(),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo.json"),
+        None,
+    )
+    .unwrap();
+    store.set_pointer("live", "demo", None).unwrap();
+
+    let policy_path = dir.path().join("auth-policy.json");
+    std::fs::write(
+        &policy_path,
+        json!({
+            "epoch": "ep-1",
+            "hmac_secret": "alias-secret",
+            "users": { "alice": ["demo/pricing"] },
+            "workloads": { "ide": ["demo/pricing"] }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let policy = Arc::new(GrantPolicy::from_file(&policy_path).unwrap());
+    let scope = ScopeSpec::Scoped {
+        policy_path: &policy_path,
+        user: "alice",
+        workload: "ide",
+    };
+
+    let (cli_code, cli_val, cli_stderr) = run_cli(
+        &db,
+        &scope,
+        None,
+        &["query", "reverse", QUOTE, "--view", "live"],
+    );
+    assert_eq!(
+        cli_code,
+        Some(0),
+        "cli alias query failed: stderr={cli_stderr} body={cli_val}"
+    );
+
+    let app = create_router(AppState {
+        store,
+        policy: Some(policy),
+        fair_queue: None,
+        metrics: Arc::new(MetricsRegistry::default()),
+    });
+    let (http_status, http_val) = http_call(
+        &app,
+        "POST",
+        "/v1/query",
+        &scope,
+        Some(json!({"view": "live", "op": "reverse", "node": QUOTE})),
+    )
+    .await;
+    assert_eq!(http_status, StatusCode::OK, "http body={http_val}");
+
+    let mcp_val = run_mcp(
+        &db,
+        &scope,
+        "query",
+        json!({"view": "live", "op": "reverse", "node": QUOTE}),
+    );
+
+    assert_eq!(cli_val["view"], "live");
+    assert_eq!(http_val["view"], "live");
+    assert_eq!(mcp_val["view"], "live");
+    assert_eq!(cli_val, http_val, "CLI != HTTP on pointer alias");
+    assert_eq!(http_val, mcp_val, "HTTP != MCP on pointer alias");
+}
