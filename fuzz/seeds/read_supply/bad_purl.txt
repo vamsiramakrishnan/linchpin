@@ -1,0 +1,1 @@
+pkg:npm/%40foo%0a/bar@1.0.0?x=1#sub

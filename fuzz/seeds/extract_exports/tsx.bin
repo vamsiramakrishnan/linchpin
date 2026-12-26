@@ -1,0 +1,1 @@
+export const App = (x: number) => x + 1;

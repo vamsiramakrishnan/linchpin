@@ -1,0 +1,2 @@
+pub fn foo(a: i32, b: &str) -> bool { true }
+pub struct Bar;

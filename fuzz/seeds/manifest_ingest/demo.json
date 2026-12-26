@@ -1,0 +1,67 @@
+{
+  "view": "demo",
+  "targets": [
+    {
+      "repo": "demo/pricing",
+      "target": "ts",
+      "commit": "89ab61f4ee611432ab2762797dd8dc69f05f2858",
+      "indexer": "scip-typescript",
+      "status": "indexed",
+      "verified": true,
+      "scip": "pricing/index.scip",
+      "sha256": "e3c4e9f40f75c89a294478c247b58b2014864efc8b491234493feb01531ab5bc",
+      "sources": "pricing",
+      "checksums": {
+        "index.ts": "6d41b1423e352981cd7ee175f65d1c058b0bffdc3b5f6b1e777121eaa0e6a364"
+      },
+      "purl": "pkg:npm/%40demo/pricing@1.0.0",
+      "service": {
+        "service.namespace": "store",
+        "service.name": "pricing",
+        "deployment.environment.name": "demo",
+        "service.version": "1.0.0"
+      }
+    },
+    {
+      "repo": "demo/shop",
+      "target": "ts",
+      "commit": "ff69c348333c0c5494f68a39480fe596bd5918d6",
+      "indexer": "scip-typescript",
+      "status": "indexed",
+      "verified": true,
+      "scip": "shop/index.scip",
+      "sha256": "202e896c496fc5bd55607ef4821e218db6f854cf1ccacbac9456aff274eb1b54",
+      "sources": "shop",
+      "checksums": {
+        "checkout.ts": "0b14a0a62969f07997ce56d09124eb62e633f484825ae94ddc1a8602c8a7e3ad",
+        "decoy.ts": "c5264f6c9da72d37f7ae3d74d12e276fa02c1290884706a197534a272420ef53",
+        "preview.ts": "9137164d7efc7740e5f47d67bca8a1e4980ef9633b49d3f29d307abc4e2633f3"
+      },
+      "pins": {
+        "demo/pricing": "89ab61f4ee611432ab2762797dd8dc69f05f2858"
+      },
+      "purl": "pkg:npm/%40demo/shop@1.0.0",
+      "service": {
+        "service.namespace": "store",
+        "service.name": "shop",
+        "deployment.environment.name": "demo",
+        "service.version": "1.0.0"
+      }
+    }
+  ],
+  "runtime": {
+    "catalog": "runtime/catalog.json",
+    "traces": [
+      "runtime/traces.json"
+    ]
+  },
+  "supply": {
+    "npm": "supply/npm-tree.json",
+    "sbom": [
+      "supply/demo.spdx.json",
+      "supply/demo.cdx.json"
+    ],
+    "guac": "supply/guac.json",
+    "osv": "supply/osv.json"
+  }
+}

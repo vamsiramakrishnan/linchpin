@@ -1,0 +1,1 @@
+{"view": "esc", "targets": [{"repo": "demo/x", "target": "t", "status": "indexed", "commit": "1111111111111111111111111111111111111111", "scip": "../canary_secret.txt", "sources": "../"}], "supply": {"npm": "../canary_secret.txt"}, "runtime": {"catalog": "../canary_secret.txt", "traces": ["../canary_secret.txt"]}}

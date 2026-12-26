@@ -4,3 +4,6 @@
 .linchpin/
 examples/tools/node_modules/
 node_modules/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/

@@ -1,0 +1,13 @@
+{
+  "name": "@demo/shop",
+  "version": "1.0.0",
+  "extraneous": false,
+  "dependencies": {
+    "@demo/pricing": {
+      "name": "@demo/pricing",
+      "version": "1.0.0",
+      "extraneous": false,
+      "dependencies": {}
+    }
+  }
+}

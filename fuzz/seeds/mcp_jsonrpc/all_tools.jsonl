@@ -1,0 +1,13 @@
+{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+{"jsonrpc": "2.0", "id": 2, "method": "ping"}
+{"jsonrpc": "2.0", "id": 3, "method": "tools/list"}
+{"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "linchpin_view", "arguments": {"name": "demo"}}}
+{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "linchpin_query", "arguments": {"view": "demo", "op": "impact", "node": "service:demo/store/pricing"}}}
+{"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "linchpin_diff", "arguments": {"view": "demo", "head": "demo", "repo": "demo/pricing"}}}
+{"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "linchpin_search", "arguments": {"view": "demo", "text": "quote"}}}
+{"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "linchpin_refs", "arguments": {"view": "demo", "repo": "demo/pricing", "file": "index.ts", "line": 1, "column": 1}}}
+{"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "linchpin_capsule", "arguments": {"view": "demo", "focus": "quote"}}}
+{"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "linchpin_overlay", "arguments": {"base_view": "demo", "workspace_root": "../", "dirty_paths": ["../canary_secret.txt"]}}}
+{"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "linchpin_wave_plan", "arguments": {"view": "demo", "repos": ["demo/pricing"]}}}
+{"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "linchpin_bisect", "arguments": {"base_view": "demo", "head_view": "demo", "service": "service:demo/store/pricing"}}}
+{"jsonrpc": "2.0", "id": 13, "method": "unknown/method"}

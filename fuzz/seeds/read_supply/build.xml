@@ -1,0 +1,25 @@
+<?xml version="1.1" encoding="UTF-8" standalone="no"?>
+<query version="2">
+    <rule class="filegroup" location="BUILD.bazel:2:10" name="//:pricing">
+        <string name="name" value="pricing"/>
+        <list name="srcs">
+            <label value="//:pricing.ts"/>
+        </list>
+        <rule-input name="//:pricing.ts"/>
+    </rule>
+    <source-file location="pricing.ts:1:1" name="//:pricing.ts">
+        <visibility-label name="//visibility:private"/>
+    </source-file>
+    <rule class="filegroup" location="BUILD.bazel:1:10" name="//:shop">
+        <string name="name" value="shop"/>
+        <list name="srcs">
+            <label value="//:pricing"/>
+            <label value="//:shop.ts"/>
+        </list>
+        <rule-input name="//:pricing"/>
+        <rule-input name="//:shop.ts"/>
+    </rule>
+    <source-file location="shop.ts:1:1" name="//:shop.ts">
+        <visibility-label name="//visibility:private"/>
+    </source-file>
+</query>

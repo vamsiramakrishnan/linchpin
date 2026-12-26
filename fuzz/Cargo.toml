@@ -1,0 +1,81 @@
+[package]
+name = "linchpin-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+linchpin = { path = ".." }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt"] }
+
+[[bin]]
+name = "read_scip"
+path = "fuzz_targets/read_scip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "utf16_to_utf8_offset"
+path = "fuzz_targets/utf16_to_utf8_offset.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "read_supply"
+path = "fuzz_targets/read_supply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "read_runtime"
+path = "fuzz_targets/read_runtime.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest_ingest"
+path = "fuzz_targets/manifest_ingest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify_cursor"
+path = "fuzz_targets/verify_cursor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "receipt_envelopes"
+path = "fuzz_targets/receipt_envelopes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_jsonrpc"
+path = "fuzz_targets/mcp_jsonrpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "extract_exports"
+path = "fuzz_targets/extract_exports.rs"
+test = false
+doc = false
+bench = false
