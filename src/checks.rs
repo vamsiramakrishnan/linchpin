@@ -6,7 +6,7 @@ use process_wrap::std::{ChildWrapper, CommandWrap, ProcessGroup};
 use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -153,35 +153,288 @@ fn sanitized_env() -> BTreeMap<String, String> {
         .collect()
 }
 
+const READ_CHUNK: usize = 8 * 1024;
+const LONG_LINE_LIMIT: usize = 64 * 1024;
+const OVERLAP_BYTES: usize = 128;
+
+fn redact_line<'a>(l: &'a str, in_pem: &mut bool, redact_next: &mut bool) -> &'a str {
+    let trimmed = l.trim();
+    if l.contains("-----BEGIN ") || l.contains("-----BEGIN\t") || trimmed == "-----BEGIN" {
+        *in_pem = true;
+        *redact_next = false;
+        "[REDACTED]"
+    } else if *in_pem {
+        if l.contains("-----END") {
+            *in_pem = false;
+        }
+        "[REDACTED]"
+    } else if *redact_next && !trimmed.is_empty() {
+        *redact_next = false;
+        "[REDACTED]"
+    } else if SENSITIVE_SET.is_match(l) {
+        *redact_next = KEY_ONLY_RE.is_match(l);
+        "[REDACTED]"
+    } else {
+        *redact_next = false;
+        l
+    }
+}
+
 fn redact_text(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut in_pem = false;
     let mut redact_next = false;
     text.lines()
-        .map(|l| {
-            let trimmed = l.trim();
-            if l.contains("-----BEGIN ") || l.contains("-----BEGIN\t") || trimmed == "-----BEGIN" {
-                in_pem = true;
-                redact_next = false;
-                "[REDACTED]"
-            } else if in_pem {
-                if l.contains("-----END") {
-                    in_pem = false;
-                }
-                "[REDACTED]"
-            } else if redact_next && !trimmed.is_empty() {
-                redact_next = false;
-                "[REDACTED]"
-            } else if SENSITIVE_SET.is_match(l) {
-                redact_next = KEY_ONLY_RE.is_match(l);
-                "[REDACTED]"
-            } else {
-                redact_next = false;
-                l
-            }
-        })
+        .map(|l| redact_line(l, &mut in_pem, &mut redact_next))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[derive(Default)]
+struct BoundedOutput {
+    tail: Vec<u8>,
+    raw_bytes: usize,
+    redacted_bytes: usize,
+}
+
+struct BoundedRedactor {
+    tail: VecDeque<u8>,
+    line_buf: Vec<u8>,
+    emitted_any_line: bool,
+    in_pem: bool,
+    redact_next: bool,
+    streaming_long: bool,
+    long_redacted: bool,
+    long_ended_pem: bool,
+    long_overlap: Vec<u8>,
+    long_emitted_tail: VecDeque<u8>,
+    long_raw_len: usize,
+    raw_bytes: usize,
+    redacted_bytes: usize,
+}
+
+impl BoundedRedactor {
+    fn new() -> Self {
+        Self {
+            tail: VecDeque::new(),
+            line_buf: Vec::new(),
+            emitted_any_line: false,
+            in_pem: false,
+            redact_next: false,
+            streaming_long: false,
+            long_redacted: false,
+            long_ended_pem: false,
+            long_overlap: Vec::new(),
+            long_emitted_tail: VecDeque::new(),
+            long_raw_len: 0,
+            raw_bytes: 0,
+            redacted_bytes: 0,
+        }
+    }
+
+    fn push_tail(&mut self, bytes: &[u8]) {
+        self.redacted_bytes = self.redacted_bytes.saturating_add(bytes.len());
+        if bytes.len() >= KEEP_BYTES {
+            self.tail.clear();
+            self.tail.extend(&bytes[bytes.len() - KEEP_BYTES..]);
+        } else {
+            let excess = (self.tail.len() + bytes.len()).saturating_sub(KEEP_BYTES);
+            if excess > 0 {
+                self.tail.drain(..excess);
+            }
+            self.tail.extend(bytes);
+        }
+    }
+
+    fn push_deque_capped(d: &mut VecDeque<u8>, bytes: &[u8]) {
+        if bytes.len() >= KEEP_BYTES {
+            d.clear();
+            d.extend(&bytes[bytes.len() - KEEP_BYTES..]);
+        } else {
+            let excess = (d.len() + bytes.len()).saturating_sub(KEEP_BYTES);
+            if excess > 0 {
+                d.drain(..excess);
+            }
+            d.extend(bytes);
+        }
+    }
+
+    fn emit_line_bytes(&mut self, bytes: &[u8]) {
+        if self.emitted_any_line {
+            self.push_tail(b"\n");
+        }
+        self.push_tail(bytes);
+        self.emitted_any_line = true;
+    }
+
+    fn emit_line_tail_deque(&mut self, d: &mut VecDeque<u8>, orig_len: usize) {
+        if self.emitted_any_line {
+            self.push_tail(b"\n");
+        }
+        if orig_len >= KEEP_BYTES {
+            self.redacted_bytes = self.redacted_bytes.saturating_add(orig_len);
+            let (a, b) = d.as_slices();
+            self.tail.clear();
+            self.tail.extend(a);
+            self.tail.extend(b);
+        } else {
+            let (a, b) = d.as_slices();
+            let a_vec = a.to_vec();
+            let b_vec = b.to_vec();
+            self.push_tail(&a_vec);
+            self.push_tail(&b_vec);
+        }
+        d.clear();
+        self.emitted_any_line = true;
+    }
+
+    fn update_overlap(&mut self, combined: &[u8]) {
+        let start = combined.len().saturating_sub(OVERLAP_BYTES);
+        self.long_overlap.clear();
+        self.long_overlap.extend_from_slice(&combined[start..]);
+    }
+
+    fn enter_streaming_long(&mut self) {
+        let text = String::from_utf8_lossy(&self.line_buf);
+        if text.contains("-----BEGIN ")
+            || text.contains("-----BEGIN\t")
+            || text.trim_start() == "-----BEGIN"
+        {
+            self.in_pem = true;
+            self.redact_next = false;
+            self.long_redacted = true;
+            self.long_ended_pem = false;
+        } else if self.in_pem {
+            self.long_redacted = true;
+            self.long_ended_pem = text.contains("-----END");
+        } else if (self.redact_next && !text.trim().is_empty()) || SENSITIVE_SET.is_match(&text) {
+            self.redact_next = false;
+            self.long_redacted = true;
+        } else {
+            self.long_redacted = false;
+            self.long_emitted_tail.clear();
+            Self::push_deque_capped(&mut self.long_emitted_tail, &self.line_buf);
+            self.long_raw_len = self.line_buf.len();
+        }
+        let start = self.line_buf.len().saturating_sub(OVERLAP_BYTES);
+        self.long_overlap.clear();
+        self.long_overlap.extend_from_slice(&self.line_buf[start..]);
+        self.line_buf.clear();
+        self.streaming_long = true;
+    }
+
+    fn feed_streaming_long(&mut self, seg: &[u8]) {
+        for chunk in seg.chunks(LONG_LINE_LIMIT) {
+            let mut win_bytes = Vec::with_capacity(self.long_overlap.len() + chunk.len());
+            win_bytes.extend_from_slice(&self.long_overlap);
+            win_bytes.extend_from_slice(chunk);
+            let win = String::from_utf8_lossy(&win_bytes);
+            if self.long_redacted {
+                if self.in_pem && !self.long_ended_pem && win.contains("-----END") {
+                    self.long_ended_pem = true;
+                }
+            } else if win.contains("-----BEGIN ") || win.contains("-----BEGIN\t") {
+                self.in_pem = true;
+                self.redact_next = false;
+                self.long_redacted = true;
+                self.long_ended_pem = win.contains("-----END");
+                self.long_emitted_tail.clear();
+            } else if SENSITIVE_SET.is_match(&win) {
+                self.redact_next = false;
+                self.long_redacted = true;
+                self.long_emitted_tail.clear();
+            } else {
+                self.long_raw_len = self.long_raw_len.saturating_add(chunk.len());
+                Self::push_deque_capped(&mut self.long_emitted_tail, chunk);
+            }
+            self.update_overlap(&win_bytes);
+        }
+    }
+
+    fn push_line_bytes(&mut self, mut seg: &[u8]) {
+        while !seg.is_empty() {
+            if self.streaming_long {
+                self.feed_streaming_long(seg);
+                return;
+            }
+            let avail = LONG_LINE_LIMIT.saturating_sub(self.line_buf.len());
+            if seg.len() <= avail {
+                self.line_buf.extend_from_slice(seg);
+                return;
+            }
+            self.line_buf.extend_from_slice(&seg[..avail]);
+            seg = &seg[avail..];
+            self.enter_streaming_long();
+        }
+    }
+
+    fn finish_line(&mut self) {
+        if self.streaming_long {
+            if self.long_redacted {
+                if self.in_pem && self.long_ended_pem {
+                    self.in_pem = false;
+                }
+                self.emit_line_bytes(b"[REDACTED]");
+            } else {
+                if self.long_emitted_tail.back() == Some(&b'\r') {
+                    self.long_emitted_tail.pop_back();
+                    self.long_raw_len = self.long_raw_len.saturating_sub(1);
+                }
+                let mut d = std::mem::take(&mut self.long_emitted_tail);
+                let orig_len = self.long_raw_len;
+                self.emit_line_tail_deque(&mut d, orig_len);
+            }
+            self.streaming_long = false;
+            self.long_redacted = false;
+            self.long_ended_pem = false;
+            self.long_overlap.clear();
+            self.long_raw_len = 0;
+        } else {
+            if self.line_buf.last() == Some(&b'\r') {
+                self.line_buf.pop();
+            }
+            let raw = std::mem::take(&mut self.line_buf);
+            let text = String::from_utf8_lossy(&raw);
+            let redacted = redact_line(&text, &mut self.in_pem, &mut self.redact_next);
+            self.emit_line_bytes(redacted.as_bytes());
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) {
+        self.raw_bytes = self.raw_bytes.saturating_add(chunk.len());
+        let mut rest = chunk;
+        while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+            self.push_line_bytes(&rest[..pos]);
+            self.finish_line();
+            rest = &rest[pos + 1..];
+        }
+        self.push_line_bytes(rest);
+    }
+
+    fn finish(mut self) -> BoundedOutput {
+        if !self.line_buf.is_empty() || self.streaming_long {
+            self.finish_line();
+        }
+        BoundedOutput {
+            tail: self.tail.into_iter().collect(),
+            raw_bytes: self.raw_bytes,
+            redacted_bytes: self.redacted_bytes,
+        }
+    }
+}
+
+fn read_stream_bounded<R: Read>(mut reader: R) -> BoundedOutput {
+    let mut redactor = BoundedRedactor::new();
+    let mut buf = [0u8; READ_CHUNK];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => redactor.push_chunk(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    redactor.finish()
 }
 
 fn redact_tail(bytes: &[u8]) -> (String, bool) {
@@ -250,19 +503,15 @@ pub fn run_isolated_command(
             .map_err(|e| LinchpinError::Io(format!("spawn {}: {e}", argv[0])))?,
         reaped: false,
     };
-    let mut stdout = guard.child.stdout().take().expect("stdout piped");
-    let mut stderr = guard.child.stderr().take().expect("stderr piped");
+    let stdout = guard.child.stdout().take().expect("stdout piped");
+    let stderr = guard.child.stderr().take().expect("stderr piped");
     let (tx_out, rx_out) = mpsc::channel();
     let (tx_err, rx_err) = mpsc::channel();
     let t_out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = tx_out.send(buf);
+        let _ = tx_out.send(read_stream_bounded(stdout));
     });
     let t_err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        let _ = tx_err.send(buf);
+        let _ = tx_err.send(read_stream_bounded(stderr));
     });
     let deadline = start + Duration::from_secs(timeout_secs);
     let (mut status_str, mut exit_code) = loop {
@@ -281,16 +530,16 @@ pub fn run_isolated_command(
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
-    let recv_bounded = |rx: &mpsc::Receiver<Vec<u8>>| -> (Vec<u8>, bool) {
+    let recv_bounded = |rx: &mpsc::Receiver<BoundedOutput>| -> (BoundedOutput, bool) {
         let rem = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(rem) {
-            Ok(buf) => (buf, false),
-            Err(mpsc::RecvTimeoutError::Timeout) => (Vec::new(), true),
-            Err(mpsc::RecvTimeoutError::Disconnected) => (Vec::new(), false),
+            Ok(out) => (out, false),
+            Err(mpsc::RecvTimeoutError::Timeout) => (BoundedOutput::default(), true),
+            Err(mpsc::RecvTimeoutError::Disconnected) => (BoundedOutput::default(), false),
         }
     };
-    let (mut combined, mut out_to) = recv_bounded(&rx_out);
-    let (mut tail_err, mut err_to) = recv_bounded(&rx_err);
+    let (mut out_res, mut out_to) = recv_bounded(&rx_out);
+    let (mut err_res, mut err_to) = recv_bounded(&rx_err);
     if out_to || err_to {
         status_str = "timeout".to_string();
         exit_code = None;
@@ -298,13 +547,13 @@ pub fn run_isolated_command(
         let _ = guard.child.kill();
         if out_to {
             if let Ok(b) = rx_out.recv_timeout(Duration::from_millis(300)) {
-                combined = b;
+                out_res = b;
                 out_to = false;
             }
         }
         if err_to {
             if let Ok(b) = rx_err.recv_timeout(Duration::from_millis(300)) {
-                tail_err = b;
+                err_res = b;
                 err_to = false;
             }
         }
@@ -316,12 +565,25 @@ pub fn run_isolated_command(
     if !err_to {
         let _ = t_err.join();
     }
-    combined.extend_from_slice(&tail_err);
-    // Redact over the full buffer before truncating so PEM BEGIN markers cannot be trimmed off.
-    let mut output = redact_text(&combined).into_bytes();
-    let truncated = combined.len() > KEEP_BYTES || output.len() > KEEP_BYTES;
+    let raw_total = out_res.raw_bytes.saturating_add(err_res.raw_bytes);
+    let sep_len = usize::from(!out_res.tail.is_empty() && !err_res.tail.is_empty());
+    let red_total = out_res
+        .redacted_bytes
+        .saturating_add(err_res.redacted_bytes)
+        .saturating_add(sep_len);
+    let mut output = out_res.tail;
+    if !err_res.tail.is_empty() {
+        if !output.is_empty() {
+            output.push(b'\n');
+        }
+        output.extend_from_slice(&err_res.tail);
+    }
+    let truncated = raw_total > KEEP_BYTES || red_total > KEEP_BYTES;
     if output.len() > KEEP_BYTES {
-        let mut keep_start = output.len() - KEEP_BYTES;
+        output.drain(..output.len() - KEEP_BYTES);
+    }
+    if truncated {
+        let mut keep_start = 0;
         while keep_start < output.len() && (output[keep_start] & 0xC0) == 0x80 {
             keep_start += 1;
         }

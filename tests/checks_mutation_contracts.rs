@@ -325,3 +325,61 @@ fn cli_check_and_results_capture_git_state_and_runs_dir() {
     let v2: Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(v2["dirty"], json!(true));
 }
+
+#[test]
+fn isolated_command_bounds_memory_on_large_output() {
+    let dir = TempDir::new().unwrap();
+    let runs = dir.path().join("runs");
+    let plan = dir.path().join("quality.toml");
+    fs::write(
+        &plan,
+        r#"[checks.flood]
+argv = ["python3", "-c", "import sys; chunk=b'x'*65536\nfor _ in range(512):\n sys.stdout.buffer.write(chunk); sys.stderr.buffer.write(chunk)\nsys.stdout.buffer.flush(); sys.stderr.buffer.flush()"]
+timeout = 20
+
+[checks.big_pem]
+argv = ["python3", "-c", "import sys; sys.stdout.write('-----BEGIN RSA PRIVATE KEY-----\\n' + 'S'*(16*1024*1024) + '\\n-----END RSA PRIVATE KEY-----\\n')"]
+timeout = 20
+"#,
+    )
+    .unwrap();
+    let measure = format!(
+        r#"import json, os, resource, subprocess
+env = dict(os.environ, LINCHPIN_RUNS={runs:?})
+p = subprocess.run([{bin:?}, "check", "flood", "big_pem", "--plan", {plan:?}], capture_output=True, text=True, env=env)
+rss_kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+print(json.dumps({{"rc": p.returncode, "rss_kb": rss_kb, "stdout": p.stdout, "stderr": p.stderr}}))
+"#,
+        runs = runs.to_str().unwrap(),
+        bin = env!("CARGO_BIN_EXE_linchpin"),
+        plan = plan.to_str().unwrap(),
+    );
+    let out = Command::new("python3")
+        .args(["-c", &measure])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let m: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(m["rc"], json!(0), "linchpin stderr={}", m["stderr"]);
+    let rss_kb = m["rss_kb"].as_u64().unwrap();
+    assert!(
+        rss_kb < 48 * 1024,
+        "expected peak RSS < 48 MiB on 64 MiB flood, got {rss_kb} KiB ({:.1} MiB)",
+        rss_kb as f64 / 1024.0
+    );
+    let record: Value = serde_json::from_str(m["stdout"].as_str().unwrap()).unwrap();
+    let run_id = record["run_id"].as_str().unwrap();
+    assert_eq!(record["status"], json!("pass"));
+    assert_eq!(record["checks"][0]["truncated"], json!(true));
+    assert_eq!(record["checks"][1]["truncated"], json!(true));
+    let flood_log = fs::read(runs.join(run_id).join("flood.log")).unwrap();
+    assert!(flood_log.len() <= 256 * 1024);
+    let pem_log = fs::read_to_string(runs.join(run_id).join("big_pem.log")).unwrap();
+    assert!(pem_log.len() <= 256 * 1024);
+    assert!(pem_log.contains("[REDACTED]"));
+    assert!(!pem_log.contains("SSSSSS"));
+}
