@@ -1,0 +1,12 @@
+# Require human review for tests, fuzzers, CI/policy configs, and dependency locks.
+/tests/ @vamsiramakrishnan
+/fuzz/ @vamsiramakrishnan
+/.github/ @vamsiramakrishnan
+/ci/ @vamsiramakrishnan
+/quality/ @vamsiramakrishnan
+/quality.toml @vamsiramakrishnan
+/presubmit.toml @vamsiramakrishnan
+/clippy.toml @vamsiramakrishnan
+/deny.toml @vamsiramakrishnan
+/Cargo.toml @vamsiramakrishnan
+/Cargo.lock @vamsiramakrishnan
