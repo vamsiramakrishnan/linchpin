@@ -151,6 +151,7 @@ jobs:
         run: |
           for t in $TARGETS; do
             echo "Fuzzing target: ${t}"
-            cargo +nightly fuzz run --fuzz-dir fuzz "${t}" -- \
+            mkdir -p "/tmp/fuzz-corpus/${t}"
+            cargo +nightly fuzz run --fuzz-dir fuzz "${t}" "/tmp/fuzz-corpus/${t}" "fuzz/seeds/${t}" -- \
               -max_total_time=60 -timeout=5 -rss_limit_mb=512 -max_len=65536
           done
