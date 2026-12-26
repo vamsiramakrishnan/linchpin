@@ -293,6 +293,7 @@ pub fn verify_signature_checked(
     let Some(provided) = envelope
         .get("signature_sha256")
         .and_then(Value::as_str)
+        .filter(|s| !s.bytes().any(|b| b.is_ascii_uppercase()))
         .and_then(|s| hex::decode(s).ok())
     else {
         return Ok(false);
