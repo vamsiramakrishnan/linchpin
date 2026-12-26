@@ -45,9 +45,8 @@ similar = "2"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
 toml = "0.8"
-tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["limit", "timeout"] }
 tree-sitter = "0.25"
 tree-sitter-go = "0.25"
@@ -60,3 +59,4 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 http-body-util = "0.1"
 proptest = "1"
+tower = { version = "0.5", features = ["util"] }
