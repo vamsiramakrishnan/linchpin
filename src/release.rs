@@ -8,8 +8,8 @@ use crate::model::{
 };
 use crate::presubmit::{run_presubmit, run_presubmit_from_bytes, PresubmitRequest};
 use crate::store::Store;
-use chrono::Utc;
 use hmac::{Hmac, Mac};
+use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -472,7 +472,7 @@ pub fn verify_pr(
         .as_deref()
         .map(|s| &s[..s.len().min(7)])
         .unwrap_or("none");
-    let date = Utc::now().format("%Y%m%d").to_string();
+    let date = Timestamp::now().strftime("%Y%m%d").to_string();
     let suffix = &digest(&json!([
         candidate_digest,
         policy_sha,
@@ -887,5 +887,12 @@ mod tests {
         assert!(DIGEST_RE.is_match(&format!("sha256:{zeros}")));
         assert!(REV_RE.is_match(&"a".repeat(40)));
         assert!(IMAGE_RE.is_match(&format!("ghcr.io/demo/app@sha256:{zeros}")));
+    }
+
+    #[test]
+    fn jiff_receipt_date_is_eight_ascii_digits() {
+        let date = Timestamp::now().strftime("%Y%m%d").to_string();
+        assert_eq!(date.len(), 8, "date={date}");
+        assert!(date.bytes().all(|b| b.is_ascii_digit()), "date={date}");
     }
 }

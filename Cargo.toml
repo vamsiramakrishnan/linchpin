@@ -17,25 +17,24 @@ path = "src/lib.rs"
 axum = "0.8"
 base64 = "0.22"
 cap-std = "4"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
 governor = "0.10"
 hex = "0.4"
 hmac = "0.12"
-http = "1"
+jiff = { version = "1", default-features = false, features = ["std"] }
 packageurl = "0.7"
 percent-encoding = "2"
 petgraph = "0.8"
 process-wrap = { version = "11", features = ["std", "process-group", "kill-on-drop"] }
 prometheus-client = "0.26"
 prost = "0.13"
-quick-xml = "0.37"
+quick-xml = "0.43"
 r2d2 = "0.8"
-r2d2_sqlite = "0.25"
+r2d2_sqlite = "0.38"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 roaring = "0.10"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 schemars = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_jcs = "1"

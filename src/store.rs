@@ -4,7 +4,7 @@
 use crate::model::{canonical, digest, part, Batch, Edge, Gap, LinchpinError, Result};
 use crate::runtime::read_runtime;
 use crate::supply::read_supply;
-use chrono::Utc;
+use jiff::Timestamp;
 use r2d2::{ManageConnection, Pool};
 use r2d2_sqlite::SqliteConnectionManager;
 use roaring::RoaringBitmap;
@@ -324,7 +324,7 @@ fn swap_pointer(
             )));
         }
     }
-    let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let ts = format!("{:.6}", Timestamp::now());
     conn.execute(
         "INSERT INTO view_pointers(alias, view_name, updated_at) VALUES (?, ?, ?)
          ON CONFLICT(alias) DO UPDATE SET view_name=excluded.view_name, updated_at=excluded.updated_at",
@@ -884,5 +884,14 @@ mod tests {
             gaps.iter().any(|g| g.code == "INTERNAL_LOCK_POISONED"),
             "expected INTERNAL_LOCK_POISONED gap, got {gaps:?}"
         );
+    }
+
+    #[test]
+    fn jiff_timestamp_formats_rfc3339_micros_utc() {
+        let ts = format!("{:.6}", Timestamp::now());
+        assert_eq!(ts.len(), 27, "ts={ts}");
+        assert!(ts.ends_with('Z'), "ts={ts}");
+        assert_eq!(ts.as_bytes()[10], b'T', "ts={ts}");
+        assert_eq!(ts.as_bytes()[19], b'.', "ts={ts}");
     }
 }

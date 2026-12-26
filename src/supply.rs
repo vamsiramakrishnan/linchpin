@@ -156,12 +156,12 @@ fn parse_bazel(data: &[u8], workspace: &str, proof: &Value, out: &mut Batch) -> 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = e.name().as_ref().to_string();
                 let name = e
                     .attributes()
                     .filter_map(|a| a.ok())
-                    .find(|a| a.key.as_ref() == b"name")
-                    .map(|a| String::from_utf8_lossy(a.value.as_ref()).to_string());
+                    .find(|a| a.key.as_ref() == "name")
+                    .map(|a| a.value.as_ref().to_string());
                 if tag == "rule" {
                     if let Some(n) = name {
                         targets.insert(n.clone());
@@ -173,7 +173,7 @@ fn parse_bazel(data: &[u8], workspace: &str, proof: &Value, out: &mut Batch) -> 
                     }
                 }
             }
-            Ok(Event::End(e)) if e.name().as_ref() == b"rule" => {
+            Ok(Event::End(e)) if e.name().as_ref() == "rule" => {
                 if let Some(item) = current_rule.take() {
                     rules.push(item);
                 }
