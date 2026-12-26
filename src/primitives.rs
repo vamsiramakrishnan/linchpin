@@ -15,7 +15,6 @@ use petgraph::graphmap::DiGraphMap;
 use petgraph::Direction;
 use regex::Regex;
 use serde_json::{json, Value};
-use similar::TextDiff;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -502,6 +501,86 @@ pub struct OverlayOptions<'a> {
     pub check_contracts: bool,
 }
 
+struct OverlayAcc {
+    file_hashes: BTreeMap<String, String>,
+    sig_deltas: BTreeMap<String, String>,
+    behavioral: BTreeSet<String>,
+    exposed: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn analyze_dirty_file(
+    work: &mut Investigation<'_>,
+    workspace_root: &Path,
+    target_repo: &str,
+    bids: &[String],
+    rel: &str,
+    full: &Path,
+    acc: &mut OverlayAcc,
+) -> Result<()> {
+    let raw = fs::read(full)?;
+    let cur_text = String::from_utf8_lossy(&raw).to_string();
+    acc.file_hashes.insert(rel.to_string(), sha256_hex(&raw));
+    let fnode = file_id(target_repo, rel)?;
+    let defs = work.take(
+        std::slice::from_ref(&fnode),
+        true,
+        Some(&["defined_in"]),
+        Some(bids),
+        None,
+    )?;
+    let scip_params = base_params_from_scip(&defs);
+    let base_text = git_head_text(workspace_root, rel);
+    let base_exports = match &base_text {
+        Some(bt) => extract_exports(rel, bt),
+        None => scip_params,
+    };
+    let cur_exports = extract_exports(rel, &cur_text);
+    for (sym, params) in cur_exports {
+        let status = match base_exports.get(&sym) {
+            None => "added".to_string(),
+            Some(bp) => {
+                let mut a = bp.clone();
+                let mut b = params.clone();
+                a.sort();
+                b.sort();
+                if a == b {
+                    "unchanged".to_string()
+                } else {
+                    format!("changed ({bp:?} -> {params:?})")
+                }
+            }
+        };
+        acc.sig_deltas.insert(sym, status);
+    }
+    for sym in base_exports.keys() {
+        acc.sig_deltas
+            .entry(sym.clone())
+            .or_insert_with(|| "removed".to_string());
+    }
+    let inserted_lines = base_text
+        .as_deref()
+        .map(|bt| crate::oracle::changed_lines(Some(bt), &cur_text));
+    acc.behavioral.extend(extract_behavioral_guards(
+        rel,
+        &cur_text,
+        inserted_lines.as_ref(),
+    ));
+    let symbols: BTreeSet<String> = defs.into_iter().map(|(_, e)| e.src).collect();
+    for sym in symbols {
+        let raw_refs = work.take_symbol_refs(&sym, None)?;
+        for (r_bid, r_edge) in work.checked(raw_refs)? {
+            let consumer = work.rows[&r_bid]["repo"].as_str().unwrap_or("");
+            if consumer != target_repo {
+                acc.exposed
+                    .entry(consumer.to_string())
+                    .or_default()
+                    .insert(r_edge.proof["path"].as_str().unwrap_or("").to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn overlay(
     store: &dyn Store,
     opts: &OverlayOptions<'_>,
@@ -543,95 +622,30 @@ pub fn overlay(
         ));
     }
 
-    let mut file_hashes = BTreeMap::new();
-    let mut sig_deltas = BTreeMap::new();
-    let mut behavioral = BTreeSet::new();
-    let mut exposed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
+    let mut acc = OverlayAcc {
+        file_hashes: BTreeMap::new(),
+        sig_deltas: BTreeMap::new(),
+        behavioral: BTreeSet::new(),
+        exposed: BTreeMap::new(),
+    };
     for (rel, full) in checked_files {
-        let raw = fs::read(&full)?;
-        let cur_text = String::from_utf8_lossy(&raw).to_string();
-        file_hashes.insert(rel.clone(), sha256_hex(&raw));
-        let fnode = file_id(&target_repo, &rel)?;
-        let defs = work.take(
-            std::slice::from_ref(&fnode),
-            true,
-            Some(&["defined_in"]),
-            Some(&bids),
-            None,
-        )?;
-        let scip_params = base_params_from_scip(&defs);
-        let base_text = git_head_text(opts.workspace_root, &rel);
-        let base_exports = match &base_text {
-            Some(bt) => extract_exports(&rel, bt),
-            None => scip_params,
-        };
-        let cur_exports = extract_exports(&rel, &cur_text);
-        for (sym, params) in cur_exports {
-            let status = match base_exports.get(&sym) {
-                None => "added".to_string(),
-                Some(bp) => {
-                    let mut a = bp.clone();
-                    let mut b = params.clone();
-                    a.sort();
-                    b.sort();
-                    if a == b {
-                        "unchanged".to_string()
-                    } else {
-                        format!("changed ({bp:?} -> {params:?})")
-                    }
-                }
-            };
-            sig_deltas.insert(sym, status);
-        }
-        for sym in base_exports.keys() {
-            sig_deltas
-                .entry(sym.clone())
-                .or_insert_with(|| "removed".to_string());
-        }
-        let inserted_lines: Option<BTreeSet<usize>> = base_text.as_ref().map(|bt| {
-            let d = TextDiff::from_lines(bt.as_str(), cur_text.as_str());
-            let mut lines = BTreeSet::new();
-            let mut line_no = 0usize;
-            for change in d.iter_all_changes() {
-                match change.tag() {
-                    similar::ChangeTag::Insert => {
-                        line_no += 1;
-                        lines.insert(line_no);
-                    }
-                    similar::ChangeTag::Equal => {
-                        line_no += 1;
-                    }
-                    similar::ChangeTag::Delete => {}
-                }
-            }
-            lines
-        });
-        behavioral.extend(extract_behavioral_guards(
+        analyze_dirty_file(
+            &mut work,
+            opts.workspace_root,
+            &target_repo,
+            &bids,
             &rel,
-            &cur_text,
-            inserted_lines.as_ref(),
-        ));
-        let symbols: BTreeSet<String> = defs.into_iter().map(|(_, e)| e.src).collect();
-        for sym in symbols {
-            let raw_refs = work.take_symbol_refs(&sym, None)?;
-            for (r_bid, r_edge) in work.checked(raw_refs)? {
-                let consumer = work.rows[&r_bid]["repo"].as_str().unwrap_or("");
-                if consumer != target_repo {
-                    exposed
-                        .entry(consumer.to_string())
-                        .or_default()
-                        .insert(r_edge.proof["path"].as_str().unwrap_or("").to_string());
-                }
-            }
-        }
+            &full,
+            &mut acc,
+        )?;
     }
     let summary = work.summary();
     let ov_id = format!(
         "ov_{}",
-        &digest(&json!([opts.base_view, target_repo, file_hashes]))[..12]
+        &digest(&json!([opts.base_view, target_repo, acc.file_hashes]))[..12]
     );
-    let exposed_list: Vec<Value> = exposed
+    let exposed_list: Vec<Value> = acc
+        .exposed
         .into_iter()
         .map(|(repo, files)| {
             json!({
@@ -645,9 +659,9 @@ pub fn overlay(
         "overlay_id": ov_id,
         "base_view": opts.base_view,
         "repo": target_repo,
-        "dirty_files": file_hashes,
-        "symbol_signature_delta": sig_deltas,
-        "behavioral_deltas": behavioral.into_iter().collect::<Vec<_>>(),
+        "dirty_files": acc.file_hashes,
+        "symbol_signature_delta": acc.sig_deltas,
+        "behavioral_deltas": acc.behavioral.into_iter().collect::<Vec<_>>(),
         "exposed_external_pins": exposed_list,
         "boundary_ratchet": if opts.check_contracts { "NOT_RUN" } else { "SKIPPED" },
         "coverage": summary["coverage"],
@@ -749,60 +763,30 @@ fn direct_repo_consumers(
     Ok((out, truncated))
 }
 
-pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) -> Result<Value> {
-    if !(10..=1000).contains(&opts.max_lines_per_pr) {
-        return Err(LinchpinError::Usage(
-            "max_lines_per_pr must be 10..1000".to_string(),
-        ));
-    }
-    let mut work = Investigation::open(store, opts.view, 500, scope)?;
-    let symbol = resolve_focus(&mut work, opts.target_symbol)?.ok_or_else(|| {
-        LinchpinError::Usage(format!(
-            "cannot resolve target symbol {:?}",
-            opts.target_symbol
-        ))
-    })?;
-    let mut sset = BTreeSet::new();
-    sset.insert(symbol.clone());
-    work.resolve(&sset)?;
-    let Some(Some((def_bid, _))) = work.definitions.get(&symbol).cloned() else {
-        return Err(LinchpinError::Usage(format!(
-            "symbol definition unavailable or ambiguous: {symbol:?}"
-        )));
-    };
-    let provider_repo = work.rows[&def_bid]["repo"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let raw_refs = work.take_symbol_refs(&symbol, None)?;
-    let checked_refs = work.checked(raw_refs)?;
-    let mut by_repo: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
-    for (bid, edge) in checked_refs {
-        let consumer = work.rows[&bid]["repo"].as_str().unwrap_or("");
-        if consumer != provider_repo && !consumer.is_empty() {
-            let entry = by_repo.entry(consumer.to_string()).or_default();
-            entry
-                .0
-                .insert(edge.proof["path"].as_str().unwrap_or("").to_string());
-            entry.1 += 1;
-        }
-    }
+struct ConsumerGraph {
+    nodes: BTreeSet<String>,
+    edges: BTreeSet<(String, String)>,
+}
 
-    // Build transitive consumer DAG across the view using petgraph.
+fn build_consumer_graph(
+    work: &mut Investigation<'_>,
+    provider_repo: &str,
+    initial_consumers: &BTreeMap<String, (BTreeSet<String>, usize)>,
+) -> Result<ConsumerGraph> {
     let mut all_nodes = BTreeSet::new();
-    all_nodes.insert(provider_repo.clone());
+    all_nodes.insert(provider_repo.to_string());
     let mut edges: BTreeSet<(String, String)> = BTreeSet::new();
     let mut queue: Vec<String> = Vec::new();
-    for consumer in by_repo.keys() {
+    for consumer in initial_consumers.keys() {
         all_nodes.insert(consumer.clone());
-        edges.insert((provider_repo.clone(), consumer.clone()));
+        edges.insert((provider_repo.to_string(), consumer.clone()));
         queue.push(consumer.clone());
     }
     let mut expanded: BTreeSet<String> = BTreeSet::new();
-    expanded.insert(provider_repo.clone());
-    let mark_trunc = |work: &mut Investigation<'_>, target: &str, detail: &str| {
-        work.truncated = true;
-        work.gaps.insert(Gap::new("WAVE_TRUNCATED", target, detail));
+    expanded.insert(provider_repo.to_string());
+    let mark_trunc = |w: &mut Investigation<'_>, target: &str, detail: &str| {
+        w.truncated = true;
+        w.gaps.insert(Gap::new("WAVE_TRUNCATED", target, detail));
     };
     while let Some(cur) = queue.pop() {
         if expanded.contains(&cur) {
@@ -810,26 +794,22 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
         }
         if all_nodes.len() >= 128 {
             mark_trunc(
-                &mut work,
-                &provider_repo,
+                work,
+                provider_repo,
                 "consumer graph exceeded 128-node bound",
             );
             break;
         }
         expanded.insert(cur.clone());
-        let (downstream_repos, hops_truncated) = direct_repo_consumers(&mut work, &cur)?;
+        let (downstream_repos, hops_truncated) = direct_repo_consumers(work, &cur)?;
         if hops_truncated {
-            mark_trunc(
-                &mut work,
-                &cur,
-                "reverse package traversal exceeded 4-hop bound",
-            );
+            mark_trunc(work, &cur, "reverse package traversal exceeded 4-hop bound");
         }
         for downstream in downstream_repos {
             if !all_nodes.contains(&downstream) && all_nodes.len() >= 128 {
                 mark_trunc(
-                    &mut work,
-                    &provider_repo,
+                    work,
+                    provider_repo,
                     "consumer graph exceeded 128-node bound",
                 );
                 continue;
@@ -841,15 +821,26 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
             }
         }
     }
+    Ok(ConsumerGraph {
+        nodes: all_nodes,
+        edges,
+    })
+}
 
+fn compute_scc_layers(
+    work: &mut Investigation<'_>,
+    provider_repo: &str,
+    graph: &ConsumerGraph,
+) -> (BTreeSet<String>, BTreeMap<String, usize>, Vec<String>) {
     let mut dag: DiGraphMap<&str, ()> = DiGraphMap::new();
-    for n in &all_nodes {
+    for n in &graph.nodes {
         dag.add_node(n.as_str());
     }
-    for (u, v) in &edges {
+    for (u, v) in &graph.edges {
         dag.add_edge(u.as_str(), v.as_str(), ());
     }
-    let self_loops: BTreeSet<&str> = edges
+    let self_loops: BTreeSet<&str> = graph
+        .edges
         .iter()
         .filter(|(u, v)| u == v)
         .map(|(u, _)| u.as_str())
@@ -864,7 +855,7 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
             sorted.sort_unstable();
             work.gaps.insert(Gap::new(
                 "CYCLE_DETECTED",
-                &provider_repo,
+                provider_repo,
                 format!("dependency cycle: {}", sorted.join(" -> ")),
             ));
             cyclic_nodes.extend(sorted.into_iter().map(String::from));
@@ -874,7 +865,7 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
         }
     }
     // Topological longest-path layering over the condensed DAG so downstream nodes always trail cycles.
-    let prov_scc = node_scc.get(&provider_repo).copied();
+    let prov_scc = node_scc.get(provider_repo).copied();
     let mut scc_layer = BTreeMap::new();
     if let Some(p) = prov_scc {
         scc_layer.insert(p, 0);
@@ -891,9 +882,10 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
         }
     }
     let max_acyclic = scc_layer.values().copied().max().unwrap_or(0);
-    let consumers: Vec<String> = all_nodes
+    let consumers: Vec<String> = graph
+        .nodes
         .iter()
-        .filter(|n| n.as_str() != provider_repo.as_str())
+        .filter(|n| n.as_str() != provider_repo)
         .cloned()
         .collect();
     let layer: BTreeMap<String, usize> = consumers
@@ -908,6 +900,47 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
             )
         })
         .collect();
+    (cyclic_nodes, layer, consumers)
+}
+
+pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) -> Result<Value> {
+    if !(10..=1000).contains(&opts.max_lines_per_pr) {
+        return Err(LinchpinError::Usage(
+            "max_lines_per_pr must be 10..1000".to_string(),
+        ));
+    }
+    let mut work = Investigation::open(store, opts.view, 500, scope)?;
+    let symbol = resolve_focus(&mut work, opts.target_symbol)?.ok_or_else(|| {
+        LinchpinError::Usage(format!(
+            "cannot resolve target symbol {:?}",
+            opts.target_symbol
+        ))
+    })?;
+    work.resolve(&BTreeSet::from([symbol.clone()]))?;
+    let Some(Some((def_bid, _))) = work.definitions.get(&symbol).cloned() else {
+        return Err(LinchpinError::Usage(format!(
+            "symbol definition unavailable or ambiguous: {symbol:?}"
+        )));
+    };
+    let provider_repo = work.rows[&def_bid]["repo"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let raw_refs = work.take_symbol_refs(&symbol, None)?;
+    let mut by_repo: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
+    for (bid, edge) in work.checked(raw_refs)? {
+        let consumer = work.rows[&bid]["repo"].as_str().unwrap_or("");
+        if consumer != provider_repo && !consumer.is_empty() {
+            let entry = by_repo.entry(consumer.to_string()).or_default();
+            entry
+                .0
+                .insert(edge.proof["path"].as_str().unwrap_or("").to_string());
+            entry.1 += 1;
+        }
+    }
+
+    let graph = build_consumer_graph(&mut work, &provider_repo, &by_repo)?;
+    let (cyclic_nodes, layer, consumers) = compute_scc_layers(&mut work, &provider_repo, &graph);
 
     let summary = work.summary();
     let blocked = !summary["gaps"].as_array().is_none_or(Vec::is_empty)
@@ -951,7 +984,12 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
     }))
 }
 
-type RuntimeRepos = (BTreeMap<String, usize>, Vec<Value>, Vec<Value>, bool);
+struct RuntimeRepos {
+    repos: BTreeMap<String, usize>,
+    spans: Vec<Value>,
+    gaps: Vec<Value>,
+    truncated: bool,
+}
 
 fn collect_runtime_repos(
     store: &dyn Store,
@@ -968,7 +1006,12 @@ fn collect_runtime_repos(
             .iter()
             .map(serde_json::to_value)
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        return Ok((BTreeMap::new(), Vec::new(), g, work.truncated));
+        return Ok(RuntimeRepos {
+            repos: BTreeMap::new(),
+            spans: Vec::new(),
+            gaps: g,
+            truncated: work.truncated,
+        });
     }
     let opts = WalkOptions {
         reverse: false,
@@ -1055,7 +1098,12 @@ fn collect_runtime_repos(
     let gaps = res["gaps"].as_array().cloned().unwrap_or_default();
     let truncated = res["truncated"].as_bool().unwrap_or(false)
         || res["frontier_remaining"].as_bool().unwrap_or(false);
-    Ok((repo_dists, matched_spans, gaps, truncated))
+    Ok(RuntimeRepos {
+        repos: repo_dists,
+        spans: matched_spans,
+        gaps,
+        truncated,
+    })
 }
 
 pub fn bisect(
@@ -1075,12 +1123,10 @@ pub fn bisect(
             "service must start with 'service:'".to_string(),
         ));
     }
-    let (head_repos, head_spans, head_gaps, head_trunc) =
-        collect_runtime_repos(store, head_view, service, fault_span, depth, scope)?;
-    let (base_repos, base_spans, base_gaps, base_trunc) =
-        collect_runtime_repos(store, base_view, service, fault_span, depth, scope)?;
-    let mut repo_hops: BTreeMap<String, usize> = base_repos;
-    for (r, d) in head_repos {
+    let head = collect_runtime_repos(store, head_view, service, fault_span, depth, scope)?;
+    let base = collect_runtime_repos(store, base_view, service, fault_span, depth, scope)?;
+    let mut repo_hops: BTreeMap<String, usize> = base.repos;
+    for (r, d) in head.repos {
         repo_hops
             .entry(r)
             .and_modify(|cur| *cur = (*cur).min(d))
@@ -1130,8 +1176,8 @@ pub fn bisect(
     suspects.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
     let suspect_changes: Vec<Value> = suspects.into_iter().map(|s| s.3).collect();
     let coverage = if implicated.is_empty()
-        || head_trunc
-        || base_trunc
+        || head.truncated
+        || base.truncated
         || suspect_changes
             .iter()
             .any(|s| s["coverage"].as_str() == Some("partial"))
@@ -1140,8 +1186,8 @@ pub fn bisect(
     } else {
         "indexed_scope"
     };
-    let mut all_gaps = head_gaps;
-    for g in base_gaps {
+    let mut all_gaps = head.gaps;
+    for g in base.gaps {
         if !all_gaps.contains(&g) {
             all_gaps.push(g);
         }
@@ -1149,7 +1195,7 @@ pub fn bisect(
     Ok(json!({
         "service": service,
         "fault_span": fault_span,
-        "matched_spans": if head_spans.is_empty() { base_spans } else { head_spans },
+        "matched_spans": if head.spans.is_empty() { base.spans } else { head.spans },
         "base_view": base_view,
         "head_view": head_view,
         "implicated_repos": implicated,

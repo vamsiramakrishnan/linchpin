@@ -364,10 +364,17 @@ fn resolve_cli_scope() -> Result<AuthorizedScope> {
     Ok(policy.authorize(&u, &w, &lane).scope())
 }
 
-async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
-    let scope = resolve_cli_scope()?;
+fn require_unrestricted(scope: &AuthorizedScope) -> Result<()> {
+    if !scope.is_unrestricted() {
+        return Err(LinchpinError::Forbidden(
+            "ingest and pointer operations require unrestricted local access".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value, bool, ExitKind)> {
     let mut strict = false;
-    let mut kind = ExitKind::Default;
     let value = match cmd {
         Commands::Search {
             text,
@@ -380,10 +387,10 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             strict = require_complete;
             let store = open_store()?;
             if zoekt {
-                run_zoekt_search(store.as_ref(), &view, &text, repo.as_deref(), limit, &scope)
+                run_zoekt_search(store.as_ref(), &view, &text, repo.as_deref(), limit, scope)
                     .await?
             } else {
-                run_search(store.as_ref(), &view, &text, repo.as_deref(), limit, &scope)?
+                run_search(store.as_ref(), &view, &text, repo.as_deref(), limit, scope)?
             }
         }
         Commands::Refs {
@@ -409,7 +416,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
                     encoding: encoding.as_deref(),
                     limit,
                 },
-                &scope,
+                scope,
             )?
         }
         Commands::Query {
@@ -436,7 +443,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
                     limit,
                     kinds: (!krefs.is_empty()).then_some(krefs.as_slice()),
                 },
-                &scope,
+                scope,
             )?
         }
         Commands::Diff {
@@ -456,7 +463,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
                 &repo,
                 depth,
                 limit,
-                &scope,
+                scope,
             )?;
             if brief {
                 brief_diff(&res)
@@ -465,20 +472,12 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             }
         }
         Commands::Ingest { manifest, base } => {
-            if !scope.is_unrestricted() {
-                return Err(LinchpinError::Forbidden(
-                    "ingest and pointer operations require unrestricted local access".to_string(),
-                ));
-            }
+            require_unrestricted(scope)?;
             ingest(open_store()?.as_ref(), &manifest, base.as_deref())?
         }
-        Commands::View { name } => filter_view_for_scope(open_store()?.view(&name)?, &scope),
+        Commands::View { name } => filter_view_for_scope(open_store()?.view(&name)?, scope),
         Commands::Pointer { action } => {
-            if !scope.is_unrestricted() {
-                return Err(LinchpinError::Forbidden(
-                    "ingest and pointer operations require unrestricted local access".to_string(),
-                ));
-            }
+            require_unrestricted(scope)?;
             let store = open_store()?;
             let info = match action {
                 PointerAction::Set {
@@ -493,6 +492,102 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
             };
             serde_json::to_value(info)?
         }
+        _ => {
+            return Err(LinchpinError::Usage(
+                "unexpected command routed to query dispatcher".to_string(),
+            ));
+        }
+    };
+    Ok((value, strict, ExitKind::Default))
+}
+
+fn run_primitive_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value, bool, ExitKind)> {
+    let mut strict = false;
+    let value = match cmd {
+        Commands::Capsule {
+            view,
+            focus,
+            radius_hops,
+            max_tokens,
+            workspace_root,
+            policy,
+            require_complete,
+        } => {
+            strict = require_complete;
+            capsule(
+                open_store()?.as_ref(),
+                &CapsuleOptions {
+                    view: &view,
+                    focus: &focus,
+                    radius_hops,
+                    max_tokens,
+                    include: None,
+                    workspace_root: workspace_root.as_deref(),
+                    presubmit_policy: Some(&policy),
+                },
+                scope,
+            )?
+        }
+        Commands::Overlay {
+            base_view,
+            workspace_root,
+            dirty_paths,
+            repo,
+        } => overlay(
+            open_store()?.as_ref(),
+            &OverlayOptions {
+                base_view: &base_view,
+                workspace_root: &workspace_root,
+                dirty_paths: &dirty_paths,
+                repo: repo.as_deref(),
+                check_contracts: true,
+            },
+            scope,
+        )?,
+        Commands::Wave {
+            view,
+            symbol,
+            intent,
+            max_lines,
+            design_doc_threshold,
+        } => wave(
+            open_store()?.as_ref(),
+            &WaveOptions {
+                view: &view,
+                target_symbol: &symbol,
+                intent: &intent,
+                max_lines_per_pr: max_lines,
+                design_doc_threshold,
+            },
+            scope,
+        )?,
+        Commands::Bisect {
+            base_view,
+            head_view,
+            service,
+            fault_span,
+            depth,
+        } => bisect(
+            open_store()?.as_ref(),
+            &base_view,
+            &head_view,
+            &service,
+            fault_span.as_deref(),
+            depth,
+            scope,
+        )?,
+        _ => {
+            return Err(LinchpinError::Usage(
+                "unexpected command routed to primitive dispatcher".to_string(),
+            ));
+        }
+    };
+    Ok((value, strict, ExitKind::Default))
+}
+
+fn run_delivery_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value, bool, ExitKind)> {
+    let mut kind = ExitKind::Default;
+    let value = match cmd {
         Commands::Check {
             names,
             plan,
@@ -522,7 +617,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
                     plan_path: &plan,
                     execute: run,
                 },
-                &scope,
+                scope,
             )?
         }
         Commands::Ratchet {
@@ -539,78 +634,6 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
                 proposed.as_deref(),
             )?)?
         }
-        Commands::Capsule {
-            view,
-            focus,
-            radius_hops,
-            max_tokens,
-            workspace_root,
-            policy,
-            require_complete,
-        } => {
-            strict = require_complete;
-            capsule(
-                open_store()?.as_ref(),
-                &CapsuleOptions {
-                    view: &view,
-                    focus: &focus,
-                    radius_hops,
-                    max_tokens,
-                    include: None,
-                    workspace_root: workspace_root.as_deref(),
-                    presubmit_policy: Some(&policy),
-                },
-                &scope,
-            )?
-        }
-        Commands::Overlay {
-            base_view,
-            workspace_root,
-            dirty_paths,
-            repo,
-        } => overlay(
-            open_store()?.as_ref(),
-            &OverlayOptions {
-                base_view: &base_view,
-                workspace_root: &workspace_root,
-                dirty_paths: &dirty_paths,
-                repo: repo.as_deref(),
-                check_contracts: true,
-            },
-            &scope,
-        )?,
-        Commands::Wave {
-            view,
-            symbol,
-            intent,
-            max_lines,
-            design_doc_threshold,
-        } => wave(
-            open_store()?.as_ref(),
-            &WaveOptions {
-                view: &view,
-                target_symbol: &symbol,
-                intent: &intent,
-                max_lines_per_pr: max_lines,
-                design_doc_threshold,
-            },
-            &scope,
-        )?,
-        Commands::Bisect {
-            base_view,
-            head_view,
-            service,
-            fault_span,
-            depth,
-        } => bisect(
-            open_store()?.as_ref(),
-            &base_view,
-            &head_view,
-            &service,
-            fault_span.as_deref(),
-            depth,
-            &scope,
-        )?,
         Commands::Oracle {
             work_dir,
             target,
@@ -656,7 +679,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
                     secret: None,
                     allow_unsigned: allow_unsigned_local,
                 },
-                &scope,
+                scope,
             )?
         }
         Commands::Replay {
@@ -680,7 +703,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
                     allow_unsigned: allow_unsigned_local,
                     secret: None,
                 },
-                &scope,
+                scope,
             )?
         }
         Commands::VerifyRollout {
@@ -725,6 +748,37 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
                 },
             )?
         }
+        _ => {
+            return Err(LinchpinError::Usage(
+                "unexpected command routed to delivery dispatcher".to_string(),
+            ));
+        }
+    };
+    Ok((value, false, kind))
+}
+
+async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
+    let scope = resolve_cli_scope()?;
+    let (value, strict, kind) = match &cmd {
+        Commands::Search { .. }
+        | Commands::Refs { .. }
+        | Commands::Query { .. }
+        | Commands::Diff { .. }
+        | Commands::Ingest { .. }
+        | Commands::View { .. }
+        | Commands::Pointer { .. } => run_query_cmd(cmd, &scope).await?,
+        Commands::Capsule { .. }
+        | Commands::Overlay { .. }
+        | Commands::Wave { .. }
+        | Commands::Bisect { .. } => run_primitive_cmd(cmd, &scope)?,
+        Commands::Check { .. }
+        | Commands::Results { .. }
+        | Commands::Presubmit { .. }
+        | Commands::Ratchet { .. }
+        | Commands::Oracle { .. }
+        | Commands::VerifyPr { .. }
+        | Commands::Replay { .. }
+        | Commands::VerifyRollout { .. } => run_delivery_cmd(cmd, &scope)?,
         Commands::Serve { .. } | Commands::Mcp { .. } => {
             return Err(LinchpinError::Usage(
                 "serve and mcp commands are dispatched directly".to_string(),
