@@ -52,12 +52,35 @@ pub fn open_store_readonly() -> Result<Box<dyn Store>> {
     open_store_mode(true)
 }
 
-/// Removes unauthorized targets and unauthorized provider entries in `pins` (Invariant B5).
+fn denied_from_targets(
+    raw_targets: &[Value],
+    scope: &AuthorizedScope,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut denied_nodes = BTreeSet::new();
+    let mut denied_repos = BTreeSet::new();
+    for r in raw_targets {
+        let is_evidence = r.get("status").and_then(Value::as_str) == Some("evidence");
+        let repo_name = r.get("repo").and_then(Value::as_str).unwrap_or("");
+        if !scope.is_unrestricted() && !is_evidence && !scope.allows_repo(repo_name) {
+            if !repo_name.is_empty() {
+                denied_repos.insert(repo_name.to_string());
+                if let Ok(rid) = repo_id(repo_name) {
+                    denied_nodes.insert(rid);
+                }
+            }
+            denied_nodes.extend(target_identities(r));
+        }
+    }
+    (denied_nodes, denied_repos)
+}
+
+/// Removes unauthorized targets, unauthorized provider entries in `pins`, and denied-referencing gaps (Invariant B5).
 pub fn filter_view_for_scope(mut data: Value, scope: &AuthorizedScope) -> Value {
     if scope.is_unrestricted() {
         return data;
     }
     if let Some(targets) = data.get_mut("targets").and_then(Value::as_array_mut) {
+        let (denied_nodes, denied_repos) = denied_from_targets(targets, scope);
         targets.retain(|t| {
             t.get("status").and_then(Value::as_str) == Some("evidence")
                 || scope.allows_repo(t.get("repo").and_then(Value::as_str).unwrap_or(""))
@@ -65,6 +88,18 @@ pub fn filter_view_for_scope(mut data: Value, scope: &AuthorizedScope) -> Value 
         for t in targets.iter_mut() {
             if let Some(pins) = t.get_mut("pins").and_then(Value::as_object_mut) {
                 pins.retain(|provider, _| scope.allows_repo(provider));
+            }
+            if let Some(gaps) = t.get_mut("gaps").and_then(Value::as_array_mut) {
+                gaps.retain(|g| match serde_json::from_value::<Gap>(g.clone()) {
+                    Ok(gap) => gap_allowed(&gap, scope, &denied_nodes, &denied_repos),
+                    Err(_) => {
+                        let s = g.to_string();
+                        !denied_nodes
+                            .iter()
+                            .chain(denied_repos.iter())
+                            .any(|d| !d.is_empty() && s.contains(d.as_str()))
+                    }
+                });
             }
         }
     }
@@ -127,14 +162,23 @@ pub fn node_allowed(node: &str, scope: &AuthorizedScope, denied_nodes: &BTreeSet
     }
 }
 
-fn gap_allowed(gap: &Gap, scope: &AuthorizedScope, denied_nodes: &BTreeSet<String>) -> bool {
+fn gap_allowed(
+    gap: &Gap,
+    scope: &AuthorizedScope,
+    denied_nodes: &BTreeSet<String>,
+    denied_repos: &BTreeSet<String>,
+) -> bool {
     if scope.is_unrestricted() {
         return true;
     }
-    if !node_allowed(&gap.target, scope, denied_nodes) {
+    if denied_repos.contains(&gap.target) || !node_allowed(&gap.target, scope, denied_nodes) {
         return false;
     }
-    if denied_nodes.iter().any(|d| gap.detail.contains(d.as_str())) {
+    if denied_nodes
+        .iter()
+        .chain(denied_repos.iter())
+        .any(|d| !d.is_empty() && gap.detail.contains(d.as_str()))
+    {
         return false;
     }
     gap.detail
@@ -177,6 +221,7 @@ pub struct Investigation<'a> {
     pub batches: Vec<String>,
     pub scip_batches: Vec<String>,
     pub denied_nodes: BTreeSet<String>,
+    pub denied_repos: BTreeSet<String>,
     max_scan: usize,
     deployment_versions: BTreeMap<String, BTreeSet<String>>,
 }
@@ -195,8 +240,8 @@ impl<'a> Investigation<'a> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let (denied_nodes, denied_repos) = denied_from_targets(&raw_targets, scope);
         let mut rows = BTreeMap::new();
-        let mut denied_nodes = BTreeSet::new();
         for r in raw_targets {
             let is_evidence = r.get("status").and_then(Value::as_str) == Some("evidence");
             let repo_name = r.get("repo").and_then(Value::as_str).unwrap_or("");
@@ -204,8 +249,6 @@ impl<'a> Investigation<'a> {
                 if let Some(bid) = r.get("batch").and_then(Value::as_str) {
                     rows.insert(bid.to_string(), r);
                 }
-            } else {
-                denied_nodes.extend(target_identities(&r));
             }
         }
         let mut repos: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -223,7 +266,7 @@ impl<'a> Investigation<'a> {
                 .flatten()
             {
                 if let Ok(gap) = serde_json::from_value::<Gap>(g.clone()) {
-                    if gap_allowed(&gap, scope, &denied_nodes) {
+                    if gap_allowed(&gap, scope, &denied_nodes, &denied_repos) {
                         gaps.insert(gap);
                     }
                 }
@@ -275,6 +318,7 @@ impl<'a> Investigation<'a> {
             batches,
             scip_batches,
             denied_nodes,
+            denied_repos,
             max_scan: (limit.saturating_mul(10)).max(1000),
             deployment_versions: BTreeMap::new(),
         })
@@ -418,13 +462,17 @@ impl<'a> Investigation<'a> {
                 )?;
                 let mut versions = BTreeSet::new();
                 for (_, x) in incoming {
-                    if let Some(v) = x.proof.get("provider_version").and_then(Value::as_str) {
-                        versions.insert(v.to_string());
+                    if edge_allowed(&x, self.scope, &self.denied_nodes) {
+                        if let Some(v) = x.proof.get("provider_version").and_then(Value::as_str) {
+                            versions.insert(v.to_string());
+                        }
                     }
                 }
                 for (_, x) in outgoing {
-                    if let Some(v) = x.proof.get("consumer_version").and_then(Value::as_str) {
-                        versions.insert(v.to_string());
+                    if edge_allowed(&x, self.scope, &self.denied_nodes) {
+                        if let Some(v) = x.proof.get("consumer_version").and_then(Value::as_str) {
+                            versions.insert(v.to_string());
+                        }
                     }
                 }
                 self.deployment_versions.insert(e.src.clone(), versions);
@@ -577,14 +625,16 @@ impl<'a> Investigation<'a> {
                 .any(|r| r.get("status").and_then(Value::as_str) == Some("indexed")));
         }
         let target = vec![n.to_string()];
-        let out_hit = !self
+        let out_hit = self
             .store
-            .lookup(&self.batches, &target, false, None, 1)?
-            .is_empty();
-        let in_hit = !self
+            .lookup(&self.batches, &target, false, None, self.max_scan + 1)?
+            .into_iter()
+            .any(|(_, e)| edge_allowed(&e, self.scope, &self.denied_nodes));
+        let in_hit = self
             .store
-            .lookup(&self.batches, &target, true, None, 1)?
-            .is_empty();
+            .lookup(&self.batches, &target, true, None, self.max_scan + 1)?
+            .into_iter()
+            .any(|(_, e)| edge_allowed(&e, self.scope, &self.denied_nodes));
         if out_hit || in_hit {
             return Ok(true);
         }
@@ -595,7 +645,7 @@ impl<'a> Investigation<'a> {
 
     pub fn coverage(&mut self) -> EpistemicCoverage {
         for g in self.store.extra_gaps() {
-            if gap_allowed(&g, self.scope, &self.denied_nodes) {
+            if gap_allowed(&g, self.scope, &self.denied_nodes, &self.denied_repos) {
                 self.gaps.insert(g);
             }
         }
