@@ -319,6 +319,7 @@ impl<'a> Investigation<'a> {
             if let Some(bid) = bid_opt {
                 batches.push(bid.to_string());
             }
+            let mut row_had_gap = false;
             for g in r
                 .get("gaps")
                 .and_then(Value::as_array)
@@ -327,6 +328,7 @@ impl<'a> Investigation<'a> {
             {
                 if let Ok(gap) = serde_json::from_value::<Gap>(g.clone()) {
                     if gap_allowed(&gap, scope, &denied_nodes, &denied_repos) {
+                        row_had_gap = true;
                         gaps.insert(gap);
                     }
                 }
@@ -341,10 +343,19 @@ impl<'a> Investigation<'a> {
             } else {
                 owners.entry(rname.to_string()).or_insert(None);
             }
-            if r.get("status").and_then(Value::as_str) == Some("indexed") {
+            let status = r.get("status").and_then(Value::as_str);
+            if status == Some("indexed") {
                 if let Some(bid) = bid_opt {
                     scip_batches.push(bid.to_string());
                 }
+            } else if !row_had_gap {
+                let target_name = r.get("target").and_then(Value::as_str).unwrap_or("unknown");
+                let status_str = status.unwrap_or("missing");
+                gaps.insert(Gap::new(
+                    "UNINDEXED",
+                    format!("{rname}:{target_name}"),
+                    format!("target status is {status_str}"),
+                ));
             }
         }
         for r in &kept {

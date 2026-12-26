@@ -792,3 +792,127 @@ fn b2_batchless_unindexed_target_gaps_are_not_swallowed() {
         .iter()
         .any(|g| g["code"] == "UNINDEXED" && g["detail"] == "missing batch artifact"));
 }
+
+#[test]
+fn b2_non_indexed_target_without_explicit_gaps_forces_partial_and_exit_3() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("unindexed.sqlite");
+    let store = SQLiteStore::open(db.to_str().unwrap()).unwrap();
+    let v1 = json!({
+        "version": 1,
+        "view": "v1",
+        "targets": [{
+            "repo": "demo/pricing",
+            "target": "ts",
+            "status": "unindexed",
+            "commit": "1".repeat(40),
+            "files": {},
+            "gaps": []
+        }]
+    });
+    store.publish("v1", &v1, &BTreeMap::new()).unwrap();
+
+    let scope = AuthorizedScope::unrestricted_local();
+    let q = query(
+        &store,
+        &QueryRequest {
+            view: "v1",
+            op: Operation::Direct,
+            node: "repo:demo/pricing",
+            to: None,
+            depth: 1,
+            limit: 50,
+            kinds: None,
+        },
+        &scope,
+    )
+    .unwrap();
+    assert_eq!(q["coverage"], "partial", "expected partial coverage: {q}");
+    assert!(
+        q["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["code"] == "UNINDEXED" && g["target"] == "demo/pricing:ts"),
+        "expected synthesized UNINDEXED gap for demo/pricing:ts: {q}"
+    );
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_linchpin"));
+    for k in [
+        "LINCHPIN_DB",
+        "LINCHPIN_AUTH_POLICY",
+        "LINCHPIN_USER",
+        "LINCHPIN_WORKLOAD",
+        "LINCHPIN_LANE",
+        "DEPWALK_DB",
+        "DEPWALK_AUTH_POLICY",
+        "DEPWALK_USER",
+        "DEPWALK_WORKLOAD",
+        "DEPWALK_LANE",
+    ] {
+        cmd.env_remove(k);
+    }
+    let out = cmd
+        .env("LINCHPIN_DB", &db)
+        .args([
+            "query",
+            "direct",
+            "repo:demo/pricing",
+            "--view",
+            "v1",
+            "--require-complete",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Zero-oracle B5: denied unindexed target must NOT force partial coverage for bob.
+    let v2 = json!({
+        "version": 1,
+        "view": "v2",
+        "targets": [
+            pricing_row(),
+            {
+                "repo": "demo/shop",
+                "target": "ts",
+                "status": "unindexed",
+                "commit": "2".repeat(40),
+                "files": {},
+                "gaps": []
+            }
+        ]
+    });
+    store
+        .publish(
+            "v2",
+            &v2,
+            &BTreeMap::from([("b-pricing".to_string(), Batch::default())]),
+        )
+        .unwrap();
+    let bob = bob_scope();
+    let q_bob = query(
+        &store,
+        &QueryRequest {
+            view: "v2",
+            op: Operation::Direct,
+            node: "repo:demo/pricing",
+            to: None,
+            depth: 1,
+            limit: 50,
+            kinds: None,
+        },
+        &bob,
+    )
+    .unwrap();
+    assert_eq!(
+        q_bob["coverage"], "indexed_scope",
+        "denied unindexed target leaked into bob coverage: {q_bob}"
+    );
+    assert_eq!(q_bob["gaps"], json!([]));
+}
