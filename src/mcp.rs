@@ -380,15 +380,14 @@ async fn dispatch_tool(
     }
 }
 
-pub async fn run_stdio_mcp(
+pub async fn run_mcp_io<R: BufRead, W: Write>(
+    mut reader: R,
+    writer: W,
     store: &dyn Store,
     scope: &AuthorizedScope,
     workspace_root: Option<&Path>,
 ) -> Result<()> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let mut out = io::BufWriter::new(writer);
     let mut emit = |v: Value| -> Result<()> {
         writeln!(out, "{v}")?;
         out.flush()?;
@@ -470,4 +469,14 @@ pub async fn run_stdio_mcp(
         emit(response)?;
     }
     Ok(())
+}
+
+pub async fn run_stdio_mcp(
+    store: &dyn Store,
+    scope: &AuthorizedScope,
+    workspace_root: Option<&Path>,
+) -> Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_mcp_io(stdin.lock(), stdout.lock(), store, scope, workspace_root).await
 }
