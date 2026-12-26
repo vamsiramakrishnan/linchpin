@@ -1,0 +1,9 @@
+{
+  "sbom": [
+    "demo.spdx.json",
+    "demo.cdx.json"
+  ],
+  "guac": "guac.json",
+  "osv": "osv.json",
+  "npm": "npm-tree.json"
+}

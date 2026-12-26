@@ -1,0 +1,21 @@
+{
+  "view": "head",
+  "targets": [
+    {
+      "repo": "demo/pricing",
+      "target": "ts",
+      "commit": "962cc0b5de5c143233f63fa3efd04479c61aba5f",
+      "indexer": "scip-typescript",
+      "status": "indexed",
+      "verified": true,
+      "scip": "pricing-next/index.scip",
+      "sha256": "093a5fe099402bedefdebb02dbabb3c7ee298c061fc18ba0acf201a1f991e91d",
+      "sources": "pricing-next",
+      "checksums": {
+        "index.ts": "c75f936315858cdfdf77e86392e3537016c64ad4e0352a42db984d454b1ff275"
+      }
+    }
+  ],
+  "runtime": null,
+  "supply": null
+}

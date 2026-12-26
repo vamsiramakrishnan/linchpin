@@ -1,0 +1,10 @@
+openapi: 3.1.0
+info: {title: Pricing, version: 1.0.0}
+paths:
+  /v1/quotes/{sku}:
+    get:
+      operationId: quote
+      parameters:
+        - {name: sku, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Quote found}

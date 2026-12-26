@@ -1,0 +1,2 @@
+filegroup(name = "shop", srcs = [":pricing", "shop.ts"])
+filegroup(name = "pricing", srcs = ["pricing.ts"])

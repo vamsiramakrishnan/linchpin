@@ -1,0 +1,46 @@
+[package]
+name = "linchpin"
+version = "0.3.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Linchpin 0.3.0 (Rust): Cross-Repository Symbol, Build-Pin & Delivery Verification"
+
+[[bin]]
+name = "linchpin"
+path = "src/main.rs"
+
+[lib]
+name = "linchpin"
+path = "src/lib.rs"
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+libc = "0.2"
+percent-encoding = "2"
+prost = "0.13"
+quick-xml = "0.37"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+roaring = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+similar = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+proptest = "1"

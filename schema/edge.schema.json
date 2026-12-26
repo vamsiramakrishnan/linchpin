@@ -1,0 +1,332 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Linchpin evidence edge v1",
+  "type": "object",
+  "required": [
+    "src",
+    "kind",
+    "dst",
+    "proof",
+    "batch",
+    "repo",
+    "target",
+    "commit"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "src": {
+      "type": "string"
+    },
+    "dst": {
+      "type": "string"
+    },
+    "kind": {
+      "enum": [
+        "affected_by",
+        "build_depends_on",
+        "built_from",
+        "consumes",
+        "contains_package",
+        "defined_in",
+        "depends_on",
+        "implemented_by",
+        "includes",
+        "observed_event",
+        "observed_rpc",
+        "observed_use",
+        "references",
+        "repo_depends_on",
+        "runs"
+      ]
+    },
+    "repo": {
+      "type": "string"
+    },
+    "commit": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "proof": {
+      "type": "object"
+    },
+    "batch": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "target": {
+      "type": "string"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "kind": {
+          "const": "references"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^file:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^scip:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "defined_in"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^scip:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^file:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "includes"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^repo:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^file:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "runs"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^service:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^pkg:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "built_from"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^pkg:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^repo:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "build_depends_on"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^build:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^build:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "contains_package"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^sbom:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^pkg:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "depends_on"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^pkg:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^pkg:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "affected_by"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^pkg:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^advisory:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "implemented_by"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^contract:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^service:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "consumes"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^service:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^contract:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "observed_use"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^service:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^contract:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "observed_rpc"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^service:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^service:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "observed_event"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^service:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^service:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "repo_depends_on"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^repo:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^repo:.+"
+        }
+      }
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": [
+              "references",
+              "defined_in"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "proof": {
+            "required": [
+              "path",
+              "range",
+              "position_encoding",
+              "roles",
+              "indexer",
+              "version"
+            ],
+            "properties": {
+              "range": {
+                "type": "array",
+                "minItems": 4,
+                "maxItems": 4,
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "commit": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}

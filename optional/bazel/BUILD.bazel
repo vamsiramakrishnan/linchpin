@@ -1,0 +1,11 @@
+filegroup(
+    name = "pricing",
+    srcs = ["pricing/package.json", "pricing/index.ts"],
+)
+
+sh_test(
+    name = "shop_test",
+    srcs = ["shop_test.sh"],
+    data = [":pricing", "shop/package.json", "shop/checkout.ts", "shop/preview.ts"],
+    size = "small",
+)

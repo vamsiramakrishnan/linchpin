@@ -1,0 +1,7 @@
+# This sample selects tests for the included Pricing and Shop fixtures only.
+mandatory = ["lint"]
+fallback = ["smells", "unit", "fuzz"]
+
+[repos]
+"demo/pricing" = ["consumer-guard"]
+"demo/shop" = ["rebuild"]

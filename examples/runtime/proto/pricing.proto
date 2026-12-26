@@ -1,0 +1,11 @@
+syntax = "proto3";
+package store.v1;
+service Pricing {
+  rpc Quote(QuoteRequest) returns (QuoteResponse);
+}
+message QuoteRequest {
+  string sku = 1;
+}
+message QuoteResponse {
+  int64 cents = 1;
+}

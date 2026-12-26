@@ -1,0 +1,38 @@
+{
+  "view": "go-demo",
+  "targets": [
+    {
+      "repo": "example.org/pricing",
+      "commit": "6499ea8da0bfb4d16deceb49a3bbe5ad9c1b41bd",
+      "target": "go",
+      "indexer": "scip-go",
+      "status": "indexed",
+      "verified": true,
+      "scip": "pricing/index.scip",
+      "sha256": "4653e9bbc9bcaf424fe8812ae1a654640fc199141024fdde89df578689619c86",
+      "sources": "pricing",
+      "checksums": {
+        "price.go": "e6257cc14d5692e422eafde86c15d9751c5efe4b807caf345946755181bbd94e"
+      },
+      "purl": "pkg:golang/example.org/pricing@v1.0.0"
+    },
+    {
+      "repo": "example.org/shop",
+      "commit": "9ff03ddd210c408fe5d4c8cb2f3514893c66598d",
+      "target": "go",
+      "indexer": "scip-go",
+      "status": "indexed",
+      "verified": true,
+      "scip": "shop/index.scip",
+      "sha256": "b75e8deb721efeea43207a93d7f32dba223c6e87c4a531326a00bda01b6fe725",
+      "sources": "shop",
+      "checksums": {
+        "checkout.go": "d383fbfff7692c96421aca5e3a869329891ad4c9121a2fae9766f4ede04e4c4f"
+      },
+      "purl": "pkg:golang/example.org/shop@v1.0.0",
+      "pins": {
+        "example.org/pricing": "6499ea8da0bfb4d16deceb49a3bbe5ad9c1b41bd"
+      }
+    }
+  ]
+}

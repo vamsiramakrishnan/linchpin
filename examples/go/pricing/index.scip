@@ -1,0 +1,9 @@
+
+zZ
+scip-go0.2.10index--module-version=v1.0.0'--repository-remote=example.org/pricingfile:///samples/go/pricing Ù
+price.goI?scip-go gomod example.org/pricing v1.0.0 `example.org/pricing`/B[Gscip-go gomod example.org/pricing v1.0.0 `example.org/pricing`/Quote().B
+Z local 0Blocal 1Blocal 0Blocal 1B…
+Gscip-go gomod example.org/pricing v1.0.0 `example.org/pricing`/Quote().(2Quote:1"go*+func Quote(unitCents int, quantity int) intc
+?scip-go gomod example.org/pricing v1.0.0 `example.org/pricing`/(#2pricing:"go*package pricing/
+local 0(=2	unitCents:"go*var unitCents int-
+local 1(=2quantity:"go*var quantity int"go0

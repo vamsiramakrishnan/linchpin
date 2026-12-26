@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Linchpin v1 canonical node ID",
+  "oneOf": [
+    {
+      "type": "string",
+      "pattern": "^advisory:.+"
+    },
+    {
+      "type": "string",
+      "pattern": "^build:.+"
+    },
+    {
+      "type": "string",
+      "pattern": "^contract:.+"
+    },
+    {
+      "type": "string",
+      "pattern": "^file:.+"
+    },
+    {
+      "type": "string",
+      "pattern": "^pkg:.+"
+    },
+    {
+      "type": "string",
+      "pattern": "^repo:.+"
+    },
+    {
+      "type": "string",
+      "pattern": "^sbom:.+"
+    },
+    {
+      "type": "string",
+      "pattern": "^scip:.+"
+    },
+    {
+      "type": "string",
+      "pattern": "^service:.+"
+    }
+  ]
+}

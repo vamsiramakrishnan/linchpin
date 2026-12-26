@@ -1,0 +1,48 @@
+{
+  "services": {
+    "shop": {
+      "service.name": "shop",
+      "service.namespace": "store",
+      "deployment.environment.name": "demo",
+      "service.version": "1.0.0"
+    },
+    "pricing": {
+      "service.name": "pricing",
+      "service.namespace": "store",
+      "deployment.environment.name": "demo",
+      "service.version": "1.0.0"
+    }
+  },
+  "contracts": [
+    {
+      "kind": "openapi",
+      "name": "store/pricing",
+      "file": "pricing.openapi.yaml",
+      "version": "1.0.0",
+      "sha256": "110c05f2b7bbfdbe4d4828490037ffab0f7256a39479264884d44e61bd8c3a05",
+      "provider": "pricing"
+    },
+    {
+      "kind": "protobuf",
+      "name": "store/pricing",
+      "file": "pricing.pb",
+      "version": "1.0.0",
+      "sha256": "9c8d8900d5c567b19040b4e326ae5fe3da6212c1fce677b4ce8309ae23a1c059",
+      "provider": "pricing"
+    },
+    {
+      "kind": "asyncapi",
+      "name": "store/pricing",
+      "file": "pricing.asyncapi.json",
+      "version": "1.0.0",
+      "sha256": "40d0e05f8695143df67eb85a08a053a8a70698ef62c1ac6e14e39fc0b2d850df",
+      "provider": "pricing",
+      "system": "kafka",
+      "consumers": {
+        "prices.changed.v1": [
+          "shop"
+        ]
+      }
+    }
+  ]
+}

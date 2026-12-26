@@ -1,0 +1,153 @@
+{
+  "data": {
+    "HasSBOM": [
+      {
+        "id": "29",
+        "algorithm": "sha256",
+        "digest": "f4979ad82dfbb79514698c1e9fb54bbe091af26adeeb6f5740fba1370ed173c3",
+        "includedDependencies": [
+          {
+            "id": "19",
+            "dependencyType": "UNKNOWN",
+            "justification": "Derived from SPDX DEPENDENCY_OF relationship",
+            "package": {
+              "namespaces": [
+                {
+                  "names": [
+                    {
+                      "versions": [
+                        {
+                          "purl": "pkg:npm/%40demo/shop@1.0.0"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "dependencyPackage": {
+              "namespaces": [
+                {
+                  "names": [
+                    {
+                      "versions": [
+                        {
+                          "purl": "pkg:npm/%40demo/pricing@1.0.0"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "id": "20",
+            "dependencyType": "UNKNOWN",
+            "justification": "Derived from SPDX CONTAINS relationship",
+            "package": {
+              "namespaces": [
+                {
+                  "names": [
+                    {
+                      "versions": [
+                        {
+                          "purl": "pkg:guac/pkg/shop"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "dependencyPackage": {
+              "namespaces": [
+                {
+                  "names": [
+                    {
+                      "versions": [
+                        {
+                          "purl": "pkg:npm/%40demo/pricing@1.0.0"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "id": "21",
+            "dependencyType": "UNKNOWN",
+            "justification": "Derived from SPDX CONTAINS relationship",
+            "package": {
+              "namespaces": [
+                {
+                  "names": [
+                    {
+                      "versions": [
+                        {
+                          "purl": "pkg:guac/pkg/shop"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "dependencyPackage": {
+              "namespaces": [
+                {
+                  "names": [
+                    {
+                      "versions": [
+                        {
+                          "purl": "pkg:npm/%40demo/shop@1.0.0"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "id": "22",
+            "dependencyType": "UNKNOWN",
+            "justification": "Derived from SPDX CONTAINS relationship",
+            "package": {
+              "namespaces": [
+                {
+                  "names": [
+                    {
+                      "versions": [
+                        {
+                          "purl": "pkg:guac/pkg/shop"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "dependencyPackage": {
+              "namespaces": [
+                {
+                  "names": [
+                    {
+                      "versions": [
+                        {
+                          "purl": "pkg:guac/files/sha1%3A0bffc19ef33d43ee2db3bc07b44275b6be580f26?filename=package-lock.json"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

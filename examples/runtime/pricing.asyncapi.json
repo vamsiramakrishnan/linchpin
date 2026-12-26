@@ -1,0 +1,18 @@
+{
+  "asyncapi": "3.0.0",
+  "info": {"title": "Price changed", "version": "1.0.0"},
+  "channels": {
+    "changed": {
+      "address": "prices.changed.v1",
+      "messages": {
+        "updated": {
+          "payload": {
+            "type": "object",
+            "properties": {"sku": {"type": "string"}, "cents": {"type": "integer"}}
+          }
+        }
+      }
+    }
+  },
+  "operations": {"publish": {"action": "send", "channel": {"$ref": "#/channels/changed"}}}
+}

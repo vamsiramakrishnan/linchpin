@@ -1,0 +1,216 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "shop"
+            }
+          },
+          {
+            "key": "service.namespace",
+            "value": {
+              "stringValue": "store"
+            }
+          },
+          {
+            "key": "deployment.environment.name",
+            "value": {
+              "stringValue": "demo"
+            }
+          },
+          {
+            "key": "service.version",
+            "value": {
+              "stringValue": "1.0.0"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "demo"
+          },
+          "spans": [
+            {
+              "traceId": "11111111111111111111111111111111",
+              "spanId": "1111111111111111",
+              "kind": 3,
+              "name": "GET",
+              "startTimeUnixNano": "1760000000000001000",
+              "endTimeUnixNano": "1760000000000029000",
+              "attributes": [
+                {
+                  "key": "http.request.method",
+                  "value": {
+                    "stringValue": "GET"
+                  }
+                }
+              ]
+            },
+            {
+              "traceId": "22222222222222222222222222222222",
+              "spanId": "3333333333333333",
+              "kind": 3,
+              "name": "store.v1.Pricing/Quote",
+              "startTimeUnixNano": "1760000000000003000",
+              "endTimeUnixNano": "1760000000000027000",
+              "attributes": [
+                {
+                  "key": "rpc.system.name",
+                  "value": {
+                    "stringValue": "grpc"
+                  }
+                },
+                {
+                  "key": "rpc.method",
+                  "value": {
+                    "stringValue": "store.v1.Pricing/Quote"
+                  }
+                }
+              ]
+            },
+            {
+              "traceId": "44444444444444444444444444444444",
+              "spanId": "6666666666666666",
+              "kind": 5,
+              "name": "process prices.changed.v1",
+              "startTimeUnixNano": "1760000000000006000",
+              "endTimeUnixNano": "1760000000000024000",
+              "attributes": [
+                {
+                  "key": "messaging.system",
+                  "value": {
+                    "stringValue": "kafka"
+                  }
+                },
+                {
+                  "key": "messaging.destination.name",
+                  "value": {
+                    "stringValue": "prices.changed.v1"
+                  }
+                }
+              ],
+              "links": [
+                {
+                  "traceId": "33333333333333333333333333333333",
+                  "spanId": "5555555555555555"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "pricing"
+            }
+          },
+          {
+            "key": "service.namespace",
+            "value": {
+              "stringValue": "store"
+            }
+          },
+          {
+            "key": "deployment.environment.name",
+            "value": {
+              "stringValue": "demo"
+            }
+          },
+          {
+            "key": "service.version",
+            "value": {
+              "stringValue": "1.0.0"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "demo"
+          },
+          "spans": [
+            {
+              "traceId": "11111111111111111111111111111111",
+              "spanId": "2222222222222222",
+              "kind": 2,
+              "name": "GET /v1/quotes/{sku}",
+              "startTimeUnixNano": "1760000000000002000",
+              "endTimeUnixNano": "1760000000000028000",
+              "attributes": [
+                {
+                  "key": "http.request.method",
+                  "value": {
+                    "stringValue": "GET"
+                  }
+                },
+                {
+                  "key": "http.route",
+                  "value": {
+                    "stringValue": "/v1/quotes/{sku}"
+                  }
+                }
+              ],
+              "parentSpanId": "1111111111111111"
+            },
+            {
+              "traceId": "22222222222222222222222222222222",
+              "spanId": "4444444444444444",
+              "kind": 2,
+              "name": "store.v1.Pricing/Quote",
+              "startTimeUnixNano": "1760000000000004000",
+              "endTimeUnixNano": "1760000000000026000",
+              "attributes": [
+                {
+                  "key": "rpc.system.name",
+                  "value": {
+                    "stringValue": "grpc"
+                  }
+                },
+                {
+                  "key": "rpc.method",
+                  "value": {
+                    "stringValue": "store.v1.Pricing/Quote"
+                  }
+                }
+              ],
+              "parentSpanId": "3333333333333333"
+            },
+            {
+              "traceId": "33333333333333333333333333333333",
+              "spanId": "5555555555555555",
+              "kind": 4,
+              "name": "send prices.changed.v1",
+              "startTimeUnixNano": "1760000000000005000",
+              "endTimeUnixNano": "1760000000000025000",
+              "attributes": [
+                {
+                  "key": "messaging.system",
+                  "value": {
+                    "stringValue": "kafka"
+                  }
+                },
+                {
+                  "key": "messaging.destination.name",
+                  "value": {
+                    "stringValue": "prices.changed.v1"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
