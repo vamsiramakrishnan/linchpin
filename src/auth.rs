@@ -267,6 +267,9 @@ pub fn verify_cursor(
     if encoded.is_empty() || sig_hex.is_empty() {
         return Err(deny());
     }
+    if sig_hex.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(deny());
+    }
     let sig_bytes = hex::decode(sig_hex).map_err(|_| deny())?;
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(encoded.as_bytes());
