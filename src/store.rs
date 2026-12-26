@@ -17,6 +17,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionStats {
+    pub decoded_targets: Vec<[String; 2]>,
+    pub durable_graph: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PointerInfo {
     pub alias: String,
@@ -64,7 +70,7 @@ pub trait Store: Send + Sync {
     fn extra_gaps(&self) -> Vec<Gap> {
         Vec::new()
     }
-    fn execution_stats(&self) -> Option<Value> {
+    fn execution_stats(&self) -> Option<ExecutionStats> {
         None
     }
 }
@@ -797,9 +803,9 @@ impl Store for ArtifactStore {
         }
     }
 
-    fn execution_stats(&self) -> Option<Value> {
+    fn execution_stats(&self) -> Option<ExecutionStats> {
         let mat = self.materialized.lock().ok()?;
-        let decoded: Vec<Value> = self
+        let decoded_targets: Vec<[String; 2]> = self
             .info
             .iter()
             .filter(|r| {
@@ -807,9 +813,17 @@ impl Store for ArtifactStore {
                     .and_then(Value::as_str)
                     .is_some_and(|b| mat.contains_key(b))
             })
-            .map(|r| json!([r["repo"], r["target"]]))
+            .map(|r| {
+                [
+                    r["repo"].as_str().unwrap_or("").to_string(),
+                    r["target"].as_str().unwrap_or("").to_string(),
+                ]
+            })
             .collect();
-        Some(json!({"decoded_targets": decoded, "durable_graph": false}))
+        Some(ExecutionStats {
+            decoded_targets,
+            durable_graph: false,
+        })
     }
 }
 

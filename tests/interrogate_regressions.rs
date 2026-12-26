@@ -837,7 +837,10 @@ fn check_orphan_grandchild_times_out_promptly() {
         "orphan hung {:?}",
         t0.elapsed()
     );
-    assert_eq!(orph["checks"][0]["status"], "timeout");
+    let linchpin::checks::CheckRunRecord::Executed { checks, .. } = orph else {
+        panic!("expected executed check record, got {orph:?}");
+    };
+    assert_eq!(checks[0].status, "timeout");
 }
 
 /// Finding #8: full-line secret redaction across tail-split, PEM, cookie, and AKIA.
@@ -846,7 +849,7 @@ fn check_redacts_secrets_across_tail_split_pem_cookie_and_akia() {
     let (_dir, runs, plan) = setup_checks_fixture();
     let (sha, specs) = load_plan(&plan, &["orphan".to_string(), "secrets".to_string()]).unwrap();
     let sec = run_selected_in(&["secrets".to_string()], &sha, &specs, false, &runs).unwrap();
-    let run_id = sec["run_id"].as_str().unwrap();
+    let run_id = sec.run_id().unwrap();
     let fetched = read_results_in(run_id, &["secrets".to_string()], &runs).unwrap();
     let tail = fetched["checks"][0]["tail"].as_str().unwrap();
     for leaked in [
@@ -865,7 +868,7 @@ fn read_results_rejects_tampered_absolute_log_path_outside_run_dir() {
     let (dir, runs, plan) = setup_checks_fixture();
     let (sha, specs) = load_plan(&plan, &["orphan".to_string(), "secrets".to_string()]).unwrap();
     let sec = run_selected_in(&["secrets".to_string()], &sha, &specs, false, &runs).unwrap();
-    let run_id = sec["run_id"].as_str().unwrap();
+    let run_id = sec.run_id().unwrap();
 
     let outside = dir.path().join("secret.txt");
     fs::write(&outside, "PLAINTEXT_OUTSIDE").unwrap();

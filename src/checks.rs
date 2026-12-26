@@ -635,25 +635,80 @@ fn git_checkout_info() -> Value {
     json!({"commit": commit, "dirty": dirty})
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedCheck {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub timeout: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRunEntry {
+    pub name: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub truncated: bool,
+    pub log: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CheckRunRecord {
+    DryRun {
+        dry_run: bool,
+        plan_sha256: String,
+        checks: Vec<PlannedCheck>,
+        status: String,
+    },
+    Executed {
+        run_id: String,
+        plan_sha256: String,
+        commit: Option<String>,
+        dirty: Option<bool>,
+        status: String,
+        checks: Vec<CheckRunEntry>,
+    },
+}
+
+impl CheckRunRecord {
+    pub fn status(&self) -> &str {
+        match self {
+            Self::DryRun { status, .. } | Self::Executed { status, .. } => status,
+        }
+    }
+
+    pub fn run_id(&self) -> Option<&str> {
+        match self {
+            Self::DryRun { .. } => None,
+            Self::Executed { run_id, .. } => Some(run_id),
+        }
+    }
+}
+
 pub fn run_selected_in(
     names: &[String],
     plan_sha256: &str,
     specs: &BTreeMap<String, CheckSpec>,
     dry_run: bool,
     runs_root: &Path,
-) -> Result<Value> {
+) -> Result<CheckRunRecord> {
     validate_names(names, specs)?;
     if dry_run {
-        let planned: Vec<Value> = names
+        let planned: Vec<PlannedCheck> = names
             .iter()
-            .map(|n| json!({"name": n, "argv": specs[n].argv, "timeout": specs[n].timeout}))
+            .map(|n| PlannedCheck {
+                name: n.clone(),
+                argv: specs[n].argv.clone(),
+                timeout: specs[n].timeout,
+            })
             .collect();
-        return Ok(json!({
-            "dry_run": true,
-            "plan_sha256": plan_sha256,
-            "checks": planned,
-            "status": "dry_run",
-        }));
+        return Ok(CheckRunRecord::DryRun {
+            dry_run: true,
+            plan_sha256: plan_sha256.to_string(),
+            checks: planned,
+            status: "dry_run".to_string(),
+        });
     }
     let run_id = Uuid::new_v4().simple().to_string();
     let dir = runs_root.join(&run_id);
@@ -668,24 +723,24 @@ pub fn run_selected_in(
         if out.status != "pass" {
             overall = "fail";
         }
-        results.push(json!({
-            "name": name,
-            "status": out.status,
-            "exit_code": out.exit_code,
-            "duration_ms": out.duration_ms as u64,
-            "truncated": out.truncated,
-            "log": log_file,
-        }));
+        results.push(CheckRunEntry {
+            name: name.clone(),
+            status: out.status,
+            exit_code: out.exit_code,
+            duration_ms: out.duration_ms as u64,
+            truncated: out.truncated,
+            log: log_file,
+        });
     }
     let git = git_checkout_info();
-    let record = json!({
-        "run_id": run_id,
-        "plan_sha256": plan_sha256,
-        "commit": git["commit"],
-        "dirty": git["dirty"],
-        "status": overall,
-        "checks": results,
-    });
+    let record = CheckRunRecord::Executed {
+        run_id,
+        plan_sha256: plan_sha256.to_string(),
+        commit: git["commit"].as_str().map(String::from),
+        dirty: git["dirty"].as_bool(),
+        status: overall.to_string(),
+        checks: results,
+    };
     fs::write(dir.join("run.json"), serde_json::to_vec_pretty(&record)?)?;
     Ok(record)
 }
@@ -695,7 +750,7 @@ pub fn run_selected(
     plan_sha256: &str,
     specs: &BTreeMap<String, CheckSpec>,
     dry_run: bool,
-) -> Result<Value> {
+) -> Result<CheckRunRecord> {
     run_selected_in(names, plan_sha256, specs, dry_run, &runs_dir())
 }
 

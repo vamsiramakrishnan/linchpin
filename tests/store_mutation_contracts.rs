@@ -296,14 +296,11 @@ fn artifact_store_reads_supply_runtime_layers_filters_prefixes_and_reports_extra
             10,
         )
         .unwrap();
-    let decoded = store.execution_stats().unwrap()["decoded_targets"]
-        .as_array()
-        .unwrap()
-        .clone();
+    let decoded = store.execution_stats().unwrap().decoded_targets;
     assert!(
         !decoded
             .iter()
-            .any(|t| t == &json!(["@supply", "supply"]) || t == &json!(["@runtime", "runtime"])),
+            .any(|t| t == &["@supply", "supply"] || t == &["@runtime", "runtime"]),
         "decoded non-static layers on file: lookup: {decoded:?}"
     );
 
@@ -335,12 +332,11 @@ fn artifact_store_reads_supply_runtime_layers_filters_prefixes_and_reports_extra
         supply_edges.iter().any(|(bid, _)| bid == &supply_bid),
         "expected @supply edges, got {supply_edges:?}"
     );
-    let decoded = store.execution_stats().unwrap()["decoded_targets"]
-        .as_array()
-        .unwrap()
-        .clone();
+    let decoded = store.execution_stats().unwrap().decoded_targets;
     assert!(
-        decoded.contains(&json!(["@supply", "supply"])),
+        decoded
+            .iter()
+            .any(|t| t[0] == "@supply" && t[1] == "supply"),
         "expected @supply layer to decode on pkg: lookup: {decoded:?}"
     );
 
@@ -358,12 +354,11 @@ fn artifact_store_reads_supply_runtime_layers_filters_prefixes_and_reports_extra
         rt_edges.iter().any(|(bid, _)| bid == &runtime_bid),
         "expected @runtime edges, got {rt_edges:?}"
     );
-    let decoded = store.execution_stats().unwrap()["decoded_targets"]
-        .as_array()
-        .unwrap()
-        .clone();
+    let decoded = store.execution_stats().unwrap().decoded_targets;
     assert!(
-        decoded.contains(&json!(["@runtime", "runtime"])),
+        decoded
+            .iter()
+            .any(|t| t[0] == "@runtime" && t[1] == "runtime"),
         "expected @runtime layer to decode on service: lookup: {decoded:?}"
     );
 

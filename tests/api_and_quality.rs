@@ -150,8 +150,8 @@ fn checks_run_and_read_redacts_secrets() {
     let (_dir, runs, plan_path, _policy_path) = setup_quality_fixtures();
     let (sha, specs) = load_plan(&plan_path, &["ok".to_string(), "slow".to_string()]).unwrap();
     let res = run_selected_in(&["ok".to_string()], &sha, &specs, false, &runs).unwrap();
-    assert_eq!(res["status"], "pass");
-    let run_id = res["run_id"].as_str().unwrap();
+    assert_eq!(res.status(), "pass");
+    let run_id = res.run_id().unwrap();
     let fetched = read_results_in(run_id, &["ok".to_string()], &runs).unwrap();
     let tail = fetched["checks"][0]["tail"].as_str().unwrap();
     assert!(tail.contains("hello"));
@@ -164,8 +164,11 @@ fn checks_timeout_fails_with_timeout_status() {
     let (_dir, runs, plan_path, _policy_path) = setup_quality_fixtures();
     let (sha, specs) = load_plan(&plan_path, &["ok".to_string(), "slow".to_string()]).unwrap();
     let timed = run_selected_in(&["slow".to_string()], &sha, &specs, false, &runs).unwrap();
-    assert_eq!(timed["status"], "fail");
-    assert_eq!(timed["checks"][0]["status"], "timeout");
+    assert_eq!(timed.status(), "fail");
+    let linchpin::checks::CheckRunRecord::Executed { checks, .. } = timed else {
+        panic!("expected executed check record, got {timed:?}");
+    };
+    assert_eq!(checks[0].status, "timeout");
 }
 
 #[test]

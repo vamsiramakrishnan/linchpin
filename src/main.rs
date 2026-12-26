@@ -595,7 +595,7 @@ fn run_delivery_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value, bo
         } => {
             kind = ExitKind::Check;
             let (sha, specs) = load_plan(&plan, &names)?;
-            run_selected(&names, &sha, &specs, dry_run)?
+            serde_json::to_value(run_selected(&names, &sha, &specs, dry_run)?)?
         }
         Commands::Results { run_id, names } => read_results(&run_id, &names)?,
         Commands::Presubmit {
@@ -734,7 +734,7 @@ fn run_delivery_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value, bo
                 ),
                 None => None,
             };
-            verify_argo_rollout(
+            serde_json::to_value(verify_argo_rollout(
                 &app,
                 &ArgoRolloutOptions {
                     project: &project,
@@ -746,7 +746,7 @@ fn run_delivery_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value, bo
                     allow_unsigned: allow_unsigned_local,
                     secret: None,
                 },
-            )?
+            )?)?
         }
         _ => {
             return Err(LinchpinError::Usage(

@@ -767,7 +767,7 @@ impl<'a> Investigation<'a> {
             "gaps": gaps,
         });
         if let Some(exec) = self.store.execution_stats() {
-            obj["execution"] = exec;
+            obj["execution"] = json!(exec);
         }
         obj
     }

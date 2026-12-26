@@ -698,10 +698,29 @@ pub struct PromotionOptions<'a> {
     pub secret: Option<&'a [u8]>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotionVerdict {
+    pub admitted: bool,
+    pub receipt_id: String,
+    pub candidate_digest: String,
+    pub head_commit: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutVerdict {
+    pub app: String,
+    pub project: String,
+    pub revision: String,
+    pub image: String,
+    pub evidence: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<PromotionVerdict>,
+}
+
 /// Invariant B8: release controller admits container bytes D only when a valid signed
 /// VerdictEnvelope attests D at exact `pr_head` with green execution, verified mutation
 /// strength (allowlist), and zero unapproved gaps or fallback reasons.
-pub fn verify_promotion(envelope: &Value, opts: &PromotionOptions<'_>) -> Result<Value> {
+pub fn verify_promotion(envelope: &Value, opts: &PromotionOptions<'_>) -> Result<PromotionVerdict> {
     if !verify_signature_checked(envelope, opts.secret, opts.allow_unsigned)? {
         return Err(usage("invalid VerdictEnvelope signature"));
     }
@@ -793,12 +812,12 @@ pub fn verify_promotion(envelope: &Value, opts: &PromotionOptions<'_>) -> Result
             }
         }
     }
-    Ok(json!({
-        "admitted": true,
-        "receipt_id": env.receipt_id,
-        "candidate_digest": opts.rollout_digest,
-        "head_commit": opts.pr_head,
-    }))
+    Ok(PromotionVerdict {
+        admitted: true,
+        receipt_id: env.receipt_id,
+        candidate_digest: opts.rollout_digest.to_string(),
+        head_commit: opts.pr_head.to_string(),
+    })
 }
 
 pub struct ArgoRolloutOptions<'a> {
@@ -813,7 +832,7 @@ pub struct ArgoRolloutOptions<'a> {
 }
 
 /// Validates a single-source Argo CD Application observation and optionally binds it to a B8 envelope.
-pub fn verify_argo_rollout(app: &Value, opts: &ArgoRolloutOptions<'_>) -> Result<Value> {
+pub fn verify_argo_rollout(app: &Value, opts: &ArgoRolloutOptions<'_>) -> Result<RolloutVerdict> {
     if !REV_RE.is_match(opts.revision) {
         return Err(usage("use the full GitOps commit"));
     }
@@ -850,16 +869,9 @@ pub fn verify_argo_rollout(app: &Value, opts: &ArgoRolloutOptions<'_>) -> Result
             "expected image absent from Argo summary".to_string(),
         ));
     }
-    let mut out = json!({
-        "app": opts.name,
-        "project": opts.project,
-        "revision": opts.revision,
-        "image": opts.image,
-        "evidence": "argo_summary",
-    });
-    if let Some(env) = opts.envelope {
+    let promotion = if let Some(env) = opts.envelope {
         let (_, img_digest) = opts.image.split_once('@').unwrap_or(("", ""));
-        let promo = verify_promotion(
+        Some(verify_promotion(
             env,
             &PromotionOptions {
                 rollout_digest: img_digest,
@@ -870,10 +882,18 @@ pub fn verify_argo_rollout(app: &Value, opts: &ArgoRolloutOptions<'_>) -> Result
                 allow_unsigned: opts.allow_unsigned,
                 secret: opts.secret,
             },
-        )?;
-        out["promotion"] = promo;
-    }
-    Ok(out)
+        )?)
+    } else {
+        None
+    };
+    Ok(RolloutVerdict {
+        app: opts.name.to_string(),
+        project: opts.project.to_string(),
+        revision: opts.revision.to_string(),
+        image: opts.image.to_string(),
+        evidence: "argo_summary".to_string(),
+        promotion,
+    })
 }
 
 #[cfg(test)]

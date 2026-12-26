@@ -949,7 +949,7 @@ fn verify_promotion_admits_not_run_only_when_allow_unverified_mutation_true() {
     let mut allow_opts = base_promo_opts(Some(RELEASE_SECRET), false);
     allow_opts.allow_unverified_mutation = true;
     let out = verify_promotion(&env, &allow_opts).unwrap();
-    assert_eq!(out["admitted"], true);
+    assert!(out.admitted);
 }
 
 #[test]
@@ -996,7 +996,7 @@ fn verify_promotion_accepts_partial_fallback_with_approved_reason_and_zero_gaps(
     approved_opts.allow_partial_with_approval = true;
     approved_opts.approved_gaps = &approved;
     let out = verify_promotion(&env, &approved_opts).unwrap();
-    assert_eq!(out["admitted"], true);
+    assert!(out.admitted);
 }
 
 #[test]
@@ -1020,7 +1020,7 @@ fn verify_promotion_requires_explicit_approval_for_incomplete_when_gaps_empty() 
 
     let approved = vec!["incomplete".to_string()];
     opts.approved_gaps = &approved;
-    assert_eq!(verify_promotion(&env, &opts).unwrap()["admitted"], true);
+    assert!(verify_promotion(&env, &opts).unwrap().admitted);
 }
 
 #[test]
@@ -1194,8 +1194,8 @@ fn verify_argo_rollout_accepts_valid_application_and_envelope() {
     let app = argo_app(HEAD_SHA, &image);
     let env = base_valid_envelope();
     let out = verify_argo_rollout(&app, &base_argo_opts(HEAD_SHA, &image, Some(&env))).unwrap();
-    assert_eq!(out["evidence"], "argo_summary");
-    assert_eq!(out["promotion"]["admitted"], true);
+    assert_eq!(out.evidence, "argo_summary");
+    assert!(out.promotion.unwrap().admitted);
 }
 
 #[test]
@@ -1519,10 +1519,7 @@ fn epistemic_axis_from_coverage_matrix_via_verify_promotion() {
         opts.allow_partial_with_approval = !expect_complete;
         opts.approved_gaps = &approved;
         if *expect_complete || !fbs.is_empty() {
-            assert_eq!(
-                verify_promotion(&match_env, &opts).unwrap()["admitted"],
-                true
-            );
+            assert!(verify_promotion(&match_env, &opts).unwrap().admitted);
         } else {
             assert_usage_contains(
                 verify_promotion(&match_env, &opts),
