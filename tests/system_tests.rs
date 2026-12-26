@@ -501,6 +501,7 @@ fn sys_sigkill_during_ingest_leaves_old_or_complete_new_view() {
     for delay_ms in [10u64, 30, 60, 100, 150] {
         let mut child = cli_cmd(db)
             .args(["ingest", big_manifest.to_str().unwrap()])
+            .env("LLVM_PROFILE_FILE", "/dev/null")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -635,6 +636,7 @@ fn sys_locked_readonly_corrupt_and_full_disk_databases() {
             demo.to_str().unwrap(),
         ])
         .env("LINCHPIN_DB", &fsize_db)
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .output()
         .unwrap();
     assert!(!out.status.success(), "RLIMIT_FSIZE ingest must fail");
@@ -690,6 +692,7 @@ fn sys_locked_readonly_corrupt_and_full_disk_databases() {
             big_manifest.to_str().unwrap(),
         ])
         .env("LINCHPIN_DB", &fsize_existing)
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .output()
         .unwrap();
     assert!(
