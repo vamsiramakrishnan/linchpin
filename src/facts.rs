@@ -1461,6 +1461,14 @@ mod tests {
                 });
                 assert!(cut.is_err(), "{target:?} cut at {i}");
             }
+            let extended = FactFile::from_sections(|s| {
+                let mut section = good.encode_section(s)?;
+                if s == target {
+                    section.push(0);
+                }
+                Ok(section)
+            });
+            assert!(extended.is_err(), "{target:?} with a trailing byte");
         }
     }
 }
