@@ -1,7 +1,7 @@
-/* Linchpin v0.5.0 — Continuous Tractor-Feed Dot-Matrix Verification Form
- * Direction: fanfold-greenbar (selected 2-0 in dstack v9 blind comparison vs flipdot-charcoal).
+/* Linchpin v0.5.0 — Continuous Tractor-Feed Dot-Matrix Design System
+ * Direction: fanfold-greenbar (2-0 blind win in dstack v9 comparison).
  * Architecture: @layer order, logical properties, container queries, forced-colors,
- * reduced-motion opt-in, compositor-only <=200ms ease-out motion, zero border soup.
+ * reduced-motion opt-in, compositor-only <=180ms ease-out motion, zero border soup.
  */
 
 @layer reset, base, theme, components, utilities;
@@ -85,7 +85,7 @@
 
   h1, h2, h3 {
     text-wrap: balance;
-    line-height: 1.15;
+    line-height: 1.18;
   }
 
   code, pre, kbd {
@@ -103,7 +103,7 @@
 }
 
 @layer components {
-  /* Continuous tractor-feed fanfold sheet with sprocket pin margins */
+  /* Continuous tractor-feed fanfold sheet */
   .fanfold {
     display: grid;
     grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--rail-w);
@@ -157,7 +157,7 @@
     flex-direction: column;
   }
 
-  /* Form Header */
+  /* Header */
   .form-header {
     display: flex;
     flex-wrap: wrap;
@@ -179,6 +179,14 @@
     font-size: 0.9375rem;
     letter-spacing: 0.04em;
     min-block-size: 32px;
+  }
+
+  .brand-ver {
+    font-weight: 600;
+    font-size: 0.75rem;
+    color: var(--muted);
+    letter-spacing: 0;
+    font-variant-numeric: tabular-nums;
   }
 
   .top-nav ul {
@@ -231,9 +239,13 @@
     border-block-end-color: var(--ink);
   }
 
-  /* Continuous Form Bands */
+  .nowrap {
+    white-space: nowrap;
+  }
+
+  /* Bands */
   .fold-section {
-    padding: clamp(28px, 4vw, 48px) clamp(16px, 3vw, 36px);
+    padding: clamp(28px, 4vw, 52px) clamp(16px, 3vw, 36px);
     border-block-end: 1.5px dashed var(--perf);
   }
 
@@ -241,103 +253,79 @@
     background: var(--bar-green);
   }
 
-  .form-line-label {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    gap: 6px 16px;
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    font-weight: 600;
-    color: var(--muted);
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    padding-block-end: 10px;
-    margin-block-end: 22px;
-    border-block-end: 1px solid var(--rule-strong);
-  }
-
-  .form-line-label .preserve-case {
-    text-transform: none;
-    letter-spacing: 0.02em;
-  }
-
-  .nowrap {
-    white-space: nowrap;
-  }
-
   /* Hero */
   .hero-grid {
     display: grid;
     grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
-    gap: clamp(24px, 3.5vw, 44px);
+    gap: clamp(28px, 4vw, 48px);
     align-items: start;
   }
 
   .wordmark-svg {
     inline-size: 100%;
-    max-inline-size: 438px;
+    max-inline-size: 420px;
     block-size: auto;
-    margin-block-end: 16px;
+    margin-block-end: 18px;
     color: var(--ink);
   }
 
+  .noscript-wordmark {
+    font-family: var(--font-mono);
+    font-size: 2rem;
+    font-weight: 800;
+  }
+
   .hero-title {
-    font-size: clamp(1.5625rem, 1.15rem + 1.45vw, 2.25rem);
+    font-size: clamp(1.625rem, 1.15rem + 1.5vw, 2.3125rem);
     font-weight: 800;
     letter-spacing: -0.025em;
-    margin-block-end: 12px;
-    max-inline-size: 23ch;
+    margin-block-end: 14px;
+    max-inline-size: 22ch;
   }
 
   .hero-lead {
     color: var(--muted);
-    font-size: 1rem;
+    font-size: 1.03125rem;
     margin-block-end: 22px;
   }
 
-  /* Elevated values, quiet labels (Refactoring UI) */
-  .hero-meta {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 14px 22px;
+  .outcome-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
     padding-block: 16px;
-    margin-block-end: 22px;
+    margin-block-end: 24px;
     border-block: 1.5px solid var(--ink);
+    font-size: 0.9375rem;
+    line-height: 1.5;
   }
 
-  .hero-meta dt {
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    color: var(--muted);
-    margin-block-end: 2px;
+  .outcome-list li {
+    padding-inline-start: 14px;
+    border-inline-start: 3px solid var(--stamp-ok);
+    max-inline-size: var(--measure);
   }
 
-  .hero-meta dd {
-    font-family: var(--font-mono);
-    font-size: clamp(1.1875rem, 1rem + 0.55vw, 1.5rem);
-    font-weight: 800;
+  .outcome-list strong {
     color: var(--ink);
-    letter-spacing: -0.02em;
-    font-variant-numeric: tabular-nums;
   }
 
-  .hero-meta dd.kpi-ok {
-    color: var(--stamp-ok);
+  .outcome-list code {
+    font-size: 0.875rem;
+    font-weight: 700;
   }
 
-  .kpi-note {
-    display: block;
-    font-size: 0.75rem;
-    font-weight: 600;
+  .lang-line {
+    font-size: 0.875rem;
     color: var(--muted);
-    letter-spacing: 0;
+    margin-block-end: 20px;
   }
 
   .hero-actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
+    align-items: center;
+    gap: 10px 14px;
   }
 
   .btn {
@@ -377,7 +365,14 @@
     background: var(--bar-strong);
   }
 
-  /* Interactive Verification Slip (zero orphan wrapping + scan-speed exit tags) */
+  .release-note {
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Interactive Example Slip */
   .slip {
     background: var(--paper);
     border: 1.5px solid var(--ink);
@@ -394,29 +389,28 @@
     margin-block-end: 12px;
   }
 
-  .slip-id {
+  .slip-eyebrow {
     font-family: var(--font-mono);
     font-size: 0.75rem;
-    font-weight: 600;
+    font-weight: 700;
     color: var(--muted);
     text-transform: uppercase;
     letter-spacing: 0.05em;
   }
 
-  .slip-cmd-title {
-    font-family: var(--font-mono);
-    font-size: 0.875rem;
+  .slip-title {
+    font-size: 0.9375rem;
     font-weight: 700;
-    margin-block-start: 2px;
-    overflow-wrap: anywhere;
+    margin-block-start: 3px;
+    color: var(--ink);
   }
 
   .exit-stamp {
     flex: none;
     font-family: var(--font-mono);
-    font-size: 0.875rem;
+    font-size: 0.8125rem;
     font-weight: 800;
-    letter-spacing: 0.05em;
+    letter-spacing: 0.04em;
     padding: 5px 10px;
     border: 2px solid var(--stamp-ok);
     color: var(--stamp-ok);
@@ -430,7 +424,6 @@
     background: var(--stamp-gap-bg);
   }
 
-  /* Vertical 5-row index rail — zero orphan wrapping, instant exit-code scan */
   .case-rail {
     display: flex;
     flex-direction: column;
@@ -439,21 +432,20 @@
   }
 
   .case-btn {
-    display: grid;
-    grid-template-columns: 28px minmax(0, 1fr) auto;
+    display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 8px 10px;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 10px;
     text-align: start;
     background: var(--paper);
     color: var(--ink);
     border: 0;
     border-inline-start: 4px solid transparent;
     border-block-end: 1px solid var(--rule);
-    font-family: var(--font-mono);
-    font-size: 0.8125rem;
+    font-size: 0.875rem;
     cursor: pointer;
-    min-block-size: 36px;
+    min-block-size: 38px;
   }
 
   .case-btn:last-child {
@@ -470,28 +462,25 @@
     font-weight: 700;
   }
 
-  .case-btn[aria-pressed="true"][data-kind="gap"] {
+  .case-btn[aria-pressed="true"][data-kind="stop"] {
     border-inline-start-color: var(--stamp-gap);
     background: var(--stamp-gap-bg);
   }
 
-  .case-num {
-    color: var(--muted);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .case-exit {
+  .case-outcome {
+    flex: none;
+    font-family: var(--font-mono);
     font-size: 0.75rem;
     font-weight: 800;
     color: var(--stamp-ok);
-    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.04em;
   }
 
-  .case-btn[data-kind="gap"] .case-exit {
+  .case-btn[data-kind="stop"] .case-outcome {
     color: var(--stamp-gap);
   }
 
-  /* High-contrast pure dot-matrix impact stamp plate (no mystery bars) */
+  /* Pure 5x7 dot-matrix stamp */
   .stamp-plate {
     background: var(--paper);
     border-block: 1.5px solid var(--ink);
@@ -504,54 +493,50 @@
     border-block-color: var(--stamp-gap);
   }
 
-  .stamp-plate-label {
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    font-weight: 600;
-    color: var(--muted);
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-    margin-block-end: 8px;
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
   .matrix-svg {
     inline-size: 100%;
-    max-inline-size: 360px;
+    max-inline-size: 320px;
     block-size: auto;
     margin-inline: auto;
   }
 
-  .slip-rows {
-    font-family: var(--font-mono);
-    font-size: 0.8125rem;
-    margin-block-end: 12px;
+  .compare-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-block-end: 14px;
+    font-size: 0.875rem;
+    line-height: 1.48;
   }
 
-  .slip-rows div {
-    display: flex;
-    justify-content: space-between;
-    gap: 12px;
-    padding-block: 6px;
+  .compare-rows div {
+    padding-block-end: 10px;
     border-block-end: 1px dotted var(--rule-strong);
   }
 
-  .slip-rows dt {
-    color: var(--muted);
-    flex: none;
-  }
-
-  .slip-rows dd {
+  .compare-rows dt {
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
     font-weight: 700;
-    text-align: end;
-    font-variant-numeric: tabular-nums;
-    overflow-wrap: break-word;
-    max-inline-size: 32ch;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin-block-end: 3px;
   }
 
-  .slip-receipt {
+  .compare-rows dd {
+    color: var(--ink);
+  }
+
+  .compare-rows dd.verdict-text {
+    font-weight: 600;
+  }
+
+  .compare-rows code {
+    font-size: 0.8125rem;
+  }
+
+  .slip-cmd {
     font-family: var(--font-mono);
     font-size: 0.75rem;
     line-height: 1.55;
@@ -559,23 +544,54 @@
     color: var(--ink);
     padding: 10px 12px;
     overflow-x: auto;
-    white-space: pre-wrap;
-    word-break: normal;
+    white-space: pre;
+    scrollbar-width: thin;
   }
 
   /* Section Headings */
   .section-title {
-    font-size: clamp(1.375rem, 1rem + 1vw, 1.75rem);
+    font-size: clamp(1.375rem, 1rem + 1vw, 1.8125rem);
     font-weight: 800;
+    letter-spacing: -0.02em;
     margin-block-end: 8px;
   }
 
   .section-lead {
     color: var(--muted);
-    margin-block-end: 20px;
+    margin-block-end: 24px;
   }
 
-  /* Responsive Benchmarks Table */
+  /* 2x2 Capabilities Grid — hairline separated, zero boxes */
+  .jobs-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 28px 40px;
+  }
+
+  .job-item {
+    padding-block-start: 16px;
+    border-block-start: 2px solid var(--ink);
+  }
+
+  .job-item h3 {
+    font-size: 1.125rem;
+    font-weight: 800;
+    margin-block-end: 8px;
+  }
+
+  .job-item p {
+    font-size: 0.9375rem;
+    color: var(--muted);
+    line-height: 1.55;
+  }
+
+  .job-item code {
+    color: var(--ink);
+    font-size: 0.875rem;
+    font-weight: 600;
+  }
+
+  /* Responsive Proof Table */
   .table-wrapper {
     overflow-x: auto;
     max-inline-size: 100%;
@@ -585,13 +601,11 @@
   table {
     inline-size: 100%;
     border-collapse: collapse;
-    font-family: var(--font-mono);
-    font-size: 0.8125rem;
+    font-size: 0.875rem;
   }
 
   caption {
     text-align: start;
-    font-family: var(--font-sans);
     font-size: 0.875rem;
     color: var(--muted);
     padding-block-end: 10px;
@@ -601,28 +615,32 @@
     text-align: start;
     padding: 10px 12px;
     border-block: 2px solid var(--ink);
-    background: var(--bar-strong);
+    background: var(--bar-green);
     color: var(--ink);
+    font-family: var(--font-mono);
     font-size: 0.75rem;
     text-transform: uppercase;
-    letter-spacing: 0.05em;
-    white-space: nowrap;
+    letter-spacing: 0.04em;
   }
 
   tbody tr:nth-child(even) {
-    background: var(--paper);
+    background: var(--bar-green);
   }
 
   tbody th,
   tbody td {
-    padding: 11px 12px;
+    padding: 12px;
     border-block-end: 1px solid var(--rule-strong);
     vertical-align: top;
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
     font-variant-numeric: tabular-nums;
   }
 
   tbody th {
     text-align: start;
+    font-family: var(--font-sans);
+    font-size: 0.9375rem;
     font-weight: 700;
   }
 
@@ -647,7 +665,7 @@
     }
 
     tbody th {
-      background: var(--bar-strong);
+      background: var(--bar-green);
     }
 
     tbody td {
@@ -658,144 +676,35 @@
 
     tbody td::before {
       content: attr(data-label) ": ";
+      font-family: var(--font-sans);
       color: var(--muted);
       font-weight: 600;
     }
   }
 
-  /* Companion proof strip beneath benchmark table */
-  .proof-extras {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 16px 28px;
-    margin-block-start: 20px;
-    padding-block-start: 16px;
-    border-block-start: 1.5px dashed var(--perf);
-  }
-
-  .extra-block {
+  .proof-callout {
+    margin-block-start: 16px;
     padding-inline-start: 14px;
     border-inline-start: 3px solid var(--stamp-ok);
-  }
-
-  .extra-label {
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    font-weight: 700;
-    color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-
-  .extra-value {
-    font-family: var(--font-mono);
-    font-size: 1rem;
-    font-weight: 800;
-    color: var(--ink);
-    margin-block: 3px 2px;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .extra-detail {
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    color: var(--muted);
-    line-height: 1.45;
-    font-variant-numeric: tabular-nums;
-  }
-
-  /* Contracts & Gap Codes — balanced 2-column matrix */
-  .contracts-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 28px 40px;
-    align-items: start;
-  }
-
-  .col-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 22px;
-  }
-
-  .col-heading {
-    font-size: 1.125rem;
-    margin-block-end: 6px;
-  }
-
-  .contracts-note {
-    font-size: 0.875rem;
-    color: var(--muted);
-    margin-block-end: 8px;
-  }
-
-  .parity-note {
-    padding-block-start: 14px;
-    border-block-start: 1px dashed var(--perf);
-  }
-
-  .parity-note a {
-    font-family: var(--font-mono);
-    font-weight: 700;
-    color: var(--stamp-ok);
-    text-decoration: underline;
-    text-underline-offset: 2px;
-  }
-
-  .contract-list li {
-    display: grid;
-    grid-template-columns: 44px minmax(0, 1fr);
-    gap: 12px;
-    padding-block: 9px;
-    border-block-end: 1px solid var(--rule);
-    align-items: baseline;
-  }
-
-  .pin-code {
-    font-family: var(--font-mono);
-    font-weight: 800;
-    font-size: 0.875rem;
-    color: var(--stamp-ok);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .pin-code--gap {
-    color: var(--stamp-gap);
-  }
-
-  .contract-desc {
     font-size: 0.9375rem;
     color: var(--ink);
+    max-inline-size: 68ch;
   }
 
-  .contract-desc span {
-    display: block;
-    color: var(--muted);
-    font-size: 0.8125rem;
-    margin-block-start: 2px;
+  .proof-callout + .proof-callout {
+    margin-block-start: 12px;
   }
 
-  .gap-code-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px 8px;
-    padding-block-start: 6px;
-  }
-
-  .gap-tag {
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
+  .proof-callout code {
+    font-size: 0.875rem;
     font-weight: 700;
-    padding: 4px 8px;
-    background: var(--stamp-gap-bg);
-    color: var(--stamp-gap);
-    border-inline-start: 3px solid var(--stamp-gap);
   }
 
-  /* Accessible Interface Tabs */
+  /* Accessible Interface Tabs (no vertical scrollbar!) */
   .tablist {
     display: flex;
     overflow-x: auto;
+    overflow-y: hidden;
     gap: 6px;
     border-block-end: 1.5px solid var(--rule-strong);
     margin-block-end: 16px;
@@ -804,7 +713,7 @@
   .tab-btn {
     position: relative;
     flex: none;
-    min-block-size: 40px;
+    min-block-size: 42px;
     padding: 8px 16px;
     font-family: var(--font-mono);
     font-size: 0.875rem;
@@ -822,7 +731,7 @@
   .tab-btn[aria-selected="true"]::after {
     content: "";
     position: absolute;
-    inset: auto 0 -1.5px;
+    inset: auto 0 0;
     border-block-end: 3px solid var(--ink);
   }
 
@@ -839,8 +748,7 @@
     align-items: center;
     gap: 10px;
     margin-block-end: 10px;
-    font-family: var(--font-mono);
-    font-size: 0.8125rem;
+    font-size: 0.875rem;
     color: var(--muted);
   }
 
@@ -848,10 +756,20 @@
     font-size: 0.8125rem;
     line-height: 1.55;
     overflow-x: auto;
-    white-space: pre-wrap;
-    overflow-wrap: break-word;
+    white-space: pre;
+    scrollbar-width: thin;
     padding: 12px 14px;
     background: var(--bar-green);
+    color: var(--ink);
+  }
+
+  .panel-note {
+    margin-block-start: 10px;
+    font-size: 0.8125rem;
+    color: var(--muted);
+  }
+
+  .panel-note code {
     color: var(--ink);
   }
 
@@ -960,9 +878,14 @@
     background: transparent;
     border: 0;
     border-block-end: 1px solid var(--rule);
-    font-family: var(--font-mono);
-    font-size: 0.8125rem;
+    font-size: 0.875rem;
     cursor: pointer;
+  }
+
+  .cmd-list button span:last-child {
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    color: var(--muted);
   }
 
   .cmd-list button:hover {
@@ -972,8 +895,7 @@
   /* Responsive Breakpoints */
   @media (max-width: 960px) {
     .hero-grid,
-    .contracts-grid,
-    .proof-extras {
+    .jobs-grid {
       grid-template-columns: minmax(0, 1fr);
     }
   }
@@ -994,8 +916,17 @@
   }
 
   @media (max-width: 480px) {
+    .desktop-only {
+      display: none;
+    }
+
+    .slip-head {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+
     .top-nav ul {
-      gap: 4px 6px;
+      gap: 4px 8px;
     }
 
     .top-nav a,
@@ -1015,10 +946,6 @@
       min-block-size: 44px;
       min-inline-size: 44px;
     }
-
-    .hero-meta {
-      grid-template-columns: minmax(0, 1fr);
-    }
   }
 
   @media (forced-colors: active) {
@@ -1026,8 +953,7 @@
     .slip,
     .exit-stamp,
     .btn,
-    .copy-btn,
-    .gap-tag {
+    .copy-btn {
       border: 1px solid CanvasText;
     }
 

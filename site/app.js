@@ -7,12 +7,12 @@
     C: ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
     H: ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
     P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
-    "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
-    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
-    O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
-    K: ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
-    G: ["01111", "10000", "10000", "10111", "10001", "10001", "01111"],
+    S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
     A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    F: ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
     " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"]
   };
 
@@ -52,6 +52,14 @@
     svg.appendChild(group);
   }
 
+  function dotTextWidth(text, step) {
+    let cols = 0;
+    for (let i = 0; i < text.length; i++) {
+      cols += text[i] === " " ? 3.2 : 5 + (i < text.length - 1 ? 1.15 : 0);
+    }
+    return cols * step;
+  }
+
   const wordmark = document.getElementById("wordmark-svg");
   if (wordmark) {
     drawDotText(wordmark, "LINCHPIN", 8, 8, 8.8, 3.75, "#121714", "#c8d3ca");
@@ -59,102 +67,67 @@
 
   const SCENARIOS = {
     exact: {
-      id: "CASE 01 // EXACT BUILD PIN",
-      title: "demo/pricing@962cc0b → demo/shop",
       exit: "0",
-      stamp: "EXIT 0",
-      plateStatus: "INDEXED_SCOPE",
-      codeWord: "0 OK",
+      stamp: "EXIT 0 · SAFE",
+      word: "SAFE",
       color: "#0d4a2a",
       dim: "#c9d9cc",
-      coverage: "indexed_scope",
-      http: "HTTP 200",
-      gaps: "0 (none)",
-      evidence: "5 spans (4 checkout.ts, 1 preview.ts, 0 decoy.ts)",
-      cmd: "linchpin refs --view demo --repo demo/shop \\\n  --file checkout.ts --line 4 --column 10 \\\n  --encoding utf-16 --require-complete"
+      situation: "You update quote() in pricing. Every repo that depends on it is indexed at the commit it pins.",
+      normal: "Matches an unrelated quote() helper in decoy.ts alongside real calls.",
+      linchpin: "Lists all 5 real call sites (4 in checkout.ts, 1 in preview.ts, 0 in decoy.ts) and exits 0.",
+      cmd: "linchpin refs --view demo \\\n  --repo demo/shop --file checkout.ts \\\n  --line 4 --column 10 --require-complete"
     },
-    pin_mismatch: {
-      id: "CASE 02 // UNINDEXED COMMIT PIN",
-      title: "consumer pins unindexed sha",
+    stale_pin: {
       exit: "3",
-      stamp: "EXIT 3",
-      plateStatus: "PIN_MISMATCH",
-      codeWord: "3 GAP",
+      stamp: "EXIT 3 · STOP",
+      word: "STOP",
       color: "#9e160f",
       dim: "#e4c4c1",
-      coverage: "partial",
-      http: "HTTP 409",
-      gaps: "1 (PIN_MISMATCH)",
-      evidence: "Reachable consumer pin missing; indexed older pins exit 0 in upgrade_impact",
-      cmd: "linchpin diff demo head demo/pricing \\\n  --brief --require-complete  # -> PIN_MISMATCH"
+      situation: "A downstream service pins an older commit of pricing that hasn't been indexed yet.",
+      normal: "Finds nothing for that service and lets CI pass green.",
+      linchpin: "Refuses to mark the answer safe, exits 3 (HTTP 409), and names the unverified repo.",
+      cmd: "linchpin diff demo head demo/pricing \\\n  --brief --require-complete  # exits 3"
     },
     implements: {
-      id: "CASE 03 // SCIP IMPLEMENTATION LINKS",
-      title: "Prometheus TSDBAdminStats.Delete @ e358251872",
       exit: "0",
-      stamp: "EXIT 0",
-      plateStatus: "INDEXED_SCOPE",
-      codeWord: "0 OK",
+      stamp: "EXIT 0 · SAFE",
+      word: "SAFE",
       color: "#0d4a2a",
       dim: "#c9d9cc",
-      coverage: "indexed_scope",
-      http: "HTTP 200",
-      gaps: "0 (none)",
-      evidence: "1 caller + 5 implementers (incl. cmd/prometheus/main.go)",
-      cmd: "linchpin refs --view prom --repo prom \\\n  --file tsdb/db.go --require-complete  # follows implements"
+      situation: "You change TSDBAdminStats.Delete in Prometheus.",
+      normal: "Shows 1 direct caller and misses the types implementing the interface.",
+      linchpin: "Follows implementation links and flags all 5 implementers (including cmd/prometheus/main.go) before the build breaks.",
+      cmd: "linchpin refs --view prom \\\n  --repo prom --file tsdb/db.go \\\n  --require-complete"
     },
     skipped: {
-      id: "CASE 04 // SKIPPED SOURCE FILE MATCH",
-      title: "Prometheus MaxHeadChunkFileSize @ e358251872",
       exit: "3",
-      stamp: "EXIT 3",
-      plateStatus: "SKIPPED_FILE_MATCH",
-      codeWord: "3 GAP",
+      stamp: "EXIT 3 · STOP",
+      word: "STOP",
       color: "#9e160f",
       dim: "#e4c4c1",
-      coverage: "partial",
-      http: "HTTP 409",
-      gaps: "1 (SKIPPED_FILE_MATCH)",
-      evidence: "Windows-only file skipped on Linux matched symbol name scan",
-      cmd: "linchpin refs --view prom \\\n  --symbol MaxHeadChunkFileSize --require-complete"
-    },
-    zero_oracle: {
-      id: "CASE 05 // B5 ZERO-ORACLE AUTH",
-      title: "Caller queries denied repo via CLI / HTTP / MCP",
-      exit: "0",
-      stamp: "EXIT 0",
-      plateStatus: "SCOPE_RESTRICTED",
-      codeWord: "0 OK",
-      color: "#0d4a2a",
-      dim: "#c9d9cc",
-      coverage: "indexed_scope (scope_restricted: true)",
-      http: "HTTP 200 (0 leaked)",
-      gaps: "0 leaked identifiers",
-      evidence: "Identical to absent repo; B8 release gate rejects scope_restricted: true",
-      cmd: "LINCHPIN_AUTH_POLICY=policy.toml linchpin refs \\\n  --repo org/secret  # denied == absent"
+      situation: "You edit MaxHeadChunkFileSize on Linux, so the build never compiled Windows-only Go files.",
+      normal: "Checks only the Linux index and reports no other callers.",
+      linchpin: "Scans skipped source files for the symbol name, spots the Windows file, and exits 3 instead of passing blindly.",
+      cmd: "linchpin refs --view prom \\\n  --symbol MaxHeadChunkFileSize \\\n  --require-complete  # exits 3"
     }
   };
 
   const slipMatrix = document.getElementById("slip-matrix");
   const stampPlate = document.getElementById("stamp-plate");
-  const plateStatus = document.getElementById("plate-status");
 
   function setScenario(key) {
     const s = SCENARIOS[key];
     if (!s || !slipMatrix) return;
 
-    document.getElementById("slip-id").textContent = s.id;
-    document.getElementById("slip-title").textContent = s.title;
     const stamp = document.getElementById("exit-stamp");
     stamp.textContent = s.stamp;
     stamp.setAttribute("data-exit", s.exit);
     stampPlate.setAttribute("data-exit", s.exit);
-    plateStatus.textContent = s.plateStatus;
-    document.getElementById("slip-coverage").textContent = s.coverage;
-    document.getElementById("slip-http").textContent = s.http;
-    document.getElementById("slip-gaps").textContent = s.gaps;
-    document.getElementById("slip-evidence").textContent = s.evidence;
-    document.getElementById("slip-receipt").textContent = s.cmd;
+
+    document.getElementById("sc-situation").textContent = s.situation;
+    document.getElementById("sc-normal").textContent = s.normal;
+    document.getElementById("sc-linchpin").textContent = s.linchpin;
+    document.getElementById("sc-cmd").textContent = s.cmd;
 
     document.querySelectorAll(".case-btn").forEach((btn) => {
       btn.setAttribute("aria-pressed", String(btn.dataset.scenario === key));
@@ -162,12 +135,14 @@
 
     slipMatrix.replaceChildren();
     const titleEl = makeSvg("title");
-    titleEl.textContent = `${s.codeWord} — ${s.stamp} for ${s.title}`;
+    titleEl.textContent = `${s.word} — ${s.stamp}`;
     slipMatrix.appendChild(titleEl);
-    slipMatrix.setAttribute("aria-label", `${s.codeWord} dot matrix impact stamp for ${s.title}`);
+    slipMatrix.setAttribute("aria-label", `${s.word} dot matrix verdict`);
 
-    const x0 = s.codeWord.length === 4 ? 72 : 44;
-    drawDotText(slipMatrix, s.codeWord, x0, 10, 8.8, 3.75, s.color, s.dim);
+    const step = s.word.length >= 5 ? 8.2 : 8.8;
+    const width = dotTextWidth(s.word, step);
+    const x0 = Math.max(8, (320 - width) / 2);
+    drawDotText(slipMatrix, s.word, x0, 10, step, 3.65, s.color, s.dim);
   }
 
   document.querySelectorAll(".case-btn").forEach((btn) => {
@@ -241,7 +216,7 @@
     });
   });
 
-  // Native <dialog> command palette
+  // Native <dialog> navigation menu
   const dialog = document.getElementById("cmd-dialog");
   const filter = document.getElementById("cmd-filter");
   const openBtn = document.getElementById("open-palette");

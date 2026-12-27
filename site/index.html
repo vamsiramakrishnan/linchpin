@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Linchpin v0.5.0 — Cross-Repository Symbol, Pin &amp; Delivery Verification</title>
-  <meta name="description" content="Pure-Rust cross-repository symbol, build-pin, and release verification engine that never marks an incomplete answer complete.">
+  <title>Linchpin — Know what a code change breaks across every repo</title>
+  <meta name="description" content="Open-source Rust tool that finds every downstream repository affected by a code change, checks them before you merge, and flags anything it could not verify.">
   <link rel="canonical" href="https://vamsiramakrishnan.github.io/linchpin/">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
-  <meta property="og:title" content="Linchpin v0.5.0 — Never mark an incomplete answer complete">
-  <meta property="og:description" content="Pure-Rust cross-repository symbol, build-pin, and release verification engine. Missing indexes, stale unindexed pins, and skipped files emit explicit gaps (EXIT 3 / HTTP 409).">
+  <meta property="og:title" content="Linchpin — Know what a code change breaks across every repo before you merge">
+  <meta property="og:description" content="Trace cross-repo callers and interface implementers, run downstream checks, and stop CI from giving a false all-clear when evidence is missing.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://vamsiramakrishnan.github.io/linchpin/">
   <meta name="twitter:card" content="summary">
@@ -20,7 +20,7 @@
       --bar-green: #e4eee5;
       --bar-strong: #d2e3d4;
       --ink: #121714;
-      --muted: #344639;
+      --muted: #2d3e32;
       --perf: #6c8271;
       --rule: #b5c5b8;
       --rule-strong: #4a604f;
@@ -63,283 +63,206 @@
             <rect x="14" y="8" width="4" height="4" fill="#0d4a2a"/>
             <rect x="19" y="8" width="3" height="4" fill="#9e160f"/>
           </svg>
-          <span>LINCHPIN 0.5.0</span>
+          <span>LINCHPIN <span class="brand-ver">v0.5.0</span></span>
         </a>
         <nav class="top-nav" aria-label="Primary">
           <ul>
-            <li><a href="#benchmarks">Proof</a></li>
-            <li><a href="#contracts">Contracts</a></li>
+            <li><a href="#walkthrough">Example</a></li>
+            <li><a href="#what-it-does">Capabilities</a></li>
+            <li><a href="#proof">Proof</a></li>
             <li><a href="#quickstart">Quickstart</a></li>
             <li><a href="https://github.com/vamsiramakrishnan/linchpin">GitHub</a></li>
-            <li><button type="button" class="palette-trigger" id="open-palette">Commands <kbd>/</kbd></button></li>
+            <li class="desktop-only"><button type="button" class="palette-trigger" id="open-palette">Menu <kbd>/</kbd></button></li>
           </ul>
         </nav>
       </header>
 
       <main id="content">
-        <section class="fold-section" aria-labelledby="hero-heading">
-          <div class="form-line-label">
-            <span>SECTION 01 // FORM LP-050 · CONTINUOUS VERIFICATION SLIP</span>
-            <span class="preserve-case">Rust · #![forbid(unsafe_code)] · Apache-2.0</span>
-          </div>
-
+        <section id="walkthrough" class="fold-section" aria-labelledby="hero-heading">
           <div class="hero-grid">
             <div>
               <svg class="wordmark-svg" viewBox="0 0 438 72" role="img" aria-label="LINCHPIN dot matrix wordmark" id="wordmark-svg">
                 <title>LINCHPIN</title>
               </svg>
-              <noscript><p style="font-family:var(--font-mono);font-size:2rem;font-weight:800;">LINCHPIN</p></noscript>
-              <h1 id="hero-heading" tabindex="-1" class="hero-title">Never mark an incomplete answer complete.</h1>
-              <p class="hero-lead">Linchpin verifies cross-repository symbols, dependency pins, and delivery digests from one pure-Rust binary. Missing indexes, stale unindexed pins, and skipped files emit explicit gaps and return <span class="nowrap">exit&nbsp;3</span> / <span class="nowrap">HTTP&nbsp;409</span> instead of silent empty results.</p>
+              <noscript><p class="noscript-wordmark">LINCHPIN</p></noscript>
+              <h1 id="hero-heading" tabindex="-1" class="hero-title">Know what a code change breaks across every repo before you merge.</h1>
+              <p class="hero-lead">When you edit a shared library or API, Linchpin finds every downstream repository that calls or implements it, runs their checks, and signs the result. If a repo wasn’t indexed or pins another commit, it stops and tells you what it couldn’t check instead of giving a false all-clear.</p>
 
-              <dl class="hero-meta">
-                <div>
-                  <dt>Wrong Complete (Go + TS)</dt>
-                  <dd class="kpi-ok" data-numeric>0 / 400<span class="kpi-note">vs gopls &amp; tsserver</span></dd>
-                </div>
-                <div>
-                  <dt>Verification Suite</dt>
-                  <dd data-numeric>404 / 404<span class="kpi-note">cargo nextest pass</span></dd>
-                </div>
-                <div>
-                  <dt>Unsafe Blocks</dt>
-                  <dd data-numeric>0<span class="kpi-note">#![forbid(unsafe_code)]</span></dd>
-                </div>
-                <div>
-                  <dt>DataSource Pagination</dt>
-                  <dd data-numeric>2,213 refs<span class="kpi-note">99.81 ms median · 12 pages</span></dd>
-                </div>
-              </dl>
+              <ul class="outcome-list">
+                <li><strong>Real callers, not grep noise:</strong> Traces compiler-accurate references and interface implementations across repos, and flags platform files the build skipped.</li>
+                <li><strong>Never trust a silent empty pass:</strong> Missing indexes or unverified dependency pins exit <code>3</code> (<span class="nowrap">HTTP&nbsp;409</span>), so CI holds instead of guessing.</li>
+                <li><strong>Works with CI and coding agents:</strong> Run one Rust binary from your terminal, HTTP API, or Model Context Protocol (MCP) clients like Claude Code, Cursor, or Antigravity.</li>
+              </ul>
+
+              <p class="lang-line">Reads SCIP compiler indexes (such as Go and TypeScript), with built-in syntax checks for JS/TS, Rust, Python, and Go.</p>
 
               <div class="hero-actions">
-                <a class="btn btn--primary" href="https://github.com/vamsiramakrishnan/linchpin/releases/tag/v0.5.0">Release v0.5.0</a>
-                <a class="btn btn--secondary" href="#quickstart">CLI, HTTP &amp; MCP</a>
+                <a class="btn btn--primary" href="#quickstart">Get started</a>
+                <a class="btn btn--secondary" href="https://github.com/vamsiramakrishnan/linchpin">View on GitHub</a>
+                <span class="release-note">v0.5.0 · Apache-2.0</span>
               </div>
             </div>
 
-            <div class="slip" aria-label="Interactive verification slip">
+            <div class="slip" aria-label="Interactive example">
               <div class="slip-head">
                 <div>
-                  <div class="slip-id" id="slip-id">CASE 01 // EXACT BUILD PIN</div>
-                  <div class="slip-cmd-title" id="slip-title">demo/pricing@962cc0b → demo/shop</div>
+                  <div class="slip-eyebrow">Interactive example</div>
+                  <div class="slip-title">Shared function changed. Safe to merge?</div>
                 </div>
-                <div class="exit-stamp" id="exit-stamp" data-exit="0" role="status" aria-live="polite">EXIT 0</div>
+                <div class="exit-stamp" id="exit-stamp" data-exit="0" role="status" aria-live="polite">EXIT 0 · SAFE</div>
               </div>
 
-              <div class="case-rail" role="group" aria-label="Select verification scenario">
+              <div class="case-rail" role="group" aria-label="Choose a change scenario">
                 <button type="button" class="case-btn" data-scenario="exact" data-kind="ok" aria-pressed="true">
-                  <span class="case-num">01</span><span>Exact Pin</span><span class="case-exit">EXIT 0</span>
+                  <span>All consumers indexed &amp; pinned</span>
+                  <span class="case-outcome">SAFE</span>
                 </button>
-                <button type="button" class="case-btn" data-scenario="pin_mismatch" data-kind="gap" aria-pressed="false">
-                  <span class="case-num">02</span><span>Stale Unindexed Pin</span><span class="case-exit">EXIT 3</span>
+                <button type="button" class="case-btn" data-scenario="stale_pin" data-kind="stop" aria-pressed="false">
+                  <span>A repo pins an unindexed commit</span>
+                  <span class="case-outcome">STOP</span>
                 </button>
                 <button type="button" class="case-btn" data-scenario="implements" data-kind="ok" aria-pressed="false">
-                  <span class="case-num">03</span><span>TSDBAdminStats.Delete</span><span class="case-exit">EXIT 0</span>
+                  <span>An interface has hidden implementers</span>
+                  <span class="case-outcome">SAFE</span>
                 </button>
-                <button type="button" class="case-btn" data-scenario="skipped" data-kind="gap" aria-pressed="false">
-                  <span class="case-num">04</span><span>MaxHeadChunkFileSize</span><span class="case-exit">EXIT 3</span>
-                </button>
-                <button type="button" class="case-btn" data-scenario="zero_oracle" data-kind="ok" aria-pressed="false">
-                  <span class="case-num">05</span><span>Denied Scope (B5)</span><span class="case-exit">EXIT 0</span>
+                <button type="button" class="case-btn" data-scenario="skipped" data-kind="stop" aria-pressed="false">
+                  <span>A Windows-only file was skipped on Linux</span>
+                  <span class="case-outcome">STOP</span>
                 </button>
               </div>
 
               <div class="stamp-plate" id="stamp-plate" data-exit="0">
-                <div class="stamp-plate-label">
-                  <span>5×7 DOT-MATRIX STAMP</span>
-                  <span id="plate-status">INDEXED_SCOPE</span>
-                </div>
-                <svg class="matrix-svg" id="slip-matrix" viewBox="0 0 320 72" role="img" aria-label="0 OK dot matrix impact stamp">
-                  <title>0 OK</title>
+                <svg class="matrix-svg" id="slip-matrix" viewBox="0 0 320 72" role="img" aria-label="SAFE dot matrix verdict">
+                  <title>SAFE</title>
                 </svg>
               </div>
 
-              <dl class="slip-rows">
-                <div><dt>Coverage</dt><dd id="slip-coverage">indexed_scope</dd></div>
-                <div><dt>HTTP Status</dt><dd id="slip-http" data-numeric>HTTP 200</dd></div>
-                <div><dt>Gaps Emitted</dt><dd id="slip-gaps" data-numeric>0 (none)</dd></div>
-                <div><dt>Evidence</dt><dd id="slip-evidence">5 spans (4 checkout.ts, 1 preview.ts, 0 decoy.ts)</dd></div>
+              <dl class="compare-rows">
+                <div>
+                  <dt>Scenario</dt>
+                  <dd id="sc-situation">You update quote() in pricing. Every repo that depends on it is indexed at the commit it pins.</dd>
+                </div>
+                <div>
+                  <dt>Normal code search</dt>
+                  <dd id="sc-normal">Matches an unrelated quote() helper in decoy.ts alongside real calls.</dd>
+                </div>
+                <div>
+                  <dt>Linchpin</dt>
+                  <dd id="sc-linchpin" class="verdict-text">Lists all 5 real call sites (4 in checkout.ts, 1 in preview.ts, 0 in decoy.ts) and exits 0.</dd>
+                </div>
               </dl>
 
-              <pre class="slip-receipt" id="slip-receipt" tabindex="0">linchpin refs --view demo --repo demo/shop \
-  --file checkout.ts --line 4 --column 10 \
-  --encoding utf-16 --require-complete</pre>
+              <pre class="slip-cmd" id="sc-cmd" tabindex="0">linchpin refs --view demo \
+  --repo demo/shop --file checkout.ts \
+  --line 4 --column 10 --require-complete</pre>
             </div>
           </div>
         </section>
 
-        <section id="benchmarks" class="fold-section fold-section--bar" aria-labelledby="bench-heading">
-          <div class="form-line-label">
-            <span>SECTION 02 // REAL-REPOSITORY PROOF</span>
-            <span>verify-linchpin · v0.5.0</span>
-          </div>
-          <h2 id="bench-heading" class="section-title">Measured against gopls and tsserver</h2>
-          <p class="section-lead">Example fixtures are too small to catch scale or completeness bugs. Every release checks 200 random symbols per repo against the language’s own server while keeping partial answers under 20%.</p>
+        <section id="what-it-does" class="fold-section fold-section--bar" aria-labelledby="jobs-heading">
+          <h2 id="jobs-heading" class="section-title">Built for teams sharing code across repositories</h2>
+          <p class="section-lead">Four jobs from one binary, with no hosted service required.</p>
 
-          <div tabindex="0" role="region" aria-labelledby="bench-cap" class="table-wrapper">
+          <div class="jobs-grid">
+            <article class="job-item">
+              <h3>Map blast radius before merging</h3>
+              <p>Trace exact callers and interface implementers across repos, check which commit each consumer pins, and list the safe rollout order for multi-repo changes.</p>
+            </article>
+            <article class="job-item">
+              <h3>Stop CI from trusting blind spots</h3>
+              <p>Exit codes drive CI directly: <code>0</code> means reachable consumers were checked, <code>1</code> a check failed, <code>2</code> invalid input or receipt signature, and <code>3</code> incomplete evidence so CI holds.</p>
+            </article>
+            <article class="job-item">
+              <h3>Verify tests and deployed builds</h3>
+              <p>Run downstream checks with timeouts and secret redaction, mutate changed lines to catch weak tests, and sign receipts tied to the container digest checked during Argo CD rollouts.</p>
+            </article>
+            <article class="job-item">
+              <h3>Safe repo context for coding agents</h3>
+              <p>Connect <code>linchpin mcp</code> to Claude Code, Cursor, or Antigravity over a read-only SQLite file or HTTP API. Per-repo rules run first, so denied repos look identical to missing ones.</p>
+            </article>
+          </div>
+        </section>
+
+        <section id="proof" class="fold-section" aria-labelledby="proof-heading">
+          <h2 id="proof-heading" class="section-title">Checked against gopls and tsserver on real codebases</h2>
+          <p class="section-lead">Small demo fixtures hide indexing bugs. We tested 400 random symbols across Prometheus (Go) and TypeORM (TypeScript) against each language’s own language server.</p>
+
+          <div tabindex="0" role="region" aria-labelledby="proof-cap" class="table-wrapper">
             <table>
-              <caption id="bench-cap">Language-server parity runs from verify-linchpin on Linchpin v0.5.0 (200 random symbols each).</caption>
+              <caption id="proof-cap">Single-repo language-server checks on Linchpin v0.5.0 (200 random symbols each).</caption>
               <thead>
                 <tr>
-                  <th scope="col">Repository</th>
-                  <th scope="col">Commit</th>
-                  <th scope="col">Wrong Complete</th>
-                  <th scope="col">Partial Share</th>
-                  <th scope="col">Median Latency</th>
-                  <th scope="col">DB / Ingest</th>
+                  <th scope="col">Codebase</th>
+                  <th scope="col">Compared against</th>
+                  <th scope="col">Missed callers</th>
+                  <th scope="col">Flagged incomplete</th>
+                  <th scope="col">Query speed</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
                   <th scope="row">Prometheus (Go)</th>
-                  <td data-label="Commit">e358251872 · 200 syms</td>
-                  <td data-label="Wrong Complete" class="num-zero">0 / 200</td>
-                  <td data-label="Partial Share">29 / 200 (14.5%)</td>
-                  <td data-label="Median Latency">34.13 ms (10.83–454.61)</td>
-                  <td data-label="DB / Ingest">423.52 MiB · 14.84 s</td>
+                  <td data-label="Compared against">gopls (200 symbols)</td>
+                  <td data-label="Missed callers" class="num-zero">0 / 200</td>
+                  <td data-label="Flagged incomplete">14.5% (29 / 200)</td>
+                  <td data-label="Query speed">34 ms median</td>
                 </tr>
                 <tr>
-                  <th scope="row">TypeORM (TS)</th>
-                  <td data-label="Commit">a68efbacdf · 200 syms</td>
-                  <td data-label="Wrong Complete" class="num-zero">0 / 200 (was 46)</td>
-                  <td data-label="Partial Share">32 / 200 (16.0%)</td>
-                  <td data-label="Median Latency">63.63 ms (21.43–907.91)</td>
-                  <td data-label="DB / Ingest">370.91 MiB · 11.16 s</td>
+                  <th scope="row">TypeORM (TypeScript)</th>
+                  <td data-label="Compared against">tsserver (200 symbols)</td>
+                  <td data-label="Missed callers" class="num-zero">0 / 200</td>
+                  <td data-label="Flagged incomplete">16.0% (32 / 200)</td>
+                  <td data-label="Query speed">64 ms median</td>
                 </tr>
               </tbody>
             </table>
           </div>
 
-          <div class="proof-extras" aria-label="Pagination and release gate summary">
-            <div class="extra-block">
-              <div class="extra-label">TypeORM DataSource Pagination (5 runs)</div>
-              <div class="extra-value" data-numeric>2,213 unique refs · 99.81 ms median</div>
-              <div class="extra-detail">2,176 direct + 37 ctor across 12 keyset pages · range 93.71–110.19 ms · 0 gaps · 0 dupes · exit 0</div>
-            </div>
-            <div class="extra-block">
-              <div class="extra-label">v0.5.0 Release &amp; Security Gates</div>
-              <div class="extra-value" data-numeric>404 / 404 nextest · 0 unsafe · 0 alerts</div>
-              <div class="extra-detail">cargo-deny clean · cargo-machete clean · zizmor 0 findings · ci/rebuild.sh pass · examples/ untouched</div>
-            </div>
-          </div>
-        </section>
-
-        <section id="contracts" class="fold-section" aria-labelledby="contracts-heading">
-          <div class="form-line-label">
-            <span>SECTION 03 // EXIT CODES, GAP CODES &amp; INVARIANTS</span>
-            <span>B1–B8 TRACEABILITY</span>
-          </div>
-          <h2 id="contracts-heading" class="section-title">Contracts enforced in one binary</h2>
-          <p class="section-lead">CLI, HTTP, and MCP share one authorization layer and one gap model. Ambiguity fails loudly instead of returning a comforting green check.</p>
-          <div class="contracts-grid">
-            <div class="col-stack">
-              <div>
-                <h3 class="col-heading">Exit Codes</h3>
-                <ul class="contract-list">
-                  <li><span class="pin-code">0</span><div class="contract-desc">Complete <code>indexed_scope</code><span>Verified older indexed pins resolve at their commit and record <code>upgrade_impact</code>.</span></div></li>
-                  <li><span class="pin-code pin-code--gap">1</span><div class="contract-desc">Execution or oracle failure<span>Check/oracle failure, non-isomorphic replay, or I/O and storage error.</span></div></li>
-                  <li><span class="pin-code pin-code--gap">2</span><div class="contract-desc">Policy, schema, or signature rejection<span>Invalid usage, missing HMAC key, path escape, or B8 rollout rejection.</span></div></li>
-                  <li><span class="pin-code pin-code--gap">3</span><div class="contract-desc">Incomplete evidence (HTTP 409)<span>Strict query reaches missing coverage or presubmit fallback.</span></div></li>
-                </ul>
-              </div>
-              <div>
-                <h3 class="col-heading">Epistemic Gap Codes (B2)</h3>
-                <p class="contracts-note">When any reachable symbol or consumer triggers a gap below, strict queries force <code>partial</code> and return <span class="nowrap">exit&nbsp;3</span> / <span class="nowrap">HTTP&nbsp;409</span>:</p>
-                <ul class="gap-code-list">
-                  <li class="gap-tag">PIN_MISMATCH</li>
-                  <li class="gap-tag">UNVERIFIED_BINDING</li>
-                  <li class="gap-tag">UNPINNED_RANGE</li>
-                  <li class="gap-tag">UNINDEXED</li>
-                  <li class="gap-tag">UNVERSIONED_SYMBOL</li>
-                  <li class="gap-tag">MISSING_IMPLEMENTATION_LINK</li>
-                  <li class="gap-tag">SKIPPED_FILE_MATCH</li>
-                </ul>
-              </div>
-              <div class="parity-note">
-                <h3 class="col-heading">Three-Surface Parity</h3>
-                <p class="contracts-note"><code>CLI</code>, <code>HTTP</code>, and <code>MCP</code> run the same query engine and <code>AuthorizedScope</code> filter. Read the full code-to-test matrix in <a href="https://github.com/vamsiramakrishnan/linchpin/blob/main/docs/contracts-b1-b8.md">docs/contracts-b1-b8.md</a>.</p>
-              </div>
-            </div>
-            <div>
-              <h3 class="col-heading">Invariants B1–B8</h3>
-              <ul class="contract-list">
-                <li><span class="pin-code">B1</span><div class="contract-desc">Canonical IDs &amp; RFC 8785 digests<span>Key-order invariant JSON canonicalization and strict edge signatures.</span></div></li>
-                <li><span class="pin-code">B2</span><div class="contract-desc">Epistemic honesty<span>Gaps never collapse to empty or complete; restricted scopes reject B8.</span></div></li>
-                <li><span class="pin-code">B3</span><div class="contract-desc">HMAC fail-closed 3-axis receipts<span><code>verify-pr</code>, <code>replay</code>, and <code>verify-rollout</code> require <code>LINCHPIN_HMAC_KEY</code>.</span></div></li>
-                <li><span class="pin-code">B4</span><div class="contract-desc">AST mutation oracle &amp; ratchets<span>Changed-line mutant kills and monotonic regression gates.</span></div></li>
-                <li><span class="pin-code">B5</span><div class="contract-desc">Pre-routing zero-oracle auth<span>Denied nodes match absent nodes across CLI, HTTP, and MCP.</span></div></li>
-                <li><span class="pin-code">B6</span><div class="contract-desc">Bounded confinement<span><code>cap-std</code>, process groups, secret redaction, <code>0</code> unsafe blocks.</span></div></li>
-                <li><span class="pin-code">B7</span><div class="contract-desc">Immutable views &amp; CAS pointers<span>Atomic pointer compare-and-swap with rollback history.</span></div></li>
-                <li><span class="pin-code">B8</span><div class="contract-desc">Argo CD digest continuity<span>Single-source healthy rollout bound to exact signed <code>sha256:</code> digest.</span></div></li>
-              </ul>
-            </div>
-          </div>
+          <p class="proof-callout">Earlier builds missed 46 callers in that TypeORM sample before constructor, overload, and interface-extends fixes landed. The ~1 in 6 incomplete flags come from missing cross-package links, dynamic object literals, or platform-skipped files. Cross-repo commit-pin checks are verified separately by integration tests.</p>
+          <p class="proof-callout">Large symbols return in full: TypeORM’s <code>DataSource</code> paginates all <strong>2,213 references</strong> across 12 pages at <strong>100 ms median per page</strong> (cold CLI + SQLite open) with zero dropped callers.</p>
         </section>
 
         <section id="quickstart" class="fold-section fold-section--bar" aria-labelledby="qs-heading">
-          <div class="form-line-label">
-            <span>SECTION 04 // THREE INTERFACES, ONE SEMANTIC MODEL</span>
-            <span>CLI · HTTP · MCP</span>
-          </div>
-          <h2 id="qs-heading" class="section-title">Quickstart</h2>
-          <p class="section-lead">Run the single binary locally, expose strict HTTP endpoints to CI, or attach the warm stdio MCP server (9 read-only tools) to a coding agent.</p>
+          <h2 id="qs-heading" class="section-title">Build and try it locally</h2>
+          <p class="section-lead">Compile the single Rust binary (requires Rust stable), load an index from a manifest and SCIP files, then query from your terminal, agent, or CI.</p>
 
           <div class="tabs">
-            <div class="tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Linchpin interfaces">
+            <div class="tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Choose an interface">
               <button type="button" class="tab-btn" role="tab" id="tab-cli" aria-selected="true" focusgroupstart>CLI</button>
+              <button type="button" class="tab-btn" role="tab" id="tab-mcp" aria-selected="false">MCP for agents</button>
               <button type="button" class="tab-btn" role="tab" id="tab-http" aria-selected="false">HTTP API</button>
-              <button type="button" class="tab-btn" role="tab" id="tab-mcp" aria-selected="false">MCP (9 Tools)</button>
             </div>
             <div role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" tabindex="0">
               <div class="panel-inner">
                 <div class="panel-head">
-                  <span>Pin-verified refs, diff, CAS pointers, and signed replay</span>
+                  <span>Run the included two-repo example (pricing -&gt; shop)</span>
                   <button type="button" class="copy-btn" data-copy="code-cli">Copy</button>
                 </div>
-                <pre class="code-block" id="code-cli"><code>export LINCHPIN_DB=/tmp/linchpin.sqlite
+                <pre class="code-block" id="code-cli" tabindex="0"><code># Build from source (requires Rust stable)
+git clone https://github.com/vamsiramakrishnan/linchpin
+cd linchpin &amp;&amp; cargo build --release
+
+# Ingest a manifest describing repos, commits, and SCIP files
+export LINCHPIN_DB=/tmp/linchpin.sqlite
 ./target/release/linchpin ingest examples/demo.json
 
-./target/release/linchpin refs \
-  --view demo --repo demo/shop \
+# Query callers in snapshot "demo" (UTF-16 column = SCIP/LSP offset)
+./target/release/linchpin refs --view demo --repo demo/shop \
   --file checkout.ts --line 4 --column 10 \
   --encoding utf-16 --require-complete
 
+# Compare snapshot "demo" vs "head" for changes to demo/pricing
 ./target/release/linchpin diff demo head demo/pricing \
-  --brief --require-complete
-
-export LINCHPIN_HMAC_KEY=dev-secret
-# verify-pr &lt;base-view&gt; &lt;head-view&gt; &lt;repo&gt;
-./target/release/linchpin verify-pr demo demo demo/pricing \
-  --policy presubmit.toml --plan quality.toml --run</code></pre>
-              </div>
-            </div>
-            <div role="tabpanel" id="panel-http" aria-labelledby="tab-http" hidden="until-found">
-              <div class="panel-inner">
-                <div class="panel-head">
-                  <span>/v1/view · /v1/query · /v1/diff · /v1/search · /v1/refs · /v1/capsule</span>
-                  <button type="button" class="copy-btn" data-copy="code-http">Copy</button>
-                </div>
-                <pre class="code-block" id="code-http"><code># HTTP 200 (complete) | 409 (strict gap) | 429 (lane cap)
-curl -sS -X POST http://127.0.0.1:8080/v1/refs \
-  -H 'content-type: application/json' \
-  -H 'x-linchpin-user: ci' \
-  -d '{
-    "view": "demo",
-    "repo": "demo/shop",
-    "file": "checkout.ts",
-    "line": 4,
-    "column": 10,
-    "require_complete": true
-  }'</code></pre>
+  --brief --require-complete</code></pre>
               </div>
             </div>
             <div role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp" hidden="until-found">
               <div class="panel-inner">
                 <div class="panel-head">
-                  <span>9 read-only tools: view, query, diff, search, refs, capsule, overlay, wave, bisect</span>
+                  <span>Add to Claude Code, Cursor, or Antigravity MCP config</span>
                   <button type="button" class="copy-btn" data-copy="code-mcp">Copy</button>
                 </div>
-                <pre class="code-block" id="code-mcp"><code>{
+                <pre class="code-block" id="code-mcp" tabindex="0"><code>{
   "mcpServers": {
     "linchpin": {
       "command": "/path/to/linchpin",
@@ -350,6 +273,27 @@ curl -sS -X POST http://127.0.0.1:8080/v1/refs \
     }
   }
 }</code></pre>
+                <p class="panel-note">9 read-only tools: <code>view</code>, <code>query</code>, <code>diff</code>, <code>search</code>, <code>refs</code>, <code>capsule</code>, <code>overlay</code>, <code>wave</code>, <code>bisect</code>.</p>
+              </div>
+            </div>
+            <div role="tabpanel" id="panel-http" aria-labelledby="tab-http" hidden="until-found">
+              <div class="panel-inner">
+                <div class="panel-head">
+                  <span>Query from CI over HTTP</span>
+                  <button type="button" class="copy-btn" data-copy="code-http">Copy</button>
+                </div>
+                <pre class="code-block" id="code-http" tabindex="0"><code>curl -sS -X POST http://127.0.0.1:8080/v1/refs \
+  -H 'content-type: application/json' \
+  -H 'x-linchpin-user: ci' \
+  -d '{
+    "view": "demo",
+    "repo": "demo/shop",
+    "file": "checkout.ts",
+    "line": 4,
+    "column": 10,
+    "require_complete": true
+  }'
+# 200 complete | 409 missing evidence | 429 rate-limited</code></pre>
               </div>
             </div>
           </div>
@@ -357,11 +301,11 @@ curl -sS -X POST http://127.0.0.1:8080/v1/refs \
       </main>
 
       <footer class="form-footer">
-        <span>END OF FORM LP-050 · LINCHPIN v0.5.0 · APACHE-2.0</span>
+        <span>Linchpin v0.5.0 · Apache-2.0</span>
         <ul>
-          <li><a href="https://github.com/vamsiramakrishnan/linchpin">Repository</a></li>
+          <li><a href="https://github.com/vamsiramakrishnan/linchpin">GitHub</a></li>
           <li><a href="https://github.com/vamsiramakrishnan/linchpin/releases/tag/v0.5.0">Release v0.5.0</a></li>
-          <li><a href="https://github.com/vamsiramakrishnan/linchpin/blob/main/docs/contracts-b1-b8.md">B1–B8 Matrix</a></li>
+          <li><a href="https://github.com/vamsiramakrishnan/linchpin/blob/main/docs/DESIGN.md">Design Doc</a></li>
         </ul>
       </footer>
       <div class="mobile-perf" aria-hidden="true"></div>
@@ -371,20 +315,19 @@ curl -sS -X POST http://127.0.0.1:8080/v1/refs \
 
   <dialog class="cmd-dialog" id="cmd-dialog" aria-labelledby="cmd-dialog-title">
     <div class="cmd-dialog-head">
-      <h2 id="cmd-dialog-title" class="cmd-dialog-title">Command Palette</h2>
+      <h2 id="cmd-dialog-title" class="cmd-dialog-title">Jump to a scenario or section</h2>
       <button type="button" class="copy-btn" id="close-palette">Close Esc</button>
     </div>
-    <label for="cmd-filter" class="visually-hidden">Filter commands</label>
-    <input type="text" id="cmd-filter" class="cmd-input" placeholder="Jump to section or run scenario...">
+    <label for="cmd-filter" class="visually-hidden">Filter menu items</label>
+    <input type="text" id="cmd-filter" class="cmd-input" placeholder="Search scenarios or sections...">
     <div class="cmd-list" id="cmd-list">
-      <button type="button" data-action="scenario:exact"><span>01 Exact Pin (EXIT 0)</span><span>slip</span></button>
-      <button type="button" data-action="scenario:pin_mismatch"><span>02 Stale Unindexed Pin (EXIT 3)</span><span>slip</span></button>
-      <button type="button" data-action="scenario:implements"><span>03 TSDBAdminStats.Delete (EXIT 0)</span><span>slip</span></button>
-      <button type="button" data-action="scenario:skipped"><span>04 MaxHeadChunkFileSize (EXIT 3)</span><span>slip</span></button>
-      <button type="button" data-action="scenario:zero_oracle"><span>05 Zero-Oracle Denied Scope (EXIT 0)</span><span>slip</span></button>
-      <button type="button" data-action="jump:#benchmarks"><span>Jump to Empirical Proof</span><span>#benchmarks</span></button>
-      <button type="button" data-action="jump:#contracts"><span>Jump to Exit Codes, Gap Codes &amp; B1–B8</span><span>#contracts</span></button>
-      <button type="button" data-action="jump:#quickstart"><span>Jump to Quickstart</span><span>#quickstart</span></button>
+      <button type="button" data-action="scenario:exact"><span>All consumers indexed &amp; pinned (SAFE)</span><span>example</span></button>
+      <button type="button" data-action="scenario:stale_pin"><span>A repo pins an unindexed commit (STOP)</span><span>example</span></button>
+      <button type="button" data-action="scenario:implements"><span>An interface has hidden implementers (SAFE)</span><span>example</span></button>
+      <button type="button" data-action="scenario:skipped"><span>A Windows-only file was skipped on Linux (STOP)</span><span>example</span></button>
+      <button type="button" data-action="jump:#what-it-does"><span>Capabilities</span><span>#what-it-does</span></button>
+      <button type="button" data-action="jump:#proof"><span>Real-codebase proof</span><span>#proof</span></button>
+      <button type="button" data-action="jump:#quickstart"><span>Quickstart</span><span>#quickstart</span></button>
     </div>
   </dialog>
 </body>
