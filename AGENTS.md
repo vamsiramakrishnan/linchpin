@@ -18,3 +18,8 @@ Guidelines for agents working in this repository:
   git diff --exit-code -- examples
   ```
 - **Warm MCP**: Prefer `linchpin mcp` (9 read-only tools) over cold CLI spawns for iterative queries.
+- The worst bug in linchpin is a wrong answer marked complete. When evidence is missing, return a gap.
+- Too many gaps make linchpin useless. Keep partial answers under 20% in verify-linchpin.
+- Test storage, query and impact changes with the verify-linchpin skill. The fixtures in examples/ are too small to show scale bugs.
+- Report a measurement as a median and range over at least five runs, and name what limits it.
+- One pull request makes one change. The pull request that moves the last caller also deletes the old path.
