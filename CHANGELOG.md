@@ -5,6 +5,7 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 ## [Unreleased]
 
+- Added the `.lpf` v1 fact-file format (`linchpin::facts`): one immutable file per indexed target, named by its SHA-256. Nothing reads or writes these files yet; queries still use SQLite.
 - Fixed symbol metadata that changed between `scip-go` runs on one commit. Declarations that share a symbol, such as Go blank identifiers, now merge the same way in any order, so `diff` can no longer report a `signature_changed` caused only by that order.
 
 ## [0.5.0] - 2026-12-27

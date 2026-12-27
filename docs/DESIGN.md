@@ -327,7 +327,16 @@ Three rounds on two cores, data in memory; all returned identical rows for ~3,00
 
 ### Byte-level `.lpf` v1 fact-file format (no deltas, no `mmap`)
 
-All multi-byte integers are **little-endian**. Strings are `u32` byte-length + UTF-8 bytes. Every section is sorted canonically before encoding so identical inputs always yield the exact same SHA-256 (even though `scip-go` emits non-deterministic order).
+Implemented in `src/facts.rs` (PR 11). All integers are **little-endian**. Equal facts always give equal bytes, so two `scip-go` runs on one commit give the same file name even though `scip-go` lists symbols in a different order each time.
+
+**Lossless rule:** an edge goes into the compact columns only when they reproduce its proof exactly. Any other edge is stored verbatim in `METADATA`. The encoder returns an error rather than drop a fact.
+
+Encodings used below:
+
+- `str`: `u32` byte length, then UTF-8 bytes. `strs`: `u32` count, then that many `str`.
+- `column`: `u32` count, then that many `u32`. `NONE` is `u32::MAX`.
+- `lists`: one `column` of end positions (one per symbol), then one `column` of items grouped by symbol.
+- `doc_id` and `sym_id` are positions in the sorted document and symbol tables.
 
 #### Fixed Header (64 bytes, offset `0..64`)
 
@@ -336,24 +345,43 @@ All multi-byte integers are **little-endian**. Strings are `u32` byte-length + U
 | `0` | 8 | `magic` | `b"LPFACT\x00\x01"` |
 | `8` | 2 | `format_version` | `1u16` |
 | `10` | 2 | `flags` | `0u16` (reserved; no delta flag in v1) |
-| `12` | 4 | `position_encoding` | `0`=unknown, `1`=UTF-8, `2`=UTF-16, `3`=UTF-32 |
+| `12` | 4 | `position_encoding` | `0`=unknown or mixed, `1`=UTF-8, `2`=UTF-16, `3`=UTF-32. `DOCUMENTS` holds the value for each file |
 | `16` | 4 | `section_count` | `7u32` |
 | `20` | 44 | `reserved` | zero-filled |
 
 #### Sections (7 sections, offsets referenced by footer directory)
 
-Compression codec per section: `0` = raw, `1` = `zstd`. Reader **enforces hard caps before allocating**: `compressed_len <= 64 MiB`, `uncompressed_len <= 256 MiB`, `section_count <= 32`.
+Every section is compressed with `zstd` (codec `1`, level 9). The reader **enforces hard caps before allocating**: `compressed_len <= 64 MiB`, `uncompressed_len <= 256 MiB`, `section_count <= 32`.
 
-1. **`METADATA` (`kind = 1`):** `repo_key`, `target`, `commit`, `indexed_commit`, `indexer`, `indexer_version`, `build_flags[]`, `inputs_sha256`, `scip_sha256s[]` (sorted), `evidence` (`exact`/`approximate`).
-2. **`DOCUMENTS` (`kind = 2`):** sorted by `relative_path`; assigns sequential `doc_id: u32`: `(doc_id, relative_path, language, file_sha256 [32B], git_blob_id_opt [0 or 20B], occ_section_offset [u64], occ_section_len [u64])`.
-3. **`SYMBOL_INDEX` (`kind = 3`):** sorted by canonical `(scheme, manager, package_name, descriptor)` with front-coding (block size 64 entries for binary search): `(sym_id: u32, canonical_key, observed_version, is_local: u8, def_doc_id: u32_opt, def_span: [i32; 4], enclosing_type_sym_id: u32_opt, sig_hash [32B], ast_hash [32B], signature_text, member_set_hash [32B], postings_offset [u64], postings_len [u64])`.
-4. **`POSTINGS` (`kind = 4`):** grouped by `sym_id` (`u32`), sorted by `(doc_id, span[0..4])`:
-   - `refs[]`: `(doc_id: u32, span: [i32; 4], roles: i32, observed_pkg_version_idx: u16)`
-   - `implements[]` (outgoing `impl -> iface`): `(iface_sym_id: u32, source: u8)` (`0` = SCIP relationship)
-   - `implemented_by[]` (reverse index for O(1) implementer traversal): `(impl_sym_id: u32, source: u8)`
-5. **`OCCURRENCES` (`kind = 5`):** grouped by `doc_id`, sorted by `(start_line, start_col, end_line, end_col, sym_id)`: `(span: [i32; 4], sym_id: u32, roles: i32, diag_severity: i32)`. Eliminates `SCAN_BUDGET = 10_000` for cursor lookups without loading other files.
-6. **`METHOD_INDEX` (`kind = 6`):** sorted by `(method_name, owner_sym_id)` for PR 4 missing-link checks and interface member-set diffs: `(method_name, owner_sym_id: u32, owner_kind: u8 [0=type, 1=interface], embedded_type_sym_ids: Vec<u32>, unindexed_embed_names: Vec<String>)`.
-7. **`PACKAGES_AND_SKIPPED` (`kind = 7`):** sorted `referenced_packages[]` (`scheme, manager, package_name, observed_versions[], import_paths[], reexports[], pinned_repo_key_opt, pinned_commit_opt`) and sorted `skipped_files[]` (`relative_path, reason, language`).
+1. **`METADATA` (`kind = 1`):** `repo_key`, `target`, `indexed_commit`, `indexer`, `indexer_version` (`str` each), optional `inputs_sha256`, then the edges stored verbatim: `(src, kind, dst, proof)` as `str` each, sorted.
+2. **`DOCUMENTS` (`kind = 2`):** sorted by `relative_path`: `(relative_path, language, position_encoding: u32, included: u8, file_sha256 [optional 32B])`.
+3. **`SYMBOL_INDEX` (`kind = 3`):** raw versioned symbols as `strs`, sorted by `(versionless join key, symbol)`, so a lookup of either form is one binary search. Then a `column` marking which symbols have metadata, and for those symbols: `kind`, `sig_truncated` and `def_doc_id` as `column`s; `signature`, `doc_sig`, `enclosing_type`, `method_name`, `ast_hash` and `access_modifier` as one `strs` each; `embedded_types` as one `strs` per symbol.
+4. **`POSTINGS` (`kind = 4`):** `lists` of occurrence positions by symbol; the `implements` relations as `column`s `(implementer, interface, source, is_reference)`, where `source` is `0` = SCIP relationship or `1` = `ts-extends`; `lists` of relation positions by interface, for finding implementers.
+5. **`OCCURRENCES` (`kind = 5`):** sorted by `(doc_id, span, sym_id, roles)`, as `column`s `(doc_id, start_line, start_col, end_line, end_col, sym_id, roles)`. Eliminates `SCAN_BUDGET = 10_000` for cursor lookups without loading other files.
+6. **`METHOD_INDEX` (`kind = 6`):** one `column` of the `sym_id`s that have a method name, sorted by `(method_name, sym_id)`.
+7. **`PACKAGES_AND_SKIPPED` (`kind = 7`):** referenced packages `(scheme, manager, package_name, observed_versions[])`, then skipped files `(path, language, reason, package_name, imports[], identifiers[], flags[])`.
+
+Left out of the file on purpose:
+
+- **`scip_sha256s`:** `scip-go` output differs between runs, so its digest would change the file name. The catalog has it as `target_versions.scip_src_sha`.
+- **`evidence`:** a file must not vouch for itself. The catalog holds it.
+- **`commit`:** the file states only what was indexed. The catalog says which commits it serves.
+- **Gaps:** they stay on the catalog row until PR 12.
+- **`@supply` and `@runtime` evidence:** it comes from no indexed commit. PR 12 decides where it lives.
+- **Blob IDs, signature and member-set hashes, diagnostic severity, build flags, import paths and re-exports:** nothing extracts them yet. A later format version adds them with the feature that needs them.
+
+The decoder also checks that every index (`POSTINGS`, `METHOD_INDEX`) agrees with the facts it covers. Digests prove a file is what its writer produced, not that the writer was right.
+
+Measured on v0.5.0 facts, five runs each, median (range), limited by one CPU core:
+
+| | TypeORM (310,233 edges) | Prometheus (443,757 edges) |
+| --- | --- | --- |
+| File size | 2.79 MB | 4.14 MB |
+| Build in memory | 847 ms (813–1,085) | 961 ms (854–1,362) |
+| Encode | 220 ms (212–304) | 375 ms (287–416) |
+| Decode the whole file | 109 ms (104–143) | 119 ms (95–143) |
+
+Decoding a whole file takes longer than the 50 ms limit PR 12 sets for `refs`, so PR 12 must read single sections or keep decoded files in memory.
 
 #### Fixed Footer & Byte-Range Integrity (fixes `F8`)
 
