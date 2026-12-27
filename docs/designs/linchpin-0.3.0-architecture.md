@@ -36,7 +36,7 @@ Linchpin is a cross-repository symbol, build-pin, and delivery verification engi
 | ID | Invariant | Enforcement |
 |----|-----------|-------------|
 | B1 | Typed canonical identifiers & directed edge signatures | `src/model.rs` (`NodeId`, `repo_id`, `file_id`, `symbol_id`, `service_id`, `serde_jcs`, `validate_edge_signature`) |
-| B2 | Epistemic honesty: gaps never collapse to empty/complete | `EpistemicCoverage::{IndexedScope, Partial, DiscoveryOnly}`, `PIN_MISMATCH`, `UNVERIFIED_BINDING`, `UNINDEXED`, `UNVERSIONED_SYMBOL`, `CYCLE_DETECTED`, exit `3` / HTTP `409` |
+| B2 | Epistemic honesty: gaps never collapse to empty/complete | `EpistemicCoverage::{IndexedScope, Partial, DiscoveryOnly}`, reachability-scoped pins (`upgrade_impact` for older indexed commits exits `0`; unindexed pinned commit `PIN_MISMATCH` / `UNPINNED_RANGE` / `UNVERIFIED_BINDING` / `UNINDEXED` / `UNVERSIONED_SYMBOL` / `MISSING_IMPLEMENTATION_LINK` / `SKIPPED_FILE_MATCH` / `CYCLE_DETECTED` exit `3` / HTTP `409`), `scope_restricted` |
 | B3 | Signed 3-axis receipts with local deterministic replay | `src/release.rs` (`VerdictEnvelope`, `subtle::ConstantTimeEq`, `verify_pr`, `replay`, `DRY_RUN` never satisfies `PASS`) |
 | B4 | Discriminating behavioral strength & monotonic ratchets | `src/oracle.rs` + `src/syntax.rs` (`tree-sitter` AST mutation oracle), `src/ratchet.rs` (multiset violation identity) |
 | B5 | Pre-routing zero-oracle authorization | `AuthorizedScope` private-field token, `grants(user) ∩ grants(workload)`, exhaustive `NodeId` match blocking `repo`/`file`/`pkg`/`service`/`contract` and existence leaks |
@@ -55,8 +55,8 @@ Linchpin is a cross-repository symbol, build-pin, and delivery verification engi
 
 ## 4. Conformance Gates (1–4)
 
-- **Gate 1 (`gate1_adversarial_corpus_ten_cases`)**: alias (`quote as price`), Go namespace fixture, decoy exclusion, stale pin with unchanged semver `1.0.0`, deleted base symbol retained via `diff`, zero-use negative control (`currency()`), `UNINDEXED` tombstone, UTF-16 emoji/CRLF/mid-surrogate rejection, `UNVERSIONED_SYMBOL`, and negative-control mutation (`*` → `+`, `353` vs `450`).
+- **Gate 1 (`gate1_adversarial_corpus_ten_cases`)**: alias (`quote as price`), Go namespace fixture, decoy exclusion, older indexed pin (`upgrade_impact`, exit `0`) and unindexed pin (`PIN_MISMATCH`, exit `3`), deleted base symbol retained via `diff`, zero-use negative control (`currency()`), `UNINDEXED` tombstone, UTF-16 emoji/CRLF/mid-surrogate rejection, `UNVERSIONED_SYMBOL`, and negative-control mutation (`*` → `+`, `353` vs `450`).
 - **Gate 2 (`gate2_oracle_discriminates_strict_from_weak`)**: strict test passes (3/3 non-equivalent killed + 1 equivalent), weakened test fails with concrete counterexample.
-- **Gate 3 (`gate3_presubmit_fallback_and_b8_release_gate`)**: unmapped repo widens to fallback (exit `3`), B8 blocks mismatched digest, stale SHA, tampered envelope, dry-run receipt, and unapproved partial gaps.
+- **Gate 3 (`gate3_presubmit_fallback_and_b8_release_gate`)**: unmapped `immediate_impact` repo widens to fallback (exit `3`) while `upgrade_impact` never blocks, B8 blocks mismatched digest, stale SHA, tampered envelope, dry-run receipt, `scope_restricted` receipt, and unapproved partial gaps.
 - **Gate 4 (`gate4_zero_oracle_auth_rate_limits_and_atomic_pointers`)**: `user ∩ workload` zero-oracle isolation across `view`/`query`/`refs`/`capsule`, epoch rotation `403`, `governor` fair-queue `429` + `Retry-After`, atomic pointer CAS and O(1) rollback.
 - **Mechanism suite (`tests/mechanisms.rs`)**: `tree-sitter` AST noise immunity & multi-language exports/mutations/equivalence, `cap-std` `ConfinedDir`, `petgraph` diamond DAG + cycles + `dijkstra` hops, 16-way concurrent WAL HTTP + `governor` `cap == 0` + `prometheus-client` + `localhost..` `400` + 2 MiB `413`, strict `VerdictEnvelope`, and 9 `schemars` MCP tool schemas.

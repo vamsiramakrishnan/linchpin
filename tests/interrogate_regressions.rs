@@ -49,6 +49,16 @@ fn setup_store() -> (TempDir, PathBuf, Arc<SQLiteStore>) {
         Some("demo"),
     )
     .unwrap();
+    let mut unidx = store.view("head").unwrap();
+    unidx["view"] = json!("head_unindexed_pin");
+    for t in unidx["targets"].as_array_mut().unwrap() {
+        if t["repo"] == "demo/shop" {
+            t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
+        }
+    }
+    store
+        .publish("head_unindexed_pin", &unidx, &BTreeMap::new())
+        .unwrap();
     (dir, db, store)
 }
 
@@ -82,7 +92,7 @@ fn signed_executed_env(
         store,
         &VerifyPrOptions {
             base: "demo",
-            head: "head",
+            head: "head_unindexed_pin",
             repo: "demo/pricing",
             policy_path: policy,
             plan_path: plan,

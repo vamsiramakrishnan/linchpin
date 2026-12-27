@@ -45,6 +45,16 @@ fn setup_store() -> (TempDir, PathBuf, Arc<SQLiteStore>) {
         Some("demo"),
     )
     .unwrap();
+    let mut unidx = store.view("head").unwrap();
+    unidx["view"] = json!("head_unindexed_pin");
+    for t in unidx["targets"].as_array_mut().unwrap() {
+        if t["repo"] == "demo/shop" {
+            t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
+        }
+    }
+    store
+        .publish("head_unindexed_pin", &unidx, &BTreeMap::new())
+        .unwrap();
     (dir, db, store)
 }
 
@@ -140,7 +150,7 @@ fn run_gate3_verify_pr(dir: &Path, store: &SQLiteStore, policy: &Path, plan: &Pa
         store,
         &VerifyPrOptions {
             base: "demo",
-            head: "head",
+            head: "head_unindexed_pin",
             repo: "demo/pricing",
             policy_path: policy,
             plan_path: plan,
@@ -232,17 +242,35 @@ fn gate1_case3_decoy_refs_excluded() {
     assert_eq!(decoy_spans, 0);
 }
 
-/// Gate 1 Case 4: stale pin with unchanged semver 1.0.0 -> PIN_MISMATCH + UNVERIFIED_BINDING + CLI exit 3.
+/// Gate 1 Case 4: older indexed pin exits 0 with upgrade_impact; unindexed pin reports PIN_MISMATCH + exit 3.
 #[test]
 fn gate1_case4_stale_pin_reports_mismatch_and_exit_3() {
     let (_dir, db, _store) = setup_store();
     let bin = env!("CARGO_BIN_EXE_linchpin");
-    let cli_head = Command::new(bin)
+    let cli_ok = Command::new(bin)
         .env("LINCHPIN_DB", &db)
         .args([
             "diff",
             "demo",
             "head",
+            "demo/pricing",
+            "--brief",
+            "--require-complete",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_ok.status.code(), Some(0));
+    let ok_diff: Value = serde_json::from_slice(&cli_ok.stdout).unwrap();
+    assert_eq!(ok_diff["coverage"], "indexed_scope");
+    assert_eq!(ok_diff["immediate_impact"], json!([]));
+    assert_eq!(ok_diff["upgrade_impact"], json!(["demo/shop"]));
+
+    let cli_head = Command::new(bin)
+        .env("LINCHPIN_DB", &db)
+        .args([
+            "diff",
+            "demo",
+            "head_unindexed_pin",
             "demo/pricing",
             "--brief",
             "--require-complete",
@@ -435,19 +463,58 @@ fn gate2_oracle_fails_on_weak_test() {
     assert_eq!(weak["status"], "fail");
 }
 
-/// Gate 3: Unmapped impacted repo `demo/shop` widens to fallback -> exit 3.
+/// Gate 3: upgrade_impact never blocks presubmit; unmapped immediate_impact repo widens to fallback -> exit 3.
 #[test]
 fn gate3_presubmit_unmapped_repo_widens_to_fallback() {
-    let (dir, db, _store) = setup_store();
+    let (dir, db, store) = setup_store();
     let bin = env!("CARGO_BIN_EXE_linchpin");
     let (plan, policy) = write_gate3_configs(dir.path());
-    let out = Command::new(bin)
+    // Older indexed pin (upgrade_impact) does NOT push unmapped:demo/shop.
+    let out_upg = Command::new(bin)
         .env("LINCHPIN_DB", &db)
         .env("LINCHPIN_RUNS", dir.path().join("runs"))
         .args([
             "presubmit",
             "demo",
             "head",
+            "demo/pricing",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--plan",
+            plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_upg.status.code(), Some(0));
+    let val_upg: Value = serde_json::from_slice(&out_upg.stdout).unwrap();
+    assert_eq!(val_upg["fallback_reasons"], json!([]));
+    assert_eq!(val_upg["upgrade_impact"], json!(["demo/shop"]));
+
+    // Immediate consumer (demo/shop pinned to head pricing commit) DOES widen to unmapped:demo/shop exit 3.
+    let mut imm = store.view("head").unwrap();
+    imm["view"] = json!("head_immediate");
+    let head_sha = imm["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["repo"] == "demo/pricing")
+        .unwrap()["commit"]
+        .clone();
+    for t in imm["targets"].as_array_mut().unwrap() {
+        if t["repo"] == "demo/shop" {
+            t["pins"] = json!({"demo/pricing": head_sha});
+        }
+    }
+    store
+        .publish("head_immediate", &imm, &BTreeMap::new())
+        .unwrap();
+    let out = Command::new(bin)
+        .env("LINCHPIN_DB", &db)
+        .env("LINCHPIN_RUNS", dir.path().join("runs"))
+        .args([
+            "presubmit",
+            "demo",
+            "head_immediate",
             "demo/pricing",
             "--policy",
             policy.to_str().unwrap(),

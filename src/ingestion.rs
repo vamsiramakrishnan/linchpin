@@ -129,7 +129,7 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
     if let Some(pins) = raw.get("pins").and_then(Value::as_object) {
         for (name, rev) in pins {
             repo_id(name)?;
-            validate_sha(rev.as_str().unwrap_or(""), true)?;
+            crate::model::parse_pin_spec(name, rev.as_str().unwrap_or(""))?;
         }
     }
     let mut row_map = Map::new();

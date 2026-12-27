@@ -33,6 +33,21 @@ fn setup_store() -> (TempDir, std::path::PathBuf, Arc<SQLiteStore>) {
         Some("demo"),
     )
     .unwrap();
+    use linchpin::store::Store;
+    let mut unidx = store.view("head").unwrap();
+    unidx["view"] = json!("head_unindexed_pin");
+    for t in unidx["targets"].as_array_mut().unwrap() {
+        if t["repo"] == "demo/shop" {
+            t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
+        }
+    }
+    store
+        .publish(
+            "head_unindexed_pin",
+            &unidx,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
     (dir, db, store)
 }
 
@@ -270,7 +285,7 @@ fn wave_plan_on_partial_view_blocks_final_wave_on_gaps() {
     let hw = wave(
         store.as_ref(),
         &WaveOptions {
-            view: "head",
+            view: "head_unindexed_pin",
             target_symbol: QUOTE,
             intent: "change_signature",
             max_lines_per_pr: 100,
@@ -370,7 +385,7 @@ fn cli_diff_exits_three_when_require_complete_hits_partial_view() {
         .args([
             "diff",
             "demo",
-            "head",
+            "head_unindexed_pin",
             "demo/pricing",
             "--brief",
             "--require-complete",

@@ -386,11 +386,21 @@ pub fn capsule(
                         callers.push(item);
                         if c_repo != def_repo {
                             extra_repos.insert(c_repo.clone());
+                            let status = if pin == Some(def_sha.as_str()) {
+                                "MATCH"
+                            } else if work
+                                .upgrade_consumers
+                                .contains_key(&(c_repo.clone(), def_repo.clone()))
+                            {
+                                "PINNED_OLDER_INDEXED"
+                            } else {
+                                "PIN_MISMATCH"
+                            };
                             pins_map.insert(
                                 c_repo.clone(),
                                 json!({
                                     "repo": c_repo, "provider": def_repo, "pinned_sha": pin, "provider_sha": def_sha,
-                                    "status": if pin == Some(def_sha.as_str()) { "MATCH" } else { "PIN_MISMATCH" },
+                                    "status": status,
                                 }),
                             );
                         }
@@ -456,6 +466,10 @@ pub fn capsule(
             })
         })
         .unwrap_or(Value::Null);
+    let reached: BTreeSet<String> = repos.iter().cloned().collect();
+    if !reached.is_empty() {
+        work.check_pins_reaching(&reached)?;
+    }
     let summary = work.summary();
     let gaps = summary["gaps"].as_array().cloned().unwrap_or_default();
     let blind_spots: Vec<String> = gaps
@@ -478,6 +492,7 @@ pub fn capsule(
         "symbol": first_symbol,
         "symbols": symbols,
         "coverage": summary["coverage"],
+        "scope_restricted": summary["scope_restricted"],
         "truncated": summary["truncated"],
         "definition": first_def,
         "definitions": definitions,
@@ -710,6 +725,7 @@ pub fn overlay(
             &mut acc,
         )?;
     }
+    work.check_pins_reaching(&BTreeSet::from([target_repo.clone()]))?;
     let summary = work.summary();
     let ov_id = format!(
         "ov_{}",
@@ -1024,6 +1040,7 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
     let graph = build_consumer_graph(&mut work, &provider_repo, &by_repo)?;
     let (cyclic_nodes, layer, consumers) = compute_scc_layers(&mut work, &provider_repo, &graph);
 
+    work.check_pins_reaching(&BTreeSet::from([provider_repo.clone()]))?;
     let summary = work.summary();
     let blocked = !summary["gaps"].as_array().is_none_or(Vec::is_empty)
         || summary["truncated"].as_bool().unwrap_or(false);

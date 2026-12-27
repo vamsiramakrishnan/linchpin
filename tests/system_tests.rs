@@ -235,9 +235,39 @@ fn sys_cli_pipeline_ingest_refs_diff_presubmit_verify_pr_replay_verify_rollout()
     assert_eq!(code, 0, "refs failed: {err}");
     assert_eq!(refs["results"].as_array().unwrap().len(), 5, "refs={refs}");
 
-    // 3a. Diff against partial head (--require-complete) catches PIN_MISMATCH with exit 3.
-    let (code, partial_diff, err) =
+    // 3a. Diff against head (older indexed pin) exits 0 with upgrade_impact; unindexed pin exits 3.
+    {
+        use linchpin::store::Store;
+        let s = linchpin::store::SQLiteStore::open(db).unwrap();
+        let mut unidx = s.view("head").unwrap();
+        unidx["view"] = json!("head_unindexed_pin");
+        for t in unidx["targets"].as_array_mut().unwrap() {
+            if t["repo"] == "demo/shop" {
+                t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
+            }
+        }
+        s.publish(
+            "head_unindexed_pin",
+            &unidx,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+    }
+    let (code, upg_diff, err) =
         run_json(cli_cmd(db).args(["diff", "demo", "head", "demo/pricing", "--require-complete"]));
+    assert_eq!(
+        code, 0,
+        "expected exit 0 for older indexed pin diff: val={upg_diff} err={err}"
+    );
+    assert_eq!(upg_diff["coverage"], "indexed_scope", "diff={upg_diff}");
+    assert_eq!(upg_diff["upgrade_impact"], json!(["demo/shop"]));
+    let (code, partial_diff, err) = run_json(cli_cmd(db).args([
+        "diff",
+        "demo",
+        "head_unindexed_pin",
+        "demo/pricing",
+        "--require-complete",
+    ]));
     assert_eq!(
         code, 3,
         "expected exit 3 for partial diff: val={partial_diff} err={err}"
@@ -1250,7 +1280,24 @@ fn sys_release_tampering_and_old_receipt_replay() {
         "unexpected uppercase-sig stderr: {err}"
     );
 
-    // PARTIAL_FALLBACK receipt from examples/head.json must also be rejected.
+    // PARTIAL_FALLBACK receipt (consumer pins unindexed commit) must also be rejected.
+    {
+        use linchpin::store::Store;
+        let s = linchpin::store::SQLiteStore::open(db).unwrap();
+        let mut unidx = s.view("head").unwrap();
+        unidx["view"] = json!("head_unindexed_pin");
+        for t in unidx["targets"].as_array_mut().unwrap() {
+            if t["repo"] == "demo/shop" {
+                t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
+            }
+        }
+        s.publish(
+            "head_unindexed_pin",
+            &unidx,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+    }
     let (code, partial_env, err) = run_json(
         cli_cmd(db)
             .current_dir(dir.path())
@@ -1259,7 +1306,7 @@ fn sys_release_tampering_and_old_receipt_replay() {
             .args([
                 "verify-pr",
                 "demo",
-                "head",
+                "head_unindexed_pin",
                 "demo/pricing",
                 "--policy",
                 "presubmit.toml",
@@ -1272,7 +1319,7 @@ fn sys_release_tampering_and_old_receipt_replay() {
     );
     assert_eq!(
         code, 3,
-        "expected exit 3 (PARTIAL_FALLBACK) for head.json: env={partial_env} err={err}"
+        "expected exit 3 (PARTIAL_FALLBACK) for head_unindexed_pin: env={partial_env} err={err}"
     );
     let partial_rcpt_id = partial_env["receipt_id"].as_str().unwrap();
     let partial_rcpt_path = rcpts.join(format!("{partial_rcpt_id}.json"));

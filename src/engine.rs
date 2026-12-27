@@ -107,7 +107,16 @@ pub fn filter_view_for_scope(mut data: Value, scope: &AuthorizedScope) -> Value 
         });
         for t in targets.iter_mut() {
             if let Some(pins) = t.get_mut("pins").and_then(Value::as_object_mut) {
-                pins.retain(|provider, _| scope.allows_repo(provider));
+                pins.retain(|provider, raw| {
+                    scope.allows_repo(provider)
+                        && match crate::model::parse_pin_spec(provider, raw.as_str().unwrap_or(""))
+                        {
+                            Ok(crate::model::PinSpec::ExactCommit { repo, .. }) => {
+                                scope.allows_repo(&repo)
+                            }
+                            _ => true,
+                        }
+                });
             }
             if let Some(files) = t.get_mut("files").and_then(Value::as_object_mut) {
                 files.retain(|k, _| node_allowed(k, scope, &denied_nodes));
@@ -264,6 +273,18 @@ pub fn edge_to_json(bid: &str, e: &Edge, row: &Value) -> Value {
     })
 }
 
+enum PinBindingStatus {
+    Immediate,
+    VerifiedAtPinnedCommit {
+        eff_prov: String,
+        pinned_sha: String,
+        historical_batches: Vec<String>,
+    },
+    Unverified {
+        unauthorized: bool,
+    },
+}
+
 pub struct Investigation<'a> {
     pub store: &'a dyn Store,
     pub name: String,
@@ -286,6 +307,11 @@ pub struct Investigation<'a> {
     embed_sym_cache: Option<BTreeMap<String, String>>,
     non_alias_type_cache: BTreeMap<String, Option<bool>>,
     skipped_files_cache: Option<Vec<(String, crate::model::SkippedFileRecord)>>,
+    pub owners: BTreeMap<String, Option<String>>,
+    kept_rows: Vec<Value>,
+    historical_cache: BTreeMap<(String, String), Vec<Value>>,
+    pub upgrade_consumers: BTreeMap<(String, String), String>,
+    checked_pin_pairs: BTreeSet<(String, String)>,
 }
 
 fn go_pkg_of(join_key_or_sym: &str) -> String {
@@ -823,27 +849,6 @@ impl<'a> Investigation<'a> {
                 ));
             }
         }
-        for r in &kept {
-            let src_repo = r.get("repo").and_then(Value::as_str).unwrap_or("");
-            if let Some(pins) = r.get("pins").and_then(Value::as_object) {
-                for (provider, sha_val) in pins {
-                    let sha = sha_val.as_str().unwrap_or("");
-                    if !scope.allows_repo(provider) {
-                        gaps.insert(Gap::new(
-                            "UNVERIFIED_BINDING",
-                            src_repo,
-                            "external dependency outside caller grant scope",
-                        ));
-                    } else if owners.get(provider).and_then(|o| o.as_deref()) != Some(sha) {
-                        gaps.insert(Gap::new(
-                            "PIN_MISMATCH",
-                            src_repo,
-                            format!("requires {provider}@{sha}"),
-                        ));
-                    }
-                }
-            }
-        }
         Ok(Self {
             store,
             name: name.to_string(),
@@ -866,6 +871,11 @@ impl<'a> Investigation<'a> {
             embed_sym_cache: None,
             non_alias_type_cache: BTreeMap::new(),
             skipped_files_cache: None,
+            owners,
+            kept_rows: kept,
+            historical_cache: BTreeMap::new(),
+            upgrade_consumers: BTreeMap::new(),
+            checked_pin_pairs: BTreeSet::new(),
         })
     }
 
@@ -1023,6 +1033,195 @@ impl<'a> Investigation<'a> {
         Ok(())
     }
 
+    fn resolve_historical_targets(
+        &mut self,
+        provider_repo: &str,
+        pinned_sha: &str,
+    ) -> Result<Vec<Value>> {
+        if !self.scope.allows_repo(provider_repo) {
+            return Ok(Vec::new());
+        }
+        let key = (provider_repo.to_string(), pinned_sha.to_string());
+        if let Some(cached) = self.historical_cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let found = self
+            .store
+            .find_indexed_targets_for_commit(provider_repo, pinned_sha)?;
+        self.historical_cache.insert(key, found.clone());
+        Ok(found)
+    }
+
+    fn symbol_defined_in_batches(&self, batches: &[String], sym: &str) -> Result<bool> {
+        if batches.is_empty() {
+            return Ok(false);
+        }
+        let found =
+            self.store
+                .lookup(batches, &[sym.to_string()], false, Some(&["defined_in"]), 8)?;
+        Ok(found
+            .into_iter()
+            .any(|(_, e)| edge_allowed(&e, self.scope, &self.denied_nodes)))
+    }
+
+    fn find_pin_key_for_provider(src_row: &Value, prov_repo: &str) -> Option<(String, String)> {
+        let pins = src_row.get("pins")?.as_object()?;
+        if let Some(v) = pins.get(prov_repo).and_then(Value::as_str) {
+            let redirected = matches!(
+                crate::model::parse_pin_spec(prov_repo, v),
+                Ok(crate::model::PinSpec::ExactCommit { ref repo, .. }) if repo != prov_repo
+            );
+            if !redirected {
+                return Some((prov_repo.to_string(), v.to_string()));
+            }
+        }
+        for (k, v) in pins {
+            let Some(raw) = v.as_str() else { continue };
+            if let Ok(crate::model::PinSpec::ExactCommit { repo, .. }) =
+                crate::model::parse_pin_spec(k, raw)
+            {
+                if repo == prov_repo {
+                    return Some((k.clone(), raw.to_string()));
+                }
+            }
+        }
+        None
+    }
+
+    fn check_pin_binding(
+        &mut self,
+        src_row: &Value,
+        prov_key: &str,
+        raw_val: Option<&str>,
+    ) -> Result<PinBindingStatus> {
+        let src_repo = src_row.get("repo").and_then(Value::as_str).unwrap_or("");
+        if src_repo == prov_key {
+            return Ok(PinBindingStatus::Immediate);
+        }
+        if !self.scope.allows_repo(prov_key) {
+            self.gaps.insert(Gap::new(
+                "UNVERIFIED_BINDING",
+                src_repo,
+                "external dependency outside caller grant scope",
+            ));
+            return Ok(PinBindingStatus::Unverified { unauthorized: true });
+        }
+        let Some(raw) = raw_val else {
+            let view_commit = self
+                .owners
+                .get(prov_key)
+                .and_then(Option::as_deref)
+                .unwrap_or("");
+            self.gaps.insert(Gap::new(
+                "UNVERIFIED_BINDING",
+                src_repo,
+                format!("no matching build pin for {prov_key}@{view_commit}"),
+            ));
+            return Ok(PinBindingStatus::Unverified {
+                unauthorized: false,
+            });
+        };
+        let spec = match crate::model::parse_pin_spec(prov_key, raw) {
+            Ok(s) => s,
+            Err(_) => {
+                self.gaps.insert(Gap::new(
+                    "UNVERIFIED_BINDING",
+                    src_repo,
+                    format!("invalid build pin spec for {prov_key}: {raw}"),
+                ));
+                return Ok(PinBindingStatus::Unverified {
+                    unauthorized: false,
+                });
+            }
+        };
+        match spec {
+            crate::model::PinSpec::Immediate { .. } => Ok(PinBindingStatus::Immediate),
+            crate::model::PinSpec::UnpinnedRange { expr } => {
+                self.gaps.insert(Gap::new(
+                    "UNPINNED_RANGE",
+                    src_repo,
+                    format!("unpinned version range for {prov_key}: {expr}"),
+                ));
+                Ok(PinBindingStatus::Unverified {
+                    unauthorized: false,
+                })
+            }
+            crate::model::PinSpec::ExactCommit {
+                repo: eff_prov,
+                sha,
+            } => {
+                if !self.scope.allows_repo(&eff_prov) {
+                    self.gaps.insert(Gap::new(
+                        "UNVERIFIED_BINDING",
+                        src_repo,
+                        "external dependency outside caller grant scope",
+                    ));
+                    return Ok(PinBindingStatus::Unverified { unauthorized: true });
+                }
+                if self.owners.get(&eff_prov).and_then(Option::as_deref) == Some(sha.as_str()) {
+                    return Ok(PinBindingStatus::Immediate);
+                }
+                let hist = self.resolve_historical_targets(&eff_prov, &sha)?;
+                if !hist.is_empty() {
+                    let historical_batches: Vec<String> = hist
+                        .into_iter()
+                        .filter_map(|t| t.get("batch").and_then(Value::as_str).map(String::from))
+                        .collect();
+                    return Ok(PinBindingStatus::VerifiedAtPinnedCommit {
+                        eff_prov,
+                        pinned_sha: sha,
+                        historical_batches,
+                    });
+                }
+                self.gaps.insert(Gap::new(
+                    "PIN_MISMATCH",
+                    src_repo,
+                    format!("requires {eff_prov}@{sha}"),
+                ));
+                Ok(PinBindingStatus::Unverified {
+                    unauthorized: false,
+                })
+            }
+        }
+    }
+
+    /// Check pins on targets that either consume a repo in `reached_repos` or belong to a repo
+    /// in `reached_repos` (Decision A2 #1 + B5/C-2 reachability-scoped pin verification).
+    pub fn check_pins_reaching(&mut self, reached_repos: &BTreeSet<String>) -> Result<()> {
+        if reached_repos.is_empty() {
+            return Ok(());
+        }
+        let rows_snapshot = self.kept_rows.clone();
+        for r in &rows_snapshot {
+            let src_repo = r.get("repo").and_then(Value::as_str).unwrap_or("");
+            if is_evidence_row(r) || src_repo.is_empty() {
+                continue;
+            }
+            let Some(pins) = r.get("pins").and_then(Value::as_object) else {
+                continue;
+            };
+            for (prov_key, sha_val) in pins {
+                let raw = sha_val.as_str().unwrap_or("");
+                let parsed_spec = crate::model::parse_pin_spec(prov_key, raw);
+                let eff_prov = match &parsed_spec {
+                    Ok(crate::model::PinSpec::ExactCommit { repo, .. }) => repo.as_str(),
+                    _ => prov_key.as_str(),
+                };
+                if !reached_repos.contains(eff_prov) && !reached_repos.contains(src_repo) {
+                    continue;
+                }
+                if !self
+                    .checked_pin_pairs
+                    .insert((src_repo.to_string(), prov_key.clone()))
+                {
+                    continue;
+                }
+                let _ = self.check_pin_binding(r, prov_key, Some(raw))?;
+            }
+        }
+        Ok(())
+    }
+
     fn valid(&mut self, bid: &str, e: &Edge) -> Result<bool> {
         if e.kind == "defined_in" {
             return Ok(self.definitions.get(&e.src).is_some_and(Option::is_some));
@@ -1081,23 +1280,49 @@ impl<'a> Investigation<'a> {
         }
         if e.kind == "implements" {
             if let Some((owner_bid, _)) = self.lookup_def_owner(&e.dst)? {
-                let source = &self.rows[bid];
-                let provider = &self.rows[&owner_bid];
+                let source = self.rows[bid].clone();
+                let provider = self.rows[&owner_bid].clone();
                 let src_repo = source.get("repo").and_then(Value::as_str).unwrap_or("");
                 let prov_repo = provider.get("repo").and_then(Value::as_str).unwrap_or("");
                 let prov_commit = provider.get("commit").and_then(Value::as_str).unwrap_or("");
-                let pinned_opt = source
-                    .get("pins")
-                    .and_then(Value::as_object)
-                    .and_then(|p| p.get(prov_repo))
-                    .and_then(Value::as_str);
-                if src_repo != prov_repo && pinned_opt != Some(prov_commit) {
-                    self.gaps.insert(Gap::new(
-                        "UNVERIFIED_BINDING",
-                        src_repo,
-                        format!("no matching build pin for {prov_repo}@{prov_commit}"),
-                    ));
-                    return Ok(false);
+                if src_repo != prov_repo {
+                    let pin_entry = Self::find_pin_key_for_provider(&source, prov_repo);
+                    let (pk, pv) = match pin_entry.as_ref() {
+                        Some((k, v)) => (k.as_str(), Some(v.as_str())),
+                        None => (prov_repo, None),
+                    };
+                    match self.check_pin_binding(&source, pk, pv)? {
+                        PinBindingStatus::Immediate => {}
+                        PinBindingStatus::VerifiedAtPinnedCommit {
+                            eff_prov,
+                            pinned_sha,
+                            historical_batches,
+                        } => {
+                            if self.symbol_defined_in_batches(&historical_batches, &e.dst)? {
+                                self.upgrade_consumers
+                                    .insert((src_repo.to_string(), eff_prov), pinned_sha);
+                            } else {
+                                self.gaps.insert(Gap::new(
+                                    "UNVERIFIED_BINDING",
+                                    src_repo,
+                                    format!(
+                                        "symbol absent at pinned commit {eff_prov}@{pinned_sha}"
+                                    ),
+                                ));
+                                return Ok(false);
+                            }
+                        }
+                        PinBindingStatus::Unverified { unauthorized } => {
+                            if !unauthorized {
+                                self.gaps.insert(Gap::new(
+                                    "UNVERIFIED_BINDING",
+                                    src_repo,
+                                    format!("no matching build pin for {prov_repo}@{prov_commit}"),
+                                ));
+                            }
+                            return Ok(false);
+                        }
+                    }
                 }
             }
             return Ok(true);
@@ -1108,8 +1333,8 @@ impl<'a> Investigation<'a> {
         let Some(Some((owner_bid, def_edge))) = self.definitions.get(&e.dst).cloned() else {
             return Ok(false);
         };
-        let source = &self.rows[bid];
-        let provider = &self.rows[&owner_bid];
+        let source = self.rows[bid].clone();
+        let provider = self.rows[&owner_bid].clone();
         let src_repo = source.get("repo").and_then(Value::as_str).unwrap_or("");
         let prov_repo = provider.get("repo").and_then(Value::as_str).unwrap_or("");
         let prov_commit = provider.get("commit").and_then(Value::as_str).unwrap_or("");
@@ -1145,19 +1370,42 @@ impl<'a> Investigation<'a> {
                 }
             }
         }
-        let source = &self.rows[bid];
-        let pinned_opt = source
-            .get("pins")
-            .and_then(Value::as_object)
-            .and_then(|p| p.get(prov_repo))
-            .and_then(Value::as_str);
-        if src_repo != prov_repo && pinned_opt != Some(prov_commit) {
-            self.gaps.insert(Gap::new(
-                "UNVERIFIED_BINDING",
-                src_repo,
-                format!("no matching build pin for {prov_repo}@{prov_commit}"),
-            ));
-            return Ok(false);
+        if src_repo != prov_repo {
+            let pin_entry = Self::find_pin_key_for_provider(&source, prov_repo);
+            let (pk, pv) = match pin_entry.as_ref() {
+                Some((k, v)) => (k.as_str(), Some(v.as_str())),
+                None => (prov_repo, None),
+            };
+            match self.check_pin_binding(&source, pk, pv)? {
+                PinBindingStatus::Immediate => {}
+                PinBindingStatus::VerifiedAtPinnedCommit {
+                    eff_prov,
+                    pinned_sha,
+                    historical_batches,
+                } => {
+                    if self.symbol_defined_in_batches(&historical_batches, &def_edge.src)? {
+                        self.upgrade_consumers
+                            .insert((src_repo.to_string(), eff_prov), pinned_sha);
+                    } else {
+                        self.gaps.insert(Gap::new(
+                            "UNVERIFIED_BINDING",
+                            src_repo,
+                            format!("symbol absent at pinned commit {eff_prov}@{pinned_sha}"),
+                        ));
+                        return Ok(false);
+                    }
+                }
+                PinBindingStatus::Unverified { unauthorized } => {
+                    if !unauthorized {
+                        self.gaps.insert(Gap::new(
+                            "UNVERIFIED_BINDING",
+                            src_repo,
+                            format!("no matching build pin for {prov_repo}@{prov_commit}"),
+                        ));
+                    }
+                    return Ok(false);
+                }
+            }
         }
         Ok(true)
     }
@@ -2019,6 +2267,7 @@ impl<'a> Investigation<'a> {
             "view": self.name,
             "truncated": self.truncated,
             "coverage": cov.as_str(),
+            "scope_restricted": !self.scope.is_unrestricted(),
             "gaps": gaps,
         });
         if let Some(exec) = self.store.execution_stats() {
@@ -2038,6 +2287,27 @@ impl<'a> Investigation<'a> {
         let mut frontier: BTreeSet<String> = roots.iter().cloned().collect();
         let mut edges: Vec<Value> = Vec::new();
         let mut edge_pairs: Vec<(String, String)> = Vec::new();
+        let mut reached_repos: BTreeSet<String> = BTreeSet::new();
+        for r in roots {
+            if let Some(name) = r.strip_prefix("repo:") {
+                if self.repos.contains_key(r) {
+                    reached_repos.insert(name.to_string());
+                }
+            } else if r.starts_with("scip:") {
+                if let Some(Some((def_bid, _))) = self.definitions.get(r) {
+                    if let Some(rname) = self
+                        .rows
+                        .get(def_bid)
+                        .and_then(|row| row.get("repo"))
+                        .and_then(Value::as_str)
+                    {
+                        if !rname.starts_with('@') {
+                            reached_repos.insert(rname.to_string());
+                        }
+                    }
+                }
+            }
+        }
         let mut bounded = false;
         let to_hit = |f: &BTreeMap<String, Option<String>>, jf: &BTreeMap<String, String>| {
             opts.to.is_some_and(|t| {
@@ -2065,8 +2335,20 @@ impl<'a> Investigation<'a> {
                     break;
                 }
                 let row = &self.rows[&bid];
+                if let Some(rname) = row.get("repo").and_then(Value::as_str) {
+                    if !rname.starts_with('@') && !rname.is_empty() {
+                        reached_repos.insert(rname.to_string());
+                    }
+                }
                 edges.push(edge_to_json(&bid, &e, row));
                 edge_pairs.push((e.src.clone(), e.dst.clone()));
+                for node in [&e.src, &e.dst] {
+                    if let Some(rname) = node.strip_prefix("repo:") {
+                        if self.repos.contains_key(node) {
+                            reached_repos.insert(rname.to_string());
+                        }
+                    }
+                }
                 let (raw_origin, next) = if opts.reverse {
                     (e.dst, e.src)
                 } else {
@@ -2104,6 +2386,9 @@ impl<'a> Investigation<'a> {
         if !frontier.is_empty() && !to_hit(&found, &join_to_found) && !opts.one_hop {
             bounded = true;
             self.truncated = true;
+        }
+        if !roots.is_empty() && !reached_repos.is_empty() {
+            self.check_pins_reaching(&reached_repos)?;
         }
         let mut path: Option<Vec<String>> = None;
         if let Some(dest) = opts.to {
@@ -2645,11 +2930,70 @@ pub fn diff(
         }
     };
 
+    let target_repo_set = BTreeSet::from([repo.to_string()]);
+    if before.repos.contains_key(&rid) {
+        before.check_pins_reaching(&target_repo_set)?;
+    }
+    if after.repos.contains_key(&rid) {
+        after.check_pins_reaching(&target_repo_set)?;
+    }
+    // Re-sync summaries in case check_pins_reaching added gaps when walk roots were empty.
+    let pre = merge_walk_results(pre, before.summary());
+    let post = merge_walk_results(post, after.summary());
+
     let consumers: BTreeSet<String> = build_impact
         .iter()
         .chain(behavioral_impact.iter())
         .cloned()
         .collect();
+    let head_commit = after
+        .owners
+        .get(repo)
+        .and_then(Option::as_deref)
+        .map(String::from);
+    let mut immediate_impact = Vec::new();
+    let mut upgrade_impact = Vec::new();
+    let mut upgrade_pins = Vec::new();
+    for c in &consumers {
+        let mut pinned_older: Option<String> = after
+            .upgrade_consumers
+            .get(&(c.clone(), repo.to_string()))
+            .cloned();
+        if pinned_older.is_none() {
+            let rows_for_c: Vec<Value> = after
+                .kept_rows
+                .iter()
+                .filter(|r| r.get("repo").and_then(Value::as_str) == Some(c.as_str()))
+                .cloned()
+                .collect();
+            for r in rows_for_c {
+                if let Some((pk, raw)) = Investigation::find_pin_key_for_provider(&r, repo) {
+                    if let Ok(crate::model::PinSpec::ExactCommit { repo: eff, sha }) =
+                        crate::model::parse_pin_spec(&pk, &raw)
+                    {
+                        if eff == repo
+                            && head_commit.as_deref() != Some(sha.as_str())
+                            && !after.resolve_historical_targets(repo, &sha)?.is_empty()
+                        {
+                            pinned_older = Some(sha);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pinned_sha) = pinned_older {
+            upgrade_impact.push(c.clone());
+            upgrade_pins.push(json!({
+                "repo": c,
+                "provider": repo,
+                "pinned_commit": pinned_sha,
+                "head_commit": head_commit,
+            }));
+        } else {
+            immediate_impact.push(c.clone());
+        }
+    }
     let truncated =
         pre["truncated"].as_bool().unwrap_or(false) || post["truncated"].as_bool().unwrap_or(false);
     let partial =
@@ -2662,7 +3006,11 @@ pub fn diff(
         "head": post,
         "build_impact": build_impact.into_iter().collect::<Vec<_>>(),
         "behavioral_impact": behavioral_impact.into_iter().collect::<Vec<_>>(),
+        "immediate_impact": immediate_impact,
+        "upgrade_impact": upgrade_impact,
+        "upgrade_pins": upgrade_pins,
         "impacted_repos": consumers.into_iter().collect::<Vec<_>>(),
+        "scope_restricted": !scope.is_unrestricted(),
         "truncated": truncated,
         "coverage": if partial { "partial" } else { "indexed_scope" },
     }))

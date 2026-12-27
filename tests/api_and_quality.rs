@@ -33,6 +33,17 @@ fn setup_store() -> (TempDir, Arc<SQLiteStore>) {
         Some("demo"),
     )
     .unwrap();
+    use linchpin::store::Store;
+    let mut unidx = store.view("head").unwrap();
+    unidx["view"] = json!("head_unindexed_pin");
+    for t in unidx["targets"].as_array_mut().unwrap() {
+        if t["repo"] == "demo/shop" {
+            t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
+        }
+    }
+    store
+        .publish("head_unindexed_pin", &unidx, &BTreeMap::new())
+        .unwrap();
     (dir, store)
 }
 
@@ -181,7 +192,7 @@ fn presubmit_forces_incomplete_fallback_when_checks_pass_on_partial_coverage() {
         store.as_ref(),
         &PresubmitRequest {
             base: "demo",
-            head: "head",
+            head: "head_unindexed_pin",
             repo: "demo/pricing",
             policy_path: &policy_path,
             plan_path: &plan_path,
@@ -345,7 +356,7 @@ async fn fleet_api_strict_refs_on_partial_view_returns_409() {
             .header("x-linchpin-workload", "ide")
             .body(Body::from(
                 json!({
-                    "view": "head", "repo": "demo/pricing", "file": "index.ts",
+                    "view": "head_unindexed_pin", "repo": "demo/pricing", "file": "index.ts",
                     "line": 2, "column": 17, "encoding": "utf-16", "require_complete": true
                 })
                 .to_string(),

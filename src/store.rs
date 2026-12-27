@@ -118,6 +118,11 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<(String, crate::model::SkippedFileRecord)>> {
         Ok(Vec::new())
     }
+    /// Returns unique indexed target rows across immutable views matching `(repo, commit)`
+    /// (1a lookup seam for Decision A2 exact-commit pin verification before 1b catalog).
+    fn find_indexed_targets_for_commit(&self, _repo: &str, _commit: &str) -> Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
     fn extra_gaps(&self) -> Vec<Gap> {
         Vec::new()
     }
@@ -1035,6 +1040,55 @@ impl Store for SQLiteStore {
         }
         Ok(out)
     }
+
+    fn find_indexed_targets_for_commit(&self, repo: &str, commit: &str) -> Result<Vec<Value>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached("SELECT body FROM views ORDER BY name")?;
+        let bodies: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut by_batch: BTreeMap<String, (String, Value)> = BTreeMap::new();
+        for body in bodies {
+            if !body.contains(commit) || !body.contains(repo) {
+                continue;
+            }
+            let view: Value = serde_json::from_str(&body)?;
+            for target in view
+                .get("targets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if target.get("repo").and_then(Value::as_str) != Some(repo)
+                    || target.get("commit").and_then(Value::as_str) != Some(commit)
+                    || target.get("status").and_then(Value::as_str) != Some("indexed")
+                {
+                    continue;
+                }
+                let Some(bid) = target.get("batch").and_then(Value::as_str) else {
+                    continue;
+                };
+                if by_batch.contains_key(bid) {
+                    continue;
+                }
+                if query_opt::<i64>(&conn, "SELECT 1 FROM batches WHERE id = ?", bid)?.is_none() {
+                    continue;
+                }
+                let tname = target
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                by_batch.insert(bid.to_string(), (tname, target.clone()));
+            }
+        }
+        let mut out: Vec<(String, String, Value)> = by_batch
+            .into_iter()
+            .map(|(bid, (tname, row))| (tname, bid, row))
+            .collect();
+        out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        Ok(out.into_iter().map(|(_, _, row)| row).collect())
+    }
 }
 
 type RawMetaRow = (
@@ -1422,6 +1476,30 @@ impl Store for ArtifactStore {
                 out.push((bid.clone(), sf));
             }
         }
+        Ok(out)
+    }
+
+    fn find_indexed_targets_for_commit(&self, repo: &str, commit: &str) -> Result<Vec<Value>> {
+        let mut out: Vec<Value> = self
+            .info
+            .iter()
+            .filter(|t| {
+                t.get("repo").and_then(Value::as_str) == Some(repo)
+                    && t.get("commit").and_then(Value::as_str) == Some(commit)
+                    && t.get("status").and_then(Value::as_str) == Some("indexed")
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            (
+                a.get("target").and_then(Value::as_str).unwrap_or(""),
+                a.get("batch").and_then(Value::as_str).unwrap_or(""),
+            )
+                .cmp(&(
+                    b.get("target").and_then(Value::as_str).unwrap_or(""),
+                    b.get("batch").and_then(Value::as_str).unwrap_or(""),
+                ))
+        });
         Ok(out)
     }
 

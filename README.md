@@ -27,7 +27,7 @@ export LINCHPIN_DB=/tmp/linchpin.sqlite
 ./target/release/linchpin refs --view demo --repo demo/shop \
   --file checkout.ts --line 4 --column 10 --encoding utf-16 --require-complete
 
-# Cross-repo PR impact across a stale pin (exit 3: partial / PIN_MISMATCH)
+# Cross-repo PR impact across an older indexed pin (exit 0: indexed_scope, demo/shop in upgrade_impact)
 ./target/release/linchpin diff demo head demo/pricing --brief --require-complete
 
 # Token-budgeted context capsule
@@ -56,10 +56,10 @@ export LINCHPIN_HMAC_KEY=dev-secret
 
 | Code | Meaning |
 |------|---------|
-| `0` | Success (or complete `indexed_scope` when `--require-complete` is set) |
+| `0` | Success (or complete `indexed_scope` when `--require-complete` is set, including verified older indexed pins reported in `upgrade_impact`) |
 | `1` | Execution failure, check/oracle failure, non-isomorphic replay, or I/O/storage error |
 | `2` | Invalid usage, schema/signature violation, missing HMAC key, path escape, or B8 rollout rejection |
-| `3` | Incomplete evidence (`partial`, `unindexed`, `PIN_MISMATCH`) or presubmit fallback |
+| `3` | Incomplete evidence (`partial`, `unindexed`, unindexed pinned commit `PIN_MISMATCH`, `UNPINNED_RANGE`, `MISSING_IMPLEMENTATION_LINK`, `SKIPPED_FILE_MATCH`) or presubmit fallback |
 
 ## Warm Stdio MCP Server
 

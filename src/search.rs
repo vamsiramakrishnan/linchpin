@@ -315,6 +315,25 @@ pub fn resolve_refs(
         work.missing_impl_gaps(symbol, &related_seen)?;
         work.skipped_file_gaps(symbol)?;
     }
+    let mut reached_repos: BTreeSet<String> = BTreeSet::new();
+    if work.repos.contains_key(&repo_id(repo)?) {
+        reached_repos.insert(repo.to_string());
+    }
+    for sym in &allowed_symbols {
+        if let Some(Some((def_bid, _))) = work.definitions.get(sym) {
+            if let Some(rname) = work
+                .rows
+                .get(def_bid)
+                .and_then(|r| r.get("repo"))
+                .and_then(Value::as_str)
+            {
+                if !rname.starts_with('@') {
+                    reached_repos.insert(rname.to_string());
+                }
+            }
+        }
+    }
+    work.check_pins_reaching(&reached_repos)?;
     rows_out.sort_by(|a, b| {
         let la = &a.2;
         let lb = &b.2;
@@ -524,6 +543,20 @@ pub fn run_search(
     } else {
         search_definitions(&mut work, &indexed_bids(&targets), text)?
     };
+    let mut reached_repos: BTreeSet<String> = BTreeSet::new();
+    if let Some(r) = repo {
+        if work.repos.contains_key(&repo_id(r)?) {
+            reached_repos.insert(r.to_string());
+        }
+    }
+    for hit in &results {
+        if let Some(rname) = hit.get("repo").and_then(Value::as_str) {
+            if !rname.starts_with('@') {
+                reached_repos.insert(rname.to_string());
+            }
+        }
+    }
+    work.check_pins_reaching(&reached_repos)?;
     Ok(finalize_summary(
         &mut work,
         false,
@@ -546,6 +579,20 @@ pub async fn run_zoekt_search(
     } else {
         query_zoekt(&mut work, &targets, text).await?
     };
+    let mut reached_repos: BTreeSet<String> = BTreeSet::new();
+    if let Some(r) = repo {
+        if work.repos.contains_key(&repo_id(r)?) {
+            reached_repos.insert(r.to_string());
+        }
+    }
+    for hit in &results {
+        if let Some(rname) = hit.get("repo").and_then(Value::as_str) {
+            if !rname.starts_with('@') {
+                reached_repos.insert(rname.to_string());
+            }
+        }
+    }
+    work.check_pins_reaching(&reached_repos)?;
     Ok(finalize_summary(
         &mut work,
         true,

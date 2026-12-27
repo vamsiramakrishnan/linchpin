@@ -585,6 +585,76 @@ pub fn validate_sha(value: &str, allow_40: bool) -> Result<()> {
     Ok(())
 }
 
+/// Parsed build-pin dependency specification (Decision A2 / C-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinSpec {
+    ExactCommit { repo: String, sha: String },
+    Immediate { kind: String },
+    UnpinnedRange { expr: String },
+}
+
+/// Parse a manifest `pins[provider_key]` value into an exact commit pin, an immediate
+/// dependency (`workspace:*`, local `replace:./...`, `branch:...`), or an unpinned range.
+pub fn parse_pin_spec(provider_key: &str, raw_val: &str) -> Result<PinSpec> {
+    if raw_val == "workspace:*" {
+        return Ok(PinSpec::Immediate {
+            kind: "workspace:*".to_string(),
+        });
+    }
+    if let Some(branch) = raw_val.strip_prefix("branch:") {
+        if branch.is_empty()
+            || branch
+                .chars()
+                .any(|c| c.is_whitespace() || (c as u32) < 32 || c == '\x7f')
+        {
+            return Err(LinchpinError::Usage(format!(
+                "invalid branch pin spec: {raw_val:?}"
+            )));
+        }
+        return Ok(PinSpec::Immediate {
+            kind: format!("branch:{branch}"),
+        });
+    }
+    if let Some(rest) = raw_val.strip_prefix("replace:") {
+        if rest.is_empty() || rest.chars().any(|c| (c as u32) < 32 || c == '\x7f') {
+            return Err(LinchpinError::Usage(format!(
+                "invalid replace pin spec: {raw_val:?}"
+            )));
+        }
+        if rest == "." || rest.starts_with("./") || rest.starts_with("../") {
+            return Ok(PinSpec::Immediate {
+                kind: format!("replace:{rest}"),
+            });
+        }
+        let Some((target_repo, sha)) = rest.split_once('@') else {
+            return Err(LinchpinError::Usage(format!(
+                "invalid replace pin spec (expected local path or <repo>@<sha>): {raw_val:?}"
+            )));
+        };
+        repo_id(target_repo)?;
+        validate_sha(sha, true)?;
+        return Ok(PinSpec::ExactCommit {
+            repo: target_repo.to_string(),
+            sha: sha.to_string(),
+        });
+    }
+    if let Some(expr) = raw_val.strip_prefix("range:") {
+        if expr.trim().is_empty() || expr.chars().any(|c| (c as u32) < 32 || c == '\x7f') {
+            return Err(LinchpinError::Usage(format!(
+                "invalid range pin spec: {raw_val:?}"
+            )));
+        }
+        return Ok(PinSpec::UnpinnedRange {
+            expr: expr.to_string(),
+        });
+    }
+    validate_sha(raw_val, true)?;
+    Ok(PinSpec::ExactCommit {
+        repo: provider_key.to_string(),
+        sha: raw_val.to_string(),
+    })
+}
+
 /// Capability-confined directory backed by `cap-std` (kernel-enforced openat confinement).
 pub struct ConfinedDir {
     dir: CapDir,

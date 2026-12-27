@@ -24,6 +24,20 @@ fn setup_store() -> (TempDir, SQLiteStore) {
     let store = SQLiteStore::open(db.to_str().unwrap()).unwrap();
     ingest(&store, &root().join("examples/demo.json"), None).unwrap();
     ingest(&store, &root().join("examples/head.json"), Some("demo")).unwrap();
+    let mut unidx = store.view("head").unwrap();
+    unidx["view"] = json!("head_unindexed_pin");
+    for t in unidx["targets"].as_array_mut().unwrap() {
+        if t["repo"] == "demo/shop" {
+            t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
+        }
+    }
+    store
+        .publish(
+            "head_unindexed_pin",
+            &unidx,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
     (dir, store)
 }
 
@@ -143,7 +157,22 @@ fn diff_reports_partial_coverage_impacted_repos_and_gaps() {
     let (_dir, store) = setup_store();
     let scope = AuthorizedScope::unrestricted_local();
 
-    let impact = diff(&store, "demo", "head", "demo/pricing", 6, 500, &scope).unwrap();
+    let head_ok = diff(&store, "demo", "head", "demo/pricing", 6, 500, &scope).unwrap();
+    assert_eq!(head_ok["coverage"], "indexed_scope");
+    assert_eq!(head_ok["immediate_impact"], json!([]));
+    assert_eq!(head_ok["upgrade_impact"], json!(["demo/shop"]));
+    assert_eq!(head_ok["impacted_repos"], json!(["demo/shop"]));
+
+    let impact = diff(
+        &store,
+        "demo",
+        "head_unindexed_pin",
+        "demo/pricing",
+        6,
+        500,
+        &scope,
+    )
+    .unwrap();
     assert_eq!(impact["coverage"], "partial");
     assert_eq!(impact["impacted_repos"], json!(["demo/shop"]));
     let head_codes: BTreeSet<_> = impact["head"]["gaps"]

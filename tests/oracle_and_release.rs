@@ -31,6 +31,21 @@ fn setup_store() -> (TempDir, PathBuf, Arc<SQLiteStore>) {
         Some("demo"),
     )
     .unwrap();
+    use linchpin::store::Store;
+    let mut unidx = store.view("head").unwrap();
+    unidx["view"] = json!("head_unindexed_pin");
+    for t in unidx["targets"].as_array_mut().unwrap() {
+        if t["repo"] == "demo/shop" {
+            t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
+        }
+    }
+    store
+        .publish(
+            "head_unindexed_pin",
+            &unidx,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
     // Create a complete head view where shop's pin matches pricing@962cc0b.
     let mut complete: Value =
         serde_json::from_slice(&fs::read(root().join("examples/demo.json")).unwrap()).unwrap();
@@ -184,7 +199,7 @@ fn verify_partial_pr(store: &SQLiteStore, receipts: &Path, policy: &Path, plan: 
         store,
         &VerifyPrOptions {
             base: "demo",
-            head: "head",
+            head: "head_unindexed_pin",
             repo: "demo/pricing",
             policy_path: policy,
             plan_path: plan,
@@ -987,7 +1002,7 @@ fn cli_verify_pr_partial_exits_3() {
         .args([
             "verify-pr",
             "demo",
-            "head",
+            "head_unindexed_pin",
             "demo/pricing",
             "--policy",
             policy.to_str().unwrap(),

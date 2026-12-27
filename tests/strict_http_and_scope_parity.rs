@@ -29,6 +29,21 @@ fn setup_store() -> (TempDir, PathBuf, Arc<SQLiteStore>) {
         Some("demo"),
     )
     .unwrap();
+    use linchpin::store::Store;
+    let mut unidx = store.view("head").unwrap();
+    unidx["view"] = json!("head_unindexed_pin");
+    for t in unidx["targets"].as_array_mut().unwrap() {
+        if t["repo"] == "demo/shop" {
+            t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
+        }
+    }
+    store
+        .publish(
+            "head_unindexed_pin",
+            &unidx,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
     (dir, db, store)
 }
 
@@ -55,23 +70,26 @@ async fn http_strict_require_complete_returns_409_across_all_read_endpoints() {
     let cases = vec![
         (
             "/v1/query",
-            json!({"view": "head", "op": "reverse", "node": QUOTE}),
+            json!({"view": "head_unindexed_pin", "op": "reverse", "node": QUOTE}),
         ),
         (
             "/v1/diff",
-            json!({"view": "demo", "head": "head", "repo": "demo/pricing"}),
+            json!({"view": "demo", "head": "head_unindexed_pin", "repo": "demo/pricing"}),
         ),
-        ("/v1/search", json!({"view": "head", "text": "quote"})),
+        (
+            "/v1/search",
+            json!({"view": "head_unindexed_pin", "text": "quote"}),
+        ),
         (
             "/v1/refs",
             json!({
-                "view": "head", "repo": "demo/pricing", "file": "index.ts",
+                "view": "head_unindexed_pin", "repo": "demo/pricing", "file": "index.ts",
                 "line": 2, "column": 17, "encoding": "utf-16"
             }),
         ),
         (
             "/v1/capsule",
-            json!({"view": "head", "focus": "pricing/index.ts#quote"}),
+            json!({"view": "head_unindexed_pin", "focus": "demo/pricing/index.ts#quote"}),
         ),
     ];
 

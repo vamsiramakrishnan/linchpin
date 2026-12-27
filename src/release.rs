@@ -171,6 +171,8 @@ pub struct VerdictEnvelope {
     pub signature_alg: Option<SignatureAlg>,
     #[serde(default)]
     pub signature_sha256: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scope_restricted: bool,
     pub axes: VerdictAxes,
     #[serde(default)]
     pub fresh_reviewers: Value,
@@ -516,6 +518,7 @@ pub fn verify_pr(
         plan_path: Some(opts.plan_path.to_string_lossy().into_owned()),
         signature_alg: Some(sig_alg),
         signature_sha256: String::new(),
+        scope_restricted: !scope.is_unrestricted(),
         axes: VerdictAxes {
             execution: ExecutionAxis {
                 status: exec_status,
@@ -726,6 +729,9 @@ pub fn verify_promotion(envelope: &Value, opts: &PromotionOptions<'_>) -> Result
     }
     let env: VerdictEnvelope = serde_json::from_value(envelope.clone())?;
     validate_axes_consistency(&env)?;
+    if env.scope_restricted {
+        return Err(usage("scope_restricted receipt cannot approve a release"));
+    }
     if !DIGEST_RE.is_match(opts.rollout_digest) {
         return Err(usage(format!(
             "rollout_digest must match sha256:<64hex>, got {:?}",

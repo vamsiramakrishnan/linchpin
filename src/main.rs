@@ -1,5 +1,5 @@
 //! Linchpin 0.4.1 CLI: single JSON document on stdout.
-//! Exit 0 success, 1 failure/I/O, 2 usage, 3 incomplete evidence or presubmit fallback.
+//! Exit 0 success, 1 failure/I/O, 2 usage, 3 incomplete evidence (unindexed target/pinned commit, unpinned range, missing impl link, skipped file match) or presubmit fallback.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -311,6 +311,9 @@ fn brief_diff(result: &Value) -> Value {
     let (impacted, impacted_count) = take20("impacted_repos");
     let (build_imp, build_count) = take20("build_impact");
     let (behav_imp, behav_count) = take20("behavioral_impact");
+    let (imm_imp, imm_count) = take20("immediate_impact");
+    let (upg_imp, upg_count) = take20("upgrade_impact");
+    let (upg_pins, _) = take20("upgrade_pins");
     let side_brief = |side: &str| {
         let gaps = result[side]["gaps"].as_array().cloned().unwrap_or_default();
         let gc = gaps.len();
@@ -324,6 +327,7 @@ fn brief_diff(result: &Value) -> Value {
     json!({
         "repo": result["repo"],
         "coverage": result["coverage"],
+        "scope_restricted": result["scope_restricted"],
         "truncated": result["truncated"],
         "changed": changed,
         "changed_count": changed_count,
@@ -331,6 +335,11 @@ fn brief_diff(result: &Value) -> Value {
         "build_impact_count": build_count,
         "behavioral_impact": behav_imp,
         "behavioral_impact_count": behav_count,
+        "immediate_impact": imm_imp,
+        "immediate_impact_count": imm_count,
+        "upgrade_impact": upg_imp,
+        "upgrade_impact_count": upg_count,
+        "upgrade_pins": upg_pins,
         "impacted_repos": impacted,
         "impacted_repos_count": impacted_count,
         "base": side_brief("base"),

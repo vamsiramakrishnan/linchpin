@@ -101,8 +101,13 @@ pub fn select(
     if let Some(r) = diff_result.get("repo").and_then(Value::as_str) {
         repos_seen.push(r.to_string());
     }
+    let impacted_key = if diff_result.get("immediate_impact").is_some() {
+        "immediate_impact"
+    } else {
+        "impacted_repos"
+    };
     for r in diff_result
-        .get("impacted_repos")
+        .get(impacted_key)
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -190,6 +195,10 @@ pub fn run_presubmit_from_bytes_in(
         "policy_sha256": policy_sha,
         "plan_sha256": plan_sha,
         "coverage": diff_res["coverage"],
+        "scope_restricted": !scope.is_unrestricted(),
+        "immediate_impact": diff_res.get("immediate_impact").cloned().unwrap_or_else(|| json!([])),
+        "upgrade_impact": diff_res.get("upgrade_impact").cloned().unwrap_or_else(|| json!([])),
+        "upgrade_pins": diff_res.get("upgrade_pins").cloned().unwrap_or_else(|| json!([])),
         "impacted_repos": diff_res["impacted_repos"],
         "gap_counts": {"base": base_cnt, "head": head_cnt},
         "gaps": {"base": base_gaps, "head": head_gaps},
