@@ -1,12 +1,13 @@
 //! Query-time scoped graph investigation engine (Invariants B1, B2, B5, B7).
 //! All intermediate maps, including repository dependency projections, die with each query.
 
+use crate::artifact_store::ArtifactStore;
 use crate::auth::AuthorizedScope;
 use crate::model::{
     env_get, file_id, is_valid_edge_kind, parse_scip_symbol, repo_id, service_id, symbol_join_key,
     symbol_package_key, Edge, EpistemicCoverage, Gap, LinchpinError, Operation, Result,
 };
-use crate::store::{ArtifactStore, PackageVersionsMap, SQLiteStore, Store};
+use crate::store::{PackageVersionsMap, SQLiteStore, Store};
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};

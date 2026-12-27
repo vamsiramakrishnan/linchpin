@@ -5,9 +5,10 @@
 //! leaves `FULLMUTEX` behind `!Sync` pooled connections), `182:47` (disjoint `RDWR | CREATE == ^`),
 //! and `525:33/53/75`, `735:33/53/75` (empty short-circuits mirroring empty lookups).
 
+use linchpin::artifact_store::ArtifactStore;
 use linchpin::ingestion::ingest;
 use linchpin::model::{Batch, Edge, LinchpinError, Result};
-use linchpin::store::{ArtifactStore, PointerInfo, SQLiteStore, Store};
+use linchpin::store::{PointerInfo, SQLiteStore, Store};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

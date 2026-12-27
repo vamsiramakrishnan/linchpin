@@ -1,10 +1,11 @@
+use linchpin::artifact_store::ArtifactStore;
 use linchpin::auth::AuthorizedScope;
 use linchpin::engine::{diff, query, QueryRequest};
 use linchpin::ingestion::ingest;
 use linchpin::model::{Batch, Edge, EpistemicCoverage, Operation};
 use linchpin::primitives::{capsule, CapsuleOptions};
 use linchpin::search::{run_refs, RefsRequest};
-use linchpin::store::{ArtifactStore, SQLiteStore, Store};
+use linchpin::store::{SQLiteStore, Store};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;

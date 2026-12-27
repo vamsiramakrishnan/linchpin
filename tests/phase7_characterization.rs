@@ -1,6 +1,7 @@
 //! Phase 7 characterization tests locking exact JSON schemas, keys, and CLI exit codes
 //! before complexity refactoring and public-boundary typing.
 
+use linchpin::artifact_store::ArtifactStore;
 use linchpin::auth::AuthorizedScope;
 use linchpin::checks::{load_plan_bytes, run_selected_in};
 use linchpin::ingestion::ingest;
@@ -9,7 +10,7 @@ use linchpin::primitives::{bisect, overlay, wave, OverlayOptions, WaveOptions};
 use linchpin::release::{
     sign_envelope, verify_argo_rollout, verify_promotion, ArgoRolloutOptions, PromotionOptions,
 };
-use linchpin::store::{ArtifactStore, SQLiteStore, Store};
+use linchpin::store::{SQLiteStore, Store};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;

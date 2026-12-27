@@ -4,45 +4,14 @@
 
 use crate::checks::run_isolated_command;
 use crate::model::{safe_join, ConfinedDir, LinchpinError, Result};
+use crate::syntax::changed_lines;
 pub use crate::syntax::{generate_ast_mutants, Mutant};
 use serde_json::{json, Value};
-use similar::{ChangeTag, TextDiff};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use tempfile::TempDir;
-
-/// Returns 1-based line numbers changed relative to `base_text` (or all non-blank/comment lines).
-pub fn changed_lines(base_text: Option<&str>, target_text: &str) -> BTreeSet<usize> {
-    let mut lines = BTreeSet::new();
-    match base_text {
-        Some(base) => {
-            let diff = TextDiff::from_lines(base, target_text);
-            for change in diff.iter_all_changes() {
-                if change.tag() == ChangeTag::Insert {
-                    if let Some(idx) = change.new_index() {
-                        lines.insert(idx + 1);
-                    }
-                }
-            }
-        }
-        None => {
-            for (idx, line) in target_text.lines().enumerate() {
-                let t = line.trim();
-                if !t.is_empty()
-                    && !t.starts_with("//")
-                    && !t.starts_with('#')
-                    && !t.starts_with("/*")
-                    && !t.starts_with('*')
-                {
-                    lines.insert(idx + 1);
-                }
-            }
-        }
-    }
-    lines
-}
 
 /// Deterministically generate AST changed-line mutants up to `max_mutants`.
 pub fn generate_mutants(

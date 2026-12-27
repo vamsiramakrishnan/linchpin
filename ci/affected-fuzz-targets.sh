@@ -33,7 +33,7 @@ while IFS= read -r path; do
     src/runtime.rs)
       targets+=("read_runtime")
       ;;
-    src/ingestion.rs|src/model.rs|src/store.rs)
+    src/artifact_store.rs|src/ingestion.rs|src/model.rs|src/store.rs)
       targets+=("manifest_ingest")
       ;;
     src/auth.rs|src/api.rs)

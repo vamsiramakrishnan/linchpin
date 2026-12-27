@@ -3,7 +3,8 @@
 use libfuzzer_sys::fuzz_target;
 use linchpin::ingestion::ingest;
 use linchpin::model::{Batch, Edge, LinchpinError, Result};
-use linchpin::store::{ArtifactStore, PointerInfo, Store};
+use linchpin::artifact_store::ArtifactStore;
+use linchpin::store::{PointerInfo, Store};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;

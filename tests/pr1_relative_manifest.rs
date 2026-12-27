@@ -1,6 +1,7 @@
+use linchpin::artifact_store::ArtifactStore;
 use linchpin::ingestion::ingest;
 use linchpin::model::parent_or_dot;
-use linchpin::store::{ArtifactStore, SQLiteStore};
+use linchpin::store::SQLiteStore;
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;

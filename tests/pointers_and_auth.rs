@@ -1,9 +1,10 @@
+use linchpin::artifact_store::ArtifactStore;
 use linchpin::auth::{sign_cursor, verify_cursor, GrantPolicy, WeightedFairQueue};
 use linchpin::engine::{diff, query, QueryRequest};
 use linchpin::ingestion::ingest;
 use linchpin::model::{LinchpinError, Operation};
 use linchpin::search::run_search;
-use linchpin::store::{ArtifactStore, SQLiteStore, Store};
+use linchpin::store::{SQLiteStore, Store};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
