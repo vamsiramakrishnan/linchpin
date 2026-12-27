@@ -185,6 +185,16 @@ fn mixed_batch() -> (Value, Batch) {
     let link = |source: &str| json!({"source": source, "is_reference": true, "indexer": "t", "version": "1"});
     let mut odd_version = occ("b.ts", 7, 0, "TypeScript");
     odd_version["version"] = json!("2");
+    let mut odd_indexer = occ("b.ts", 10, 0, "TypeScript");
+    odd_indexer["indexer"] = json!("u");
+    let mut short_range = occ("b.ts", 11, 0, "TypeScript");
+    short_range["range"] = json!([11, 4, 9]);
+    let link_with = |field: &str, value: Value| {
+        let mut l = link("scip");
+        l[field] = value;
+        l
+    };
+    let iface_method = sym("1.0", "`a.ts`/I#run().");
     let mut extra_field = occ("b.ts", 8, 0, "TypeScript");
     extra_field["note"] = json!("kept");
     let edges = vec![
@@ -228,6 +238,8 @@ fn mixed_batch() -> (Value, Batch) {
         ),
         Edge::new("file:o/r/b.ts", "references", &class, odd_version),
         Edge::new("file:o/r/b.ts", "references", &class, extra_field),
+        Edge::new("file:o/r/b.ts", "references", &class, odd_indexer),
+        Edge::new("file:o/r/b.ts", "references", &class, short_range),
         // Proof and edge disagree about the file.
         Edge::new(
             "file:o/r/a.ts",
@@ -238,6 +250,40 @@ fn mixed_batch() -> (Value, Batch) {
         Edge::new(&class, "implements", &iface, link("scip")),
         Edge::new(&class, "implements", &iface, link("ts-extends")),
         Edge::new(&class, "implements", &iface, link("future-source")),
+        Edge::new(&method, "implements", &iface_method, link("scip")),
+        Edge::new(
+            &class,
+            "implements",
+            &iface,
+            link_with("indexer", json!("u")),
+        ),
+        Edge::new(
+            &class,
+            "implements",
+            &iface,
+            link_with("version", json!("2")),
+        ),
+        Edge::new(
+            &class,
+            "implements",
+            &iface,
+            link_with("note", json!("kept")),
+        ),
+        // Only one end is a SCIP symbol.
+        Edge::new("pkg:npm/other", "implements", &iface, link("scip")),
+        // The proof names another file, then another repo is the source.
+        Edge::new(
+            "repo:o/r",
+            "includes",
+            "file:o/r/a.ts",
+            json!({"path": "b.ts"}),
+        ),
+        Edge::new(
+            "repo:o/other",
+            "includes",
+            "file:o/r/a.ts",
+            json!({"path": "a.ts"}),
+        ),
         Edge::new(
             "repo:o/r",
             "includes",
@@ -317,6 +363,51 @@ fn edges_the_columns_cannot_express_are_kept_verbatim() {
 }
 
 #[test]
+fn accessors_return_what_was_stored() {
+    let (row, mut batch) = mixed_batch();
+    let names = ["alpha", "run", "run", "zed", ""];
+    let named = |i: usize| format!("scip:t npm pkg 1.0 `a.ts`/M{i}#");
+    batch.symbol_meta = (0..names.len())
+        .map(|i| SymbolMeta {
+            symbol: named(i),
+            join_key: linchpin::model::symbol_join_key(&named(i)),
+            method_name: names[i].into(),
+            ..Default::default()
+        })
+        .collect();
+    batch.skipped_files = vec![linchpin::model::SkippedFileRecord {
+        path: "win.ts".into(),
+        ..Default::default()
+    }];
+    let facts = round_trip(&row, &batch);
+    let by_method = |name: &str| -> Vec<String> {
+        facts
+            .symbol_metas_by_method(name)
+            .map(|s| s.symbol.clone())
+            .collect()
+    };
+    assert_eq!(by_method("alpha"), [named(0)]);
+    assert_eq!(by_method("run"), [named(1), named(2)]);
+    assert_eq!(by_method("zed"), [named(3)]);
+    for missing in ["", "aaa", "ruin", "zzz"] {
+        assert!(by_method(missing).is_empty(), "{missing:?}");
+    }
+
+    assert_eq!(facts.skipped_files(), batch.skipped_files);
+    assert_eq!(facts.metadata().repo_key, "o/r");
+    assert_eq!(facts.metadata().target, "ts");
+    let mut want: std::collections::BTreeSet<&str> = (batch.edges.iter())
+        .flat_map(|e| [e.src.as_str(), e.dst.as_str()])
+        .filter(|s| s.starts_with("scip:"))
+        .collect();
+    want.extend(batch.symbol_meta.iter().map(|s| s.symbol.as_str()));
+    let got: std::collections::BTreeSet<&str> =
+        facts.symbols().iter().map(String::as_str).collect();
+    assert_eq!(got, want);
+    assert_eq!(facts.symbols().len(), want.len());
+}
+
+#[test]
 fn equal_facts_in_any_order_give_the_same_file() {
     let (row, batch) = mixed_batch();
     let encode = |b: &Batch| {
@@ -379,7 +470,11 @@ fn a_damaged_file_is_rejected_even_when_renamed_to_match() {
         bad[i] ^= 0x41;
         assert!(FactFile::decode(&bad, &e.sha256).is_err(), "byte {i}");
         // A few zstd bits, and the header's copy of the position encoding, change no fact.
-        if let Ok(renamed) = FactFile::decode(&bad, &sha256_hex(&bad)) {
+        let renamed = FactFile::decode(&bad, &sha256_hex(&bad));
+        if i < 64 && !(12..16).contains(&i) {
+            assert!(renamed.is_err(), "header byte {i}");
+        }
+        if let Ok(renamed) = renamed {
             assert_eq!(renamed, good, "byte {i} changed a fact unnoticed");
         }
         let short = &e.bytes[..i];

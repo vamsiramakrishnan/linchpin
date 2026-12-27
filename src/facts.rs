@@ -23,7 +23,6 @@ const HEADER_LEN: usize = 64;
 const ENTRY_LEN: usize = 64;
 const TRAILER_LEN: usize = 56;
 const SECTION_COUNT: usize = 7;
-const MAX_SECTIONS: usize = 32;
 const MAX_COMPRESSED: u64 = 64 << 20;
 const MAX_UNCOMPRESSED: u64 = 256 << 20;
 const CODEC_ZSTD: u32 = 1;
@@ -62,6 +61,10 @@ const SECTIONS: [Section; SECTION_COUNT] = [
 
 fn corrupt(why: impl std::fmt::Display) -> LinchpinError {
     LinchpinError::Storage(format!("corrupt fact file: {why}"))
+}
+
+fn fits_limits(compressed: u64, uncompressed: u64) -> bool {
+    compressed <= MAX_COMPRESSED && uncompressed <= MAX_UNCOMPRESSED
 }
 
 fn count(n: usize) -> Result<u32> {
@@ -863,7 +866,7 @@ impl FactFile {
         for section in SECTIONS {
             let raw = self.encode_section(section)?;
             let packed = zstd::bulk::compress(&raw, ZSTD_LEVEL)?;
-            if raw.len() as u64 > MAX_UNCOMPRESSED || packed.len() as u64 > MAX_COMPRESSED {
+            if !fits_limits(packed.len() as u64, raw.len() as u64) {
                 return Err(LinchpinError::Storage(format!(
                     "{section:?} section is too large for a fact file"
                 )));
@@ -1066,7 +1069,7 @@ impl Directory {
             if e.kind != section as u32 || e.codec != CODEC_ZSTD || e.offset != next {
                 return Err(corrupt(format!("unexpected {section:?} entry")));
             }
-            if e.compressed_len > MAX_COMPRESSED || e.uncompressed_len > MAX_UNCOMPRESSED {
+            if !fits_limits(e.compressed_len, e.uncompressed_len) {
                 return Err(corrupt(format!("{section:?} section is too large")));
             }
             next += e.compressed_len;
@@ -1121,7 +1124,7 @@ impl FactFile {
         }
         let _shared_encoding = h.u32()?;
         let sections = h.u32()? as usize;
-        if sections > MAX_SECTIONS || sections != SECTION_COUNT {
+        if sections != SECTION_COUNT {
             return Err(corrupt(format!("{sections} sections")));
         }
         if h.take(HEADER_LEN - 20)?.iter().any(|b| *b != 0) {
@@ -1203,9 +1206,8 @@ impl FactFile {
                 roles: roles[i] as i32,
             })
             .collect();
-        let in_range = |o: &Occurrence| {
-            (o.doc as usize) < documents.len() && (o.symbol as usize) < symbols.len()
-        };
+        // `Lists::read` below rejects a symbol or interface id that is out of range.
+        let in_range = |o: &Occurrence| (o.doc as usize) < documents.len();
         if !occurrences.iter().all(in_range) || !occurrences.windows(2).all(|w| w[0] < w[1]) {
             return Err(corrupt("invalid occurrences"));
         }
@@ -1223,7 +1225,6 @@ impl FactFile {
         let mut implements = Vec::with_capacity(n);
         for i in 0..n {
             let known = (implementer[i] as usize) < symbols.len()
-                && (interface[i] as usize) < symbols.len()
                 && (source[i] as usize) < IMPLEMENTS_SOURCES.len()
                 && is_reference[i] <= 1;
             if !known {
@@ -1366,6 +1367,7 @@ mod tests {
             })
         };
         let (a, b) = ("scip:t go p v1 A#", "scip:t go p v1 A#Run().");
+        let no_meta = "scip:t go p v1 B#";
         let link = json!({"source": "scip", "is_reference": false, "indexer": "t", "version": "1"});
         let meta = |symbol: &str, method: &str| SymbolMeta {
             symbol: symbol.into(),
@@ -1380,7 +1382,14 @@ mod tests {
                 Edge::new(a, "defined_in", "file:o/r/a.go", proof(1, 1)),
                 Edge::new("file:o/r/a.go", "references", a, proof(2, 0)),
                 Edge::new("file:o/r/a.go", "references", b, proof(3, 0)),
+                Edge::new("file:o/r/a.go", "references", no_meta, proof(4, 0)),
                 Edge::new(b, "implements", a, link),
+                Edge::new(
+                    "repo:o/r",
+                    "includes",
+                    "file:o/r/a.go",
+                    json!({"path": "a.go"}),
+                ),
                 Edge::new("pkg:x", "built_from", "repo:o/r", json!({})),
             ],
             symbol_meta: vec![meta(a, ""), meta(b, "Run")],
@@ -1408,7 +1417,7 @@ mod tests {
         let good = facts();
         assert_eq!(reread(&good).unwrap(), good);
         type Damage = fn(&mut FactFile);
-        let breaks: [(&str, Damage); 7] = [
+        let breaks: [(&str, Damage); 15] = [
             ("missing reference", |f| {
                 f.occurrences_of.items.pop();
                 *f.occurrences_of.ends.last_mut().unwrap() -= 1;
@@ -1423,8 +1432,42 @@ mod tests {
             ("missing method", |f| f.methods.clear()),
             ("unsorted symbols", |f| f.symbols.reverse()),
             ("unsorted occurrences", |f| f.occurrences.reverse()),
-            ("symbol out of range", |f| {
-                f.implements[0].implementer = 99;
+            ("implementer out of range", |f| {
+                f.implements[0].implementer = f.symbols.len() as u32;
+            }),
+            ("interface out of range", |f| {
+                f.implements[0].interface = f.symbols.len() as u32;
+            }),
+            ("unknown implements source", |f| {
+                f.implements[0].source = IMPLEMENTS_SOURCES.len() as u8;
+            }),
+            ("occurrence symbol out of range", |f| {
+                f.occurrences.last_mut().unwrap().symbol = f.symbols.len() as u32;
+            }),
+            ("occurrence document out of range", |f| {
+                f.occurrences.last_mut().unwrap().doc = f.documents.len() as u32;
+            }),
+            ("repeated document", |f| {
+                f.documents.push(f.documents[0].clone());
+            }),
+            ("repeated symbol", |f| {
+                f.symbols.push(f.symbols.last().unwrap().clone());
+                f.meta.push(None);
+                for lists in [&mut f.occurrences_of, &mut f.implemented_by] {
+                    lists.ends.push(*lists.ends.last().unwrap());
+                }
+            }),
+            // Both indexes stay consistent, so only the ordering check can notice these two.
+            ("repeated occurrence", |f| {
+                let id = f.occurrences.len() as u32;
+                f.occurrences.push(*f.occurrences.last().unwrap());
+                f.occurrences_of.items.push(id);
+                *f.occurrences_of.ends.last_mut().unwrap() += 1;
+            }),
+            ("repeated implements link", |f| {
+                f.implements.push(f.implements[0]);
+                f.implemented_by.items.push(1);
+                f.implemented_by.ends.iter_mut().for_each(|e| *e += 1);
             }),
         ];
         for (what, damage) in breaks {
@@ -1432,6 +1475,97 @@ mod tests {
             damage(&mut bad);
             assert!(reread(&bad).is_err(), "{what}");
         }
+    }
+
+    #[test]
+    fn ordinary_edges_use_the_columns() {
+        let f = facts();
+        assert_eq!(f.occurrences.len(), 4);
+        assert_eq!(f.implements.len(), 1);
+        assert!(f.documents.iter().all(|d| d.included));
+        let kinds: Vec<&str> = f.other_edges.iter().map(|e| e.1.as_str()).collect();
+        assert_eq!(kinds, ["built_from"]);
+    }
+
+    #[test]
+    fn a_forward_definition_is_not_a_definition() {
+        let roles = [0, 0x1, 0x8, 0x9, 0x40, 0x41];
+        assert_eq!(
+            roles.map(is_definition),
+            [false, true, false, true, false, false]
+        );
+    }
+
+    #[test]
+    fn section_size_limits_are_inclusive() {
+        assert!(fits_limits(MAX_COMPRESSED, MAX_UNCOMPRESSED));
+        assert!(!fits_limits(MAX_COMPRESSED + 1, 0));
+        assert!(!fits_limits(0, MAX_UNCOMPRESSED + 1));
+    }
+
+    #[test]
+    fn a_list_that_repeats_an_item_is_rejected() {
+        let read = |items: [u32; 2]| {
+            let mut w = Writer::default();
+            let ends = vec![2];
+            let items = items.to_vec();
+            Lists { ends, items }.write(&mut w).unwrap();
+            Lists::read(&mut Reader { buf: &w.0 }, 1, &[0, 0])
+        };
+        assert!(read([0, 1]).is_ok());
+        assert!(read([0, 0]).is_err());
+    }
+
+    #[test]
+    fn a_section_longer_than_the_directory_says_is_rejected() {
+        let mut directory = Directory(
+            [SectionEntry {
+                kind: 1,
+                codec: CODEC_ZSTD,
+                offset: 64,
+                compressed_len: 0,
+                uncompressed_len: 3,
+                sha256: digest_bytes(b"abc").unwrap(),
+            }; SECTION_COUNT],
+        );
+        let mut open = |raw: &[u8]| {
+            let packed = zstd::bulk::compress(raw, ZSTD_LEVEL).unwrap();
+            directory.0[0].compressed_len = packed.len() as u64;
+            directory.open(Section::Metadata, &packed)
+        };
+        assert_eq!(open(b"abc").unwrap(), b"abc");
+        assert!(open(b"abcd").is_err());
+    }
+
+    #[test]
+    fn each_directory_field_is_checked_on_its_own() {
+        let e = facts().encode().unwrap();
+        let tail = &e.bytes[e.bytes.len() - FOOTER_LEN..];
+        // Damage one byte of the second entry, then make both footer digests valid again.
+        let parse = |at: usize, by: u8| {
+            let mut tail = tail.to_vec();
+            tail[ENTRY_LEN + at] ^= by;
+            let digest = digest_bytes(&tail[..SECTION_COUNT * ENTRY_LEN]).unwrap();
+            tail[FOOTER_LEN - 40..FOOTER_LEN - 8].copy_from_slice(&digest);
+            Directory::parse(&tail, e.bytes.len() as u64, &hex::encode(digest))
+        };
+        assert!(parse(0, 0).is_ok());
+        for (field, at) in [("kind", 0), ("codec", 4), ("offset", 8), ("length", 16)] {
+            assert!(parse(at, 2).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn the_header_names_an_encoding_only_when_every_document_shares_it() {
+        let mut f = facts();
+        let header = |f: &FactFile| f.encode().unwrap().bytes[12..16].to_vec();
+        assert_eq!(header(&f), [1, 0, 0, 0]);
+        f.documents.push(Document {
+            path: "b.go".into(),
+            position_encoding: 2,
+            ..f.documents[0].clone()
+        });
+        assert_eq!(header(&f), [0, 0, 0, 0]);
     }
 
     /// Section digests stop random damage early, so feed damaged sections straight to the parser.
