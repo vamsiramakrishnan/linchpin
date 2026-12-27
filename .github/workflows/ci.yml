@@ -76,12 +76,44 @@ jobs:
       - name: Audit GitHub Actions workflows
         run: zizmor .github/workflows
 
-  pr-mutants:
+  # A mutant takes about a minute, so split the diff's mutants into shards of about six.
+  pr-mutants-plan:
     if: github.event_name == 'pull_request'
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-mutants
+
+      - name: Split the diff's mutants into shards
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash ci/pr-mutant-shards.sh "${BASE_SHA}" >> "$GITHUB_OUTPUT"
+
+  pr-mutants-shard:
+    needs: pr-mutants-plan
+    if: needs.pr-mutants-plan.outputs.shards != '[]'
     timeout-minutes: 9
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.pr-mutants-plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -91,28 +123,50 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "pr-mutants"
+          save-if: ${{ startsWith(matrix.shard, '0/') }}
 
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest,cargo-mutants
 
-      - name: Run cargo-mutants on PR diff
+      - name: Run cargo-mutants on one shard of the PR diff
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SHARD: ${{ matrix.shard }}
+          # Most of a mutant's time is linking test binaries, which is faster without debug info.
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           git diff "${BASE_SHA}...HEAD" -- src/ > pr.diff
-          if [[ ! -s pr.diff ]]; then
-            echo "No src/ changes in PR diff; skipping cargo-mutants."
-            exit 0
-          fi
-          cargo mutants --in-diff pr.diff --test-tool nextest --baseline skip --timeout 60 -C --locked
+          cargo mutants --in-diff pr.diff --shard "${SHARD}" --test-tool nextest --baseline skip --timeout 60 -C --locked
 
-  pr-fuzz:
+  # Required check. Fails unless the plan ran and every shard it asked for passed.
+  pr-mutants:
+    if: always() && github.event_name == 'pull_request'
+    needs: [pr-mutants-plan, pr-mutants-shard]
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check the plan and every shard
+        env:
+          PLAN: ${{ needs.pr-mutants-plan.result }}
+          PLANNED: ${{ needs.pr-mutants-plan.outputs.shards }}
+          SHARDS: ${{ needs.pr-mutants-shard.result }}
+        run: |
+          echo "plan=${PLAN} planned=${PLANNED} shards=${SHARDS}"
+          [[ "${PLAN}" == "success" ]]
+          [[ "${SHARDS}" == "success" || ( "${PLANNED}" == "[]" && "${SHARDS}" == "skipped" ) ]]
+
+  pr-fuzz-plan:
     if: github.event_name == 'pull_request'
-    timeout-minutes: 9
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      targets: ${{ steps.affected.outputs.targets }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -124,34 +178,65 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          targets=$(bash ci/affected-fuzz-targets.sh "${BASE_SHA}...HEAD" | paste -sd ' ' -)
-          echo "targets=${targets}" >> "$GITHUB_OUTPUT"
+          list=$(bash ci/affected-fuzz-targets.sh "${BASE_SHA}...HEAD")
+          targets=$(printf '%s' "${list}" | jq -Rnc '[inputs]')
+          echo "targets=${targets}" | tee -a "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
-        if: steps.affected.outputs.targets != ''
+        if: steps.affected.outputs.targets != '[]'
+
+      - name: Verify fuzz lockfile
+        if: steps.affected.outputs.targets != '[]'
+        run: cargo +nightly check --manifest-path fuzz/Cargo.toml --locked
+
+  pr-fuzz-target:
+    needs: pr-fuzz-plan
+    if: needs.pr-fuzz-plan.outputs.targets != '[]'
+    timeout-minutes: 9
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.pr-fuzz-plan.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: steps.affected.outputs.targets != ''
         with:
           workspaces: "fuzz -> fuzz/target"
           key: "fuzz-nightly"
 
       - name: Install cargo-fuzz
-        if: steps.affected.outputs.targets != ''
         run: cargo install --locked cargo-fuzz --version 0.13.2
 
-      - name: Verify fuzz lockfile
-        if: steps.affected.outputs.targets != ''
-        run: cargo +nightly check --manifest-path fuzz/Cargo.toml --locked
-
-      - name: Fuzz affected targets (60s each)
-        if: steps.affected.outputs.targets != ''
+      - name: Fuzz one affected target for 60s
         env:
-          TARGETS: ${{ steps.affected.outputs.targets }}
+          TARGET: ${{ matrix.target }}
         run: |
-          for t in $TARGETS; do
-            echo "Fuzzing target: ${t}"
-            mkdir -p "/tmp/fuzz-corpus/${t}"
-            cargo +nightly fuzz run --fuzz-dir fuzz "${t}" "/tmp/fuzz-corpus/${t}" "fuzz/seeds/${t}" -- \
-              -max_total_time=60 -timeout=5 -rss_limit_mb=512 -max_len=65536
-          done
+          mkdir -p "/tmp/fuzz-corpus/${TARGET}"
+          cargo +nightly fuzz run --fuzz-dir fuzz "${TARGET}" "/tmp/fuzz-corpus/${TARGET}" "fuzz/seeds/${TARGET}" -- \
+            -max_total_time=60 -timeout=5 -rss_limit_mb=512 -max_len=65536
+
+  # Required check. Fails unless the plan ran and every target it asked for passed.
+  pr-fuzz:
+    if: always() && github.event_name == 'pull_request'
+    needs: [pr-fuzz-plan, pr-fuzz-target]
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check the plan and every target
+        env:
+          PLAN: ${{ needs.pr-fuzz-plan.result }}
+          PLANNED: ${{ needs.pr-fuzz-plan.outputs.targets }}
+          TARGETS: ${{ needs.pr-fuzz-target.result }}
+        run: |
+          echo "plan=${PLAN} planned=${PLANNED} targets=${TARGETS}"
+          [[ "${PLAN}" == "success" ]]
+          [[ "${TARGETS}" == "success" || ( "${PLANNED}" == "[]" && "${TARGETS}" == "skipped" ) ]]
