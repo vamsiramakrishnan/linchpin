@@ -2,14 +2,84 @@
 
 use crate::auth::AuthorizedScope;
 use crate::engine::Investigation;
-use crate::model::{env_get, file_id, repo_id, Edge, Gap, LinchpinError, Result};
+use crate::model::{canonical, env_get, file_id, repo_id, Edge, Gap, LinchpinError, Result};
 use crate::store::Store;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 const SCAN_BUDGET: usize = 10_000;
+const REFS_SCAN_BUDGET: usize = 500_000;
 const MAX_ZOEKT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RefsCursorKey {
+    pub file: String,
+    pub line: i64,
+    pub column: i64,
+    pub end_line: i64,
+    pub end_column: i64,
+    pub symbol: String,
+    pub repo: String,
+    pub target: String,
+    pub commit: String,
+}
+
+impl RefsCursorKey {
+    fn from_loc(loc: &Value) -> Self {
+        Self {
+            file: loc["file"].as_str().unwrap_or("").to_string(),
+            line: loc["line"].as_i64().unwrap_or(0),
+            column: loc["column"].as_i64().unwrap_or(0),
+            end_line: loc["end_line"].as_i64().unwrap_or(0),
+            end_column: loc["end_column"].as_i64().unwrap_or(0),
+            symbol: loc["symbol"].as_str().unwrap_or("").to_string(),
+            repo: loc["repo"].as_str().unwrap_or("").to_string(),
+            target: loc["target"].as_str().unwrap_or("").to_string(),
+            commit: loc["commit"].as_str().unwrap_or("").to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LocalRefsCursorPayload {
+    view: String,
+    query_key: String,
+    last: RefsCursorKey,
+}
+
+fn encode_local_refs_cursor(resolved_view: &str, query_key: &str, last: &RefsCursorKey) -> String {
+    let payload = LocalRefsCursorPayload {
+        view: resolved_view.to_string(),
+        query_key: query_key.to_string(),
+        last: last.clone(),
+    };
+    format!(
+        "v1.{}",
+        URL_SAFE_NO_PAD.encode(canonical(&payload).as_bytes())
+    )
+}
+
+fn decode_local_refs_cursor(
+    cursor: &str,
+    resolved_view: &str,
+    expected_query_key: &str,
+) -> Result<RefsCursorKey> {
+    let bad = || LinchpinError::Usage("invalid or mismatched refs cursor".to_string());
+    let encoded = cursor.strip_prefix("v1.").ok_or_else(bad)?;
+    if encoded.is_empty() {
+        return Err(bad());
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| bad())?;
+    let payload: LocalRefsCursorPayload = serde_json::from_slice(&decoded).map_err(|_| bad())?;
+    if payload.view != resolved_view || payload.query_key != expected_query_key {
+        return Err(bad());
+    }
+    Ok(payload.last)
+}
 
 pub fn encoding_name(code: i64) -> &'static str {
     match code {
@@ -119,6 +189,22 @@ pub fn resolve_refs(
     column: usize,
     encoding: Option<&str>,
 ) -> Result<Option<Value>> {
+    resolve_refs_paged(work, bids, repo, file, line, column, encoding, None, "", "")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_refs_paged(
+    work: &mut Investigation<'_>,
+    bids: &[String],
+    repo: &str,
+    file: &str,
+    line: usize,
+    column: usize,
+    encoding: Option<&str>,
+    after: Option<&RefsCursorKey>,
+    resolved_view: &str,
+    query_key: &str,
+) -> Result<Option<Value>> {
     if line < 1 || column < 1 {
         return Err(LinchpinError::Usage(
             "line and column must be positive".to_string(),
@@ -144,14 +230,14 @@ pub fn resolve_refs(
         true,
         Some(&["defined_in"]),
         Some(bids),
-        Some(SCAN_BUDGET),
+        Some(REFS_SCAN_BUDGET),
     )?;
     facts.extend(work.take(
         std::slice::from_ref(&node),
         false,
         Some(&["references"]),
         Some(bids),
-        Some(SCAN_BUDGET),
+        Some(REFS_SCAN_BUDGET),
     )?);
     if work.truncated {
         work.gaps.insert(Gap::new(
@@ -235,7 +321,7 @@ pub fn resolve_refs(
     work.resolve(&sym_set)?;
 
     let mut symbols_out = Vec::with_capacity(allowed_symbols.len());
-    let mut rows_out: Vec<(String, String, Value)> = Vec::new();
+    let mut rows_out: Vec<(RefsCursorKey, Value)> = Vec::new();
     let mut seen_refs: BTreeSet<(String, String, String, String)> = BTreeSet::new();
     for symbol in &allowed_symbols {
         let def_loc = work
@@ -248,7 +334,7 @@ pub fn resolve_refs(
             "symbol": symbol,
             "definition": def_loc,
         }));
-        let raw_refs = work.take_symbol_refs(symbol, Some(SCAN_BUDGET))?;
+        let raw_refs = work.take_symbol_refs(symbol, Some(REFS_SCAN_BUDGET))?;
         let refs = work.checked(raw_refs)?;
         for (b, e) in refs {
             let rkey = e
@@ -256,12 +342,12 @@ pub fn resolve_refs(
                 .get("range")
                 .map(|v| v.to_string())
                 .unwrap_or_default();
-            if !seen_refs.insert((b.clone(), e.src.clone(), symbol.clone(), rkey.clone())) {
+            if !seen_refs.insert((b.clone(), e.src.clone(), symbol.clone(), rkey)) {
                 continue;
             }
             let mut loc = location(work, &b, &e);
             loc["symbol"] = json!(symbol);
-            rows_out.push((e.src, rkey, loc));
+            rows_out.push((RefsCursorKey::from_loc(&loc), loc));
         }
 
         let is_type = crate::model::parse_scip_symbol(symbol)
@@ -280,20 +366,16 @@ pub fn resolve_refs(
                     .get("range")
                     .map(|v| v.to_string())
                     .unwrap_or_default();
-                if seen_refs.insert((
-                    def_bid.clone(),
-                    def_edge.dst.clone(),
-                    rel_sym.clone(),
-                    dkey.clone(),
-                )) {
+                if seen_refs.insert((def_bid.clone(), def_edge.dst.clone(), rel_sym.clone(), dkey))
+                {
                     let mut loc = location(work, &def_bid, &def_edge);
                     loc["symbol"] = json!(rel_sym);
                     loc["relation"] = json!("implements");
-                    rows_out.push((def_edge.dst, dkey, loc));
+                    rows_out.push((RefsCursorKey::from_loc(&loc), loc));
                 }
             }
             if !is_type {
-                let rel_raw = work.take_symbol_refs(&rel_sym, Some(SCAN_BUDGET))?;
+                let rel_raw = work.take_symbol_refs(&rel_sym, Some(REFS_SCAN_BUDGET))?;
                 let rel_checked = work.checked(rel_raw)?;
                 for (b, e) in rel_checked {
                     let rkey = e
@@ -301,14 +383,13 @@ pub fn resolve_refs(
                         .get("range")
                         .map(|v| v.to_string())
                         .unwrap_or_default();
-                    if !seen_refs.insert((b.clone(), e.src.clone(), rel_sym.clone(), rkey.clone()))
-                    {
+                    if !seen_refs.insert((b.clone(), e.src.clone(), rel_sym.clone(), rkey)) {
                         continue;
                     }
                     let mut loc = location(work, &b, &e);
                     loc["symbol"] = json!(rel_sym);
                     loc["relation"] = json!("implements");
-                    rows_out.push((e.src, rkey, loc));
+                    rows_out.push((RefsCursorKey::from_loc(&loc), loc));
                 }
             }
         }
@@ -334,40 +415,25 @@ pub fn resolve_refs(
         }
     }
     work.check_pins_reaching(&reached_repos)?;
-    rows_out.sort_by(|a, b| {
-        let la = &a.2;
-        let lb = &b.2;
-        (
-            la["file"].as_str().unwrap_or(""),
-            la["line"].as_i64().unwrap_or(0),
-            la["column"].as_i64().unwrap_or(0),
-            la["end_line"].as_i64().unwrap_or(0),
-            la["end_column"].as_i64().unwrap_or(0),
-            la["symbol"].as_str().unwrap_or(""),
-            la["repo"].as_str().unwrap_or(""),
-            la["target"].as_str().unwrap_or(""),
-            la["commit"].as_str().unwrap_or(""),
-        )
-            .cmp(&(
-                lb["file"].as_str().unwrap_or(""),
-                lb["line"].as_i64().unwrap_or(0),
-                lb["column"].as_i64().unwrap_or(0),
-                lb["end_line"].as_i64().unwrap_or(0),
-                lb["end_column"].as_i64().unwrap_or(0),
-                lb["symbol"].as_str().unwrap_or(""),
-                lb["repo"].as_str().unwrap_or(""),
-                lb["target"].as_str().unwrap_or(""),
-                lb["commit"].as_str().unwrap_or(""),
-            ))
-    });
-    if rows_out.len() > work.limit {
-        work.truncated = true;
-        rows_out.truncate(work.limit);
+    rows_out.sort_by(|a, b| a.0.cmp(&b.0));
+    rows_out.dedup_by(|a, b| a.0 == b.0);
+    if let Some(k) = after {
+        rows_out.retain(|(rk, _)| rk > k);
     }
-    let results: Vec<Value> = rows_out.into_iter().map(|(_, _, loc)| loc).collect();
+    let has_more = rows_out.len() > work.limit;
+    let next_cursor = if has_more {
+        rows_out.truncate(work.limit);
+        rows_out
+            .last()
+            .map(|(last_key, _)| encode_local_refs_cursor(resolved_view, query_key, last_key))
+    } else {
+        None
+    };
+    let results: Vec<Value> = rows_out.into_iter().map(|(_, loc)| loc).collect();
     Ok(Some(json!({
         "symbols": symbols_out,
         "results": results,
+        "next_cursor": next_cursor,
     })))
 }
 
@@ -609,6 +675,7 @@ pub struct RefsRequest<'a> {
     pub column: usize,
     pub encoding: Option<&'a str>,
     pub limit: usize,
+    pub cursor: Option<&'a str>,
 }
 
 pub fn run_refs(
@@ -632,6 +699,18 @@ pub fn run_refs(
             "encoding must be utf-8, utf-16, or utf-32".to_string(),
         ));
     }
+    let resolved_view = store.resolve_view_name(req.view)?;
+    let query_key = crate::model::digest(&json!([
+        req.repo,
+        req.file,
+        req.line,
+        req.column,
+        req.encoding
+    ]));
+    let after = req
+        .cursor
+        .map(|c| decode_local_refs_cursor(c, &resolved_view, &query_key))
+        .transpose()?;
     let mut work = Investigation::open(store, req.view, req.limit, scope)?;
     let targets = work
         .repos
@@ -641,9 +720,9 @@ pub fn run_refs(
     let data = if targets.is_empty() {
         work.gaps
             .insert(Gap::new("UNINDEXED", req.repo, "no selected repositories"));
-        json!({"symbols": [], "results": []})
+        json!({"symbols": [], "results": [], "next_cursor": Value::Null})
     } else {
-        resolve_refs(
+        resolve_refs_paged(
             &mut work,
             &indexed_bids(&targets),
             req.repo,
@@ -651,8 +730,11 @@ pub fn run_refs(
             req.line,
             req.column,
             req.encoding,
+            after.as_ref(),
+            &resolved_view,
+            &query_key,
         )?
-        .unwrap_or_else(|| json!({"symbols": [], "results": []}))
+        .unwrap_or_else(|| json!({"symbols": [], "results": [], "next_cursor": Value::Null}))
     };
     Ok(finalize_summary(&mut work, false, "references", data))
 }

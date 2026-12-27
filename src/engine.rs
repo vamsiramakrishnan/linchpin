@@ -1090,11 +1090,10 @@ impl<'a> Investigation<'a> {
 
     fn check_pin_binding(
         &mut self,
-        src_row: &Value,
+        src_repo: &str,
         prov_key: &str,
         raw_val: Option<&str>,
     ) -> Result<PinBindingStatus> {
-        let src_repo = src_row.get("repo").and_then(Value::as_str).unwrap_or("");
         if src_repo == prov_key {
             return Ok(PinBindingStatus::Immediate);
         }
@@ -1191,8 +1190,8 @@ impl<'a> Investigation<'a> {
         if reached_repos.is_empty() {
             return Ok(());
         }
-        let rows_snapshot = self.kept_rows.clone();
-        for r in &rows_snapshot {
+        let mut to_check: Vec<(String, String, String)> = Vec::new();
+        for r in &self.kept_rows {
             let src_repo = r.get("repo").and_then(Value::as_str).unwrap_or("");
             if is_evidence_row(r) || src_repo.is_empty() {
                 continue;
@@ -1216,8 +1215,11 @@ impl<'a> Investigation<'a> {
                 {
                     continue;
                 }
-                let _ = self.check_pin_binding(r, prov_key, Some(raw))?;
+                to_check.push((src_repo.to_string(), prov_key.clone(), raw.to_string()));
             }
+        }
+        for (src_repo, prov_key, raw) in to_check {
+            let _ = self.check_pin_binding(&src_repo, &prov_key, Some(&raw))?;
         }
         Ok(())
     }
@@ -1280,18 +1282,37 @@ impl<'a> Investigation<'a> {
         }
         if e.kind == "implements" {
             if let Some((owner_bid, _)) = self.lookup_def_owner(&e.dst)? {
-                let source = self.rows[bid].clone();
-                let provider = self.rows[&owner_bid].clone();
-                let src_repo = source.get("repo").and_then(Value::as_str).unwrap_or("");
-                let prov_repo = provider.get("repo").and_then(Value::as_str).unwrap_or("");
-                let prov_commit = provider.get("commit").and_then(Value::as_str).unwrap_or("");
+                let (src_repo, prov_repo, prov_commit, pin_entry) = {
+                    let source = &self.rows[bid];
+                    let provider = &self.rows[&owner_bid];
+                    let sr = source
+                        .get("repo")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let pr = provider
+                        .get("repo")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let pc = provider
+                        .get("commit")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let pe = if sr != pr {
+                        Self::find_pin_key_for_provider(source, &pr)
+                    } else {
+                        None
+                    };
+                    (sr, pr, pc, pe)
+                };
                 if src_repo != prov_repo {
-                    let pin_entry = Self::find_pin_key_for_provider(&source, prov_repo);
                     let (pk, pv) = match pin_entry.as_ref() {
                         Some((k, v)) => (k.as_str(), Some(v.as_str())),
-                        None => (prov_repo, None),
+                        None => (prov_repo.as_str(), None),
                     };
-                    match self.check_pin_binding(&source, pk, pv)? {
+                    match self.check_pin_binding(&src_repo, pk, pv)? {
                         PinBindingStatus::Immediate => {}
                         PinBindingStatus::VerifiedAtPinnedCommit {
                             eff_prov,
@@ -1300,7 +1321,7 @@ impl<'a> Investigation<'a> {
                         } => {
                             if self.symbol_defined_in_batches(&historical_batches, &e.dst)? {
                                 self.upgrade_consumers
-                                    .insert((src_repo.to_string(), eff_prov), pinned_sha);
+                                    .insert((src_repo, eff_prov), pinned_sha);
                             } else {
                                 self.gaps.insert(Gap::new(
                                     "UNVERIFIED_BINDING",
@@ -1333,11 +1354,31 @@ impl<'a> Investigation<'a> {
         let Some(Some((owner_bid, def_edge))) = self.definitions.get(&e.dst).cloned() else {
             return Ok(false);
         };
-        let source = self.rows[bid].clone();
-        let provider = self.rows[&owner_bid].clone();
-        let src_repo = source.get("repo").and_then(Value::as_str).unwrap_or("");
-        let prov_repo = provider.get("repo").and_then(Value::as_str).unwrap_or("");
-        let prov_commit = provider.get("commit").and_then(Value::as_str).unwrap_or("");
+        let (src_repo, prov_repo, prov_commit, pin_entry) = {
+            let source = &self.rows[bid];
+            let provider = &self.rows[&owner_bid];
+            let sr = source
+                .get("repo")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let pr = provider
+                .get("repo")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let pc = provider
+                .get("commit")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let pe = if sr != pr {
+                Self::find_pin_key_for_provider(source, &pr)
+            } else {
+                None
+            };
+            (sr, pr, pc, pe)
+        };
         if let (Some(ref_parsed), Some(def_parsed), Some(pkg_key)) = (
             parse_scip_symbol(&e.dst),
             parse_scip_symbol(&def_edge.src),
@@ -1371,12 +1412,11 @@ impl<'a> Investigation<'a> {
             }
         }
         if src_repo != prov_repo {
-            let pin_entry = Self::find_pin_key_for_provider(&source, prov_repo);
             let (pk, pv) = match pin_entry.as_ref() {
                 Some((k, v)) => (k.as_str(), Some(v.as_str())),
-                None => (prov_repo, None),
+                None => (prov_repo.as_str(), None),
             };
-            match self.check_pin_binding(&source, pk, pv)? {
+            match self.check_pin_binding(&src_repo, pk, pv)? {
                 PinBindingStatus::Immediate => {}
                 PinBindingStatus::VerifiedAtPinnedCommit {
                     eff_prov,
@@ -1385,7 +1425,7 @@ impl<'a> Investigation<'a> {
                 } => {
                     if self.symbol_defined_in_batches(&historical_batches, &def_edge.src)? {
                         self.upgrade_consumers
-                            .insert((src_repo.to_string(), eff_prov), pinned_sha);
+                            .insert((src_repo, eff_prov), pinned_sha);
                     } else {
                         self.gaps.insert(Gap::new(
                             "UNVERIFIED_BINDING",

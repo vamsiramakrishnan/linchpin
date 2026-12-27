@@ -222,6 +222,7 @@ fn pr5_go_skipped_files_exclude_nested_gomod_and_enforce_clearance() {
             column: 7,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scope,
     )
@@ -258,6 +259,7 @@ fn pr5_go_skipped_files_exclude_nested_gomod_and_enforce_clearance() {
             column: 6,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scope,
     )
@@ -278,6 +280,7 @@ fn pr5_go_skipped_files_exclude_nested_gomod_and_enforce_clearance() {
             column: 7,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scope,
     )
@@ -394,6 +397,7 @@ fn pr5_ts_skipped_files_catch_default_import_and_respect_b5() {
             column: 25,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scoped,
     )

@@ -101,6 +101,7 @@ fn pr7_pin_matrix_base_and_older_indexed_commit_exit_0_with_upgrade_impact() {
             column: 17,
             encoding: Some("utf-16"),
             limit: 20,
+            cursor: None,
         },
         &scope,
     )
@@ -236,6 +237,7 @@ fn pr7_older_unindexed_pin_fails_closed_across_strict_queries() {
             column: 17,
             encoding: Some("utf-16"),
             limit: 20,
+            cursor: None,
         },
         &scope,
     )
@@ -331,6 +333,7 @@ fn pr7_unrelated_stale_pin_does_not_taint_unreached_queries() {
             column: 17,
             encoding: Some("utf-16"),
             limit: 20,
+            cursor: None,
         },
         &scope,
     )

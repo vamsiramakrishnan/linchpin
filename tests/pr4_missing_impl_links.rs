@@ -230,6 +230,7 @@ fn pr4_missing_impl_link_detected_for_direct_and_promoted_embed_and_respects_vis
             column: 11,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scope,
     )
@@ -257,6 +258,7 @@ fn pr4_missing_impl_link_detected_for_direct_and_promoted_embed_and_respects_vis
             column: 11,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scope,
     )
@@ -277,6 +279,7 @@ fn pr4_missing_impl_link_detected_for_direct_and_promoted_embed_and_respects_vis
             column: 11,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scope,
     )
@@ -329,6 +332,7 @@ fn pr4_missing_impl_link_detected_for_direct_and_promoted_embed_and_respects_vis
             column: 6,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scoped,
     )
@@ -437,6 +441,7 @@ fn pr4_arity_mismatch_clears_and_go_init_resolves_without_ambiguity() {
             column: 11,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scope,
     )
@@ -456,6 +461,7 @@ fn pr4_arity_mismatch_clears_and_go_init_resolves_without_ambiguity() {
             column: 6,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scope,
     )
@@ -602,6 +608,7 @@ fn pr4_distinct_defined_return_types_clear_while_aliases_fail_closed() {
             column: 6,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scope,
     )
@@ -627,6 +634,7 @@ fn pr4_distinct_defined_return_types_clear_while_aliases_fail_closed() {
             column: 6,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scope,
     )
@@ -648,6 +656,7 @@ fn pr4_distinct_defined_return_types_clear_while_aliases_fail_closed() {
             column: 6,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scope,
     )

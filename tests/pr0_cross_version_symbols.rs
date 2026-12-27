@@ -144,6 +144,7 @@ fn pr0_cross_version_refs_diff_rdeps_capsule_preserve_raw_symbols() {
             column: 6,
             encoding: None,
             limit: 20,
+            cursor: None,
         },
         &scope,
     )
@@ -280,6 +281,7 @@ fn pr0_wrong_pin_stays_fail_closed() {
             column: 6,
             encoding: None,
             limit: 20,
+            cursor: None,
         },
         &scope,
     )
@@ -311,6 +313,7 @@ fn pr0_multi_version_consumer_settled_by_version_string() {
             column: 6,
             encoding: None,
             limit: 20,
+            cursor: None,
         },
         &scope,
     )
@@ -343,6 +346,7 @@ fn pr0_multi_version_consumer_ambiguous_emits_gap() {
             column: 6,
             encoding: None,
             limit: 20,
+            cursor: None,
         },
         &scope,
     )
@@ -383,6 +387,7 @@ fn pr0_b5_zero_oracle_and_artifact_store_parity() {
             column: 6,
             encoding: None,
             limit: 20,
+            cursor: None,
         },
         &scoped,
     )
@@ -434,6 +439,7 @@ fn pr0_b5_zero_oracle_and_artifact_store_parity() {
         column: 6,
         encoding: None,
         limit: 20,
+        cursor: None,
     };
     assert_eq!(
         run_refs(&art, &req, &scope).unwrap()["results"],

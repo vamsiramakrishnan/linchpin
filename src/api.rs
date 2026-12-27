@@ -2,8 +2,8 @@
 //! epoch-bound signed cursors, weighted fair-queue bulkheads (429), strict gap errors (409), and metrics.
 
 use crate::auth::{
-    sign_cursor, verify_cursor, AuthorizedScope, GrantPolicy, MetricsRegistry, Principal,
-    WeightedFairQueue,
+    sign_cursor, sign_refs_cursor, verify_cursor, verify_refs_cursor, AuthorizedScope, GrantPolicy,
+    MetricsRegistry, Principal, WeightedFairQueue,
 };
 use crate::engine::{diff, filter_view_for_scope, query, QueryRequest};
 use crate::model::{digest, LinchpinError, Operation};
@@ -520,6 +520,8 @@ struct RefsBody {
     #[serde(default = "def_n::<20>")]
     limit: usize,
     #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
     require_complete: bool,
 }
 
@@ -528,17 +530,75 @@ async fn post_refs(
     Extension(caller): Extension<CallerContext>,
     Json(body): Json<RefsBody>,
 ) -> Response {
+    let resolved_view = match state.store.resolve_view_name(&body.view) {
+        Ok(v) => v,
+        Err(err) => return error_response(err),
+    };
+    let query_key = digest(&json!([
+        &body.repo,
+        &body.file,
+        body.line,
+        body.column,
+        &body.encoding
+    ]));
+    let policy_state = if let Some(pol) = state.policy.as_deref() {
+        let Some(principal) = caller.principal.as_ref() else {
+            return error_response(LinchpinError::Forbidden(
+                "missing authenticated principal".to_string(),
+            ));
+        };
+        let (epoch, secret) = match pol.try_epoch_and_secret() {
+            Ok(v) => v,
+            Err(err) => return error_response(err),
+        };
+        if principal.epoch != epoch {
+            return error_response(LinchpinError::Forbidden(
+                "principal authorization epoch is stale".to_string(),
+            ));
+        }
+        let inner = match body.cursor.as_deref() {
+            Some(c) => match verify_refs_cursor(
+                &secret,
+                c,
+                &principal.subject(),
+                &epoch,
+                &resolved_view,
+                &query_key,
+            ) {
+                Ok(p) => Some(p.inner_cursor),
+                Err(err) => return error_response(err),
+            },
+            None => None,
+        };
+        Some((principal.subject(), epoch, secret, inner))
+    } else {
+        None
+    };
+    let inner_cursor = policy_state
+        .as_ref()
+        .map(|(_, _, _, c)| c.as_deref())
+        .unwrap_or(body.cursor.as_deref());
     let req = RefsRequest {
-        view: &body.view,
+        view: &resolved_view,
         repo: &body.repo,
         file: &body.file,
         line: body.line,
         column: body.column,
         encoding: body.encoding.as_deref(),
         limit: body.limit,
+        cursor: inner_cursor,
     };
     strict_json_resp(
-        run_refs(state.store.as_ref(), &req, &caller.scope),
+        run_refs(state.store.as_ref(), &req, &caller.scope).map(|mut r| {
+            r["view"] = json!(&body.view);
+            if let Some((subj, epoch, secret, _)) = policy_state {
+                let signed = r.get("next_cursor").and_then(Value::as_str).map(|inner| {
+                    sign_refs_cursor(&secret, &subj, &epoch, &resolved_view, &query_key, inner)
+                });
+                r["next_cursor"] = json!(signed);
+            }
+            r
+        }),
         body.require_complete,
     )
 }

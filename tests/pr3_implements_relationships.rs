@@ -331,6 +331,7 @@ fn pr3_refs_diff_capsule_traverse_implements_bidirectionally_and_respect_b5() {
             column: 2,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &full,
     )
@@ -364,6 +365,7 @@ fn pr3_refs_diff_capsule_traverse_implements_bidirectionally_and_respect_b5() {
             column: 11,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &full,
     )
@@ -407,6 +409,7 @@ fn pr3_refs_diff_capsule_traverse_implements_bidirectionally_and_respect_b5() {
             column: 6,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &full,
     )
@@ -437,6 +440,7 @@ fn pr3_refs_diff_capsule_traverse_implements_bidirectionally_and_respect_b5() {
             column: 2,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &scoped,
     )
@@ -505,6 +509,7 @@ fn pr3_refs_diff_capsule_traverse_implements_bidirectionally_and_respect_b5() {
             column: 2,
             encoding: Some("utf-8"),
             limit: 50,
+            cursor: None,
         },
         &full,
     )

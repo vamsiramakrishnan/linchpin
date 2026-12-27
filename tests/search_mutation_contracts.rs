@@ -213,6 +213,7 @@ fn encoding_name_and_search_refs_input_validation() {
             column,
             encoding: None,
             limit: 10,
+            cursor: None,
         };
         assert!(
             matches!(run_refs(&store, &req, &scope), Err(LinchpinError::Usage(_))),
@@ -328,6 +329,7 @@ fn resolve_refs_validates_encodings_cursor_bounds_malformed_ranges_and_ref_limit
             column,
             encoding,
             limit,
+            cursor: None,
         };
 
     // Present file with 0 edges -> NO_INDEXED_OCCURRENCE, not POSITION_ENCODING (kills 175:8).
@@ -430,10 +432,18 @@ fn resolve_refs_validates_encodings_cursor_bounds_malformed_ranges_and_ref_limit
     let r_exact = run_refs(&refs_store, &req(1, 1, None, 2), &scope).unwrap();
     assert_eq!(r_exact["results"].as_array().unwrap().len(), 2);
     assert_eq!(r_exact["truncated"], json!(false));
+    assert!(r_exact["next_cursor"].is_null());
 
-    let r_trunc = run_refs(&refs_store, &req(1, 1, None, 1), &scope).unwrap();
-    assert_eq!(r_trunc["results"].as_array().unwrap().len(), 1);
-    assert_eq!(r_trunc["truncated"], json!(true));
+    let r_page1 = run_refs(&refs_store, &req(1, 1, None, 1), &scope).unwrap();
+    assert_eq!(r_page1["results"].as_array().unwrap().len(), 1);
+    assert_eq!(r_page1["truncated"], json!(false));
+    let cur1 = r_page1["next_cursor"].as_str().unwrap().to_string();
+    let mut page2_req = req(1, 1, None, 1);
+    page2_req.cursor = Some(&cur1);
+    let r_page2 = run_refs(&refs_store, &page2_req, &scope).unwrap();
+    assert_eq!(r_page2["results"].as_array().unwrap().len(), 1);
+    assert_eq!(r_page2["truncated"], json!(false));
+    assert!(r_page2["next_cursor"].is_null());
 }
 
 fn run_zoekt_cli(db: &str, zoekt_url: &str, query: &str) -> (i32, Value, String) {

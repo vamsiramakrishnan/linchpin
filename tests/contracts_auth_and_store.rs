@@ -713,6 +713,7 @@ proptest! {
                 column: 1,
                 encoding: Some("utf-16"),
                 limit: 50,
+            cursor: None,
             };
             let refs_full = run_refs(built.full_store.as_ref(), &refs_req, &scope).unwrap();
             let refs_pruned = run_refs(&built.pruned_store, &refs_req, &scope).unwrap();
@@ -830,6 +831,7 @@ proptest! {
                     column: 1,
                     encoding: Some("utf-16"),
                     limit: 50,
+            cursor: None,
                 },
                 &scope,
             )
@@ -844,6 +846,7 @@ proptest! {
                     column: 1,
                     encoding: Some("utf-16"),
                     limit: 50,
+            cursor: None,
                 },
                 &scope,
             )

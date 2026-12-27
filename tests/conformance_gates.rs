@@ -70,6 +70,7 @@ fn demo_quote_refs(store: &SQLiteStore) -> Value {
             column: 10,
             encoding: Some("utf-16"),
             limit: 20,
+            cursor: None,
         },
         &scope,
     )
@@ -688,6 +689,7 @@ fn gate4_refs_scoped_to_authorized_repos() {
             column: 17,
             encoding: Some("utf-16"),
             limit: 20,
+            cursor: None,
         },
         &scope_bob,
     )

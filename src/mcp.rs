@@ -97,6 +97,8 @@ struct RefsArgs {
     #[serde(default = "def_n::<20>")]
     #[schemars(range(min = 1, max = 200))]
     limit: usize,
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -281,6 +283,7 @@ async fn dispatch_tool(
                     column: a.column,
                     encoding: a.encoding.as_deref(),
                     limit: a.limit,
+                    cursor: a.cursor.as_deref(),
                 },
                 scope,
             )

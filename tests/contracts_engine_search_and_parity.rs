@@ -612,6 +612,7 @@ proptest! {
                 column: 17,
                 encoding: Some("utf-16"),
                 limit: 20,
+            cursor: None,
             },
             &scope,
         )

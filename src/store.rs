@@ -373,6 +373,14 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
              identifiers TEXT NOT NULL,
              flags TEXT NOT NULL,
              PRIMARY KEY (batch, path)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS batch_pkg_versions(
+             batch TEXT NOT NULL REFERENCES batches(id),
+             scheme TEXT NOT NULL,
+             manager TEXT NOT NULL,
+             package_name TEXT NOT NULL,
+             version TEXT NOT NULL,
+             PRIMARY KEY (batch, scheme, manager, package_name, version)
          ) WITHOUT ROWID;",
     )?;
     // Idempotent migration for pre-PR-6 symbol_meta tables.
@@ -425,6 +433,41 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
         )?;
         for sym in syms {
             ins.execute(params![symbol_join_key(&sym), sym])?;
+        }
+    }
+    // Idempotent backfill for databases created before batch_pkg_versions existed.
+    let has_pkg_vers: Option<i64> = conn
+        .query_row("SELECT 1 FROM batch_pkg_versions LIMIT 1", [], |r| r.get(0))
+        .optional()?;
+    if has_pkg_vers.is_none() {
+        let has_refs: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM facts WHERE kind = 'references' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_refs.is_some() {
+            let mut stmt =
+                conn.prepare("SELECT DISTINCT batch, dst FROM facts WHERE kind = 'references'")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut ins = conn.prepare_cached(
+                "INSERT OR IGNORE INTO batch_pkg_versions(batch, scheme, manager, package_name, version)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut seen_pv = BTreeSet::new();
+            for (bid, dst) in rows {
+                if let (Some(pk), Some(parsed)) =
+                    (symbol_package_key(&dst), parse_scip_symbol(&dst))
+                {
+                    let key = (bid, pk.0, pk.1, pk.2, parsed.version.to_string());
+                    if seen_pv.insert(key.clone()) {
+                        ins.execute(params![key.0, key.1, key.2, key.3, key.4])?;
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -535,6 +578,7 @@ impl Store for SQLiteStore {
                 )?;
                 let mut seen_syms: std::collections::HashSet<&str> =
                     std::collections::HashSet::new();
+                let mut pkg_versions: BTreeSet<(String, String, String, String)> = BTreeSet::new();
                 for e in &batch.edges {
                     stmt.execute(params![bid, e.src, e.kind, e.dst, canonical(&e.proof)])?;
                     if e.src.starts_with("scip:") && seen_syms.insert(e.src.as_str()) {
@@ -542,6 +586,22 @@ impl Store for SQLiteStore {
                     }
                     if e.dst.starts_with("scip:") && seen_syms.insert(e.dst.as_str()) {
                         jk_stmt.execute(params![symbol_join_key(&e.dst), e.dst])?;
+                    }
+                    if e.kind == "references" && e.dst.starts_with("scip:") {
+                        if let (Some(pk), Some(parsed)) =
+                            (symbol_package_key(&e.dst), parse_scip_symbol(&e.dst))
+                        {
+                            pkg_versions.insert((pk.0, pk.1, pk.2, parsed.version.to_string()));
+                        }
+                    }
+                }
+                if !pkg_versions.is_empty() {
+                    let mut pv_stmt = tx.prepare_cached(
+                        "INSERT OR IGNORE INTO batch_pkg_versions(batch, scheme, manager, package_name, version)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )?;
+                    for (scheme, manager, package_name, version) in pkg_versions {
+                        pv_stmt.execute(params![bid, scheme, manager, package_name, version])?;
                     }
                 }
                 if !batch.symbol_meta.is_empty() {
@@ -789,11 +849,33 @@ impl Store for SQLiteStore {
 
     fn batch_package_versions(&self, batch_id: &str) -> Result<PackageVersionsMap> {
         let conn = self.conn()?;
+        let mut out = PackageVersionsMap::new();
+        if has_table(&conn, "batch_pkg_versions") {
+            let mut stmt = conn.prepare_cached(
+                "SELECT scheme, manager, package_name, version
+                 FROM batch_pkg_versions
+                 WHERE batch = ?1",
+            )?;
+            let rows = stmt.query_map([batch_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (scheme, manager, pkg_name, ver) = row?;
+                out.entry((scheme, manager, pkg_name))
+                    .or_default()
+                    .insert(ver);
+            }
+            return Ok(out);
+        }
         let mut stmt = conn.prepare_cached(
             "SELECT DISTINCT dst FROM facts WHERE batch = ?1 AND kind = 'references'",
         )?;
         let syms = stmt.query_map([batch_id], |r| r.get::<_, String>(0))?;
-        let mut out = PackageVersionsMap::new();
         for sym in syms {
             let sym = sym?;
             if let (Some(pk), Some(parsed)) = (symbol_package_key(&sym), parse_scip_symbol(&sym)) {

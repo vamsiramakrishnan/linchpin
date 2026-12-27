@@ -309,6 +309,73 @@ pub fn verify_cursor(
     Ok(payload)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefsSignedCursorPayload {
+    pub subject: String,
+    pub epoch: String,
+    pub view: String,
+    pub query_key: String,
+    pub inner_cursor: String,
+}
+
+pub fn sign_refs_cursor(
+    secret: &[u8],
+    subject: &str,
+    epoch: &str,
+    view: &str,
+    query_key: &str,
+    inner_cursor: &str,
+) -> String {
+    let payload = RefsSignedCursorPayload {
+        subject: subject.to_string(),
+        epoch: epoch.to_string(),
+        view: view.to_string(),
+        query_key: query_key.to_string(),
+        inner_cursor: inner_cursor.to_string(),
+    };
+    let encoded = URL_SAFE_NO_PAD.encode(canonical(&payload).as_bytes());
+    #[expect(
+        clippy::expect_used,
+        reason = "RFC 2104 HMAC-SHA256 accepts any key length; KeyInit::new_from_slice is infallible for Hmac<Sha256>"
+    )]
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(encoded.as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
+    format!("{encoded}.{sig}")
+}
+
+pub fn verify_refs_cursor(
+    secret: &[u8],
+    cursor: &str,
+    subject: &str,
+    epoch: &str,
+    view: &str,
+    expected_query_key: &str,
+) -> Result<RefsSignedCursorPayload> {
+    let deny = || LinchpinError::Forbidden("cursor revoked or invalid".to_string());
+    let (encoded, sig_hex) = cursor.split_once('.').ok_or_else(deny)?;
+    if encoded.is_empty() || sig_hex.is_empty() {
+        return Err(deny());
+    }
+    if sig_hex.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(deny());
+    }
+    let sig_bytes = hex::decode(sig_hex).map_err(|_| deny())?;
+    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| deny())?;
+    mac.update(encoded.as_bytes());
+    mac.verify_slice(&sig_bytes).map_err(|_| deny())?;
+    let decoded = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| deny())?;
+    let payload: RefsSignedCursorPayload = serde_json::from_slice(&decoded).map_err(|_| deny())?;
+    if payload.subject != subject
+        || payload.epoch != epoch
+        || payload.view != view
+        || payload.query_key != expected_query_key
+    {
+        return Err(deny());
+    }
+    Ok(payload)
+}
+
 fn build_limiter(cap: usize, window: Duration) -> Result<Option<DirectLimiter>> {
     if cap == 0 {
         return Ok(None);

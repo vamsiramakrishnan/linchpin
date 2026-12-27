@@ -93,6 +93,8 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
         #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
         require_complete: bool,
     },
     /// Traverse a pinned cross-repository graph from a canonical ID
@@ -416,6 +418,7 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
             column,
             encoding,
             limit,
+            cursor,
             require_complete,
         } => {
             strict = require_complete;
@@ -430,6 +433,7 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
                     column,
                     encoding: encoding.as_deref(),
                     limit,
+                    cursor: cursor.as_deref(),
                 },
                 scope,
             )?

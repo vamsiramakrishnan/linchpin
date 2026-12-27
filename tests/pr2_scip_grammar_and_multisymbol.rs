@@ -180,6 +180,7 @@ fn pr2_multi_symbol_cursor_uses_c5_shape_for_refs_and_capsule() {
             column: 2,
             encoding: None,
             limit: 20,
+            cursor: None,
         },
         &scope,
     )
@@ -219,6 +220,7 @@ fn pr2_multi_symbol_cursor_uses_c5_shape_for_refs_and_capsule() {
             column: 6,
             encoding: None,
             limit: 20,
+            cursor: None,
         },
         &scope,
     )

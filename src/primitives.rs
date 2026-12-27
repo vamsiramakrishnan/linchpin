@@ -338,7 +338,7 @@ pub fn capsule(
         work.resolve(&sym_set)?;
         for sym in &symbols {
             if let Some(Some((def_bid, def_edge))) = work.definitions.get(sym).cloned() {
-                let def_row = work.rows[&def_bid].clone();
+                let def_row = &work.rows[&def_bid];
                 let def_repo = def_row["repo"].as_str().unwrap_or("").to_string();
                 let def_sha = def_row["commit"].as_str().unwrap_or("").to_string();
                 let def_path = def_edge.proof["path"].as_str().unwrap_or("");

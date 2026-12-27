@@ -115,6 +115,7 @@ fn refs_returns_five_spans_and_excludes_decoy() {
             column: 10,
             encoding: Some("utf-16"),
             limit: 20,
+            cursor: None,
         },
         &scope,
     )
@@ -143,6 +144,7 @@ fn refs_returns_empty_without_gaps_for_unreferenced_symbol() {
             column: 17,
             encoding: Some("utf-16"),
             limit: 20,
+            cursor: None,
         },
         &scope,
     )
