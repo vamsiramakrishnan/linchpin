@@ -3,6 +3,30 @@
 All notable changes to `linchpin` are documented in this file.
 CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/receipt schemas are preserved across `0.3.0` → `0.4.0`.
 
+## [0.5.0] - 2026-12-27
+
+### Correctness & SCIP Coverage (PRs 0–6)
+- Added versionless cross-version SCIP symbol matching (`ParsedScipSymbol`, `symbol_join_key`, `symbol_join_keys` table + backfill, Roaring join-key hashing, and C-3 `AMBIGUOUS_VERSION` disambiguation).
+- Fixed relative manifest ingestion via `parent_or_dot` so `linchpin ingest demo.json` inside `examples/` exits `0`.
+- Accepted valid multiline backtick SCIP symbols and switched `refs` to the C-5 multi-symbol response shape (`symbols[]` + flat `results[]`).
+- Decoded SCIP `implements` relationships and followed them transitively across `refs`, `diff`, and `capsule`.
+- Added Go transitive promoted method-set detection emitting `MISSING_IMPLEMENTATION_LINK` when `scip-go` drops cross-package implementation links, plus nominal return-type and package-visibility checks.
+- Inventoried skipped source files with Tree-sitter (Go/TS/Py/Rs) and emitted `SKIPPED_FILE_MATCH` where Go package/visibility/codegen or TS relative/default/package imports cannot clear the file.
+- Upgraded `diff` to symbol-level `build_impact` vs `behavioral_impact` classification using directive-preserving Tree-sitter CST hashes, `sig_truncated`, access modifiers, and C-6 sibling interface member propagation.
+
+### Pin Coverage & Pagination (PRs 7–8)
+- Replaced eager view-wide `PIN_MISMATCH` checks with reachability-scoped strict pin verification at exact historical indexed commits (`PinSpec`, `UNPINNED_RANGE`, `immediate_impact` vs `upgrade_impact`/`upgrade_pins`, C-2 `scope_restricted`, and B8 rejection in `verify_promotion`).
+- Added deterministic numeric `[i32; 4]` keyset pagination (`--cursor` / `next_cursor`) for `refs` across CLI, HTTP (`/v1/refs` with HMAC-SHA256 `RefsSignedCursorPayload`), and MCP (`cursor`), lifting the `refs` single-file scan cap to `REFS_SCAN_BUDGET = 500_000`.
+- Eliminated ~700 KB `serde_json::Value` row deep clones in `check_pin_binding`, `check_pins_reaching`, `valid()`, and `capsule()`, and added the `batch_pkg_versions` `WITHOUT ROWID` index table with backfill and legacy fallback (TypeORM `DataSource` 5-pass solo pagination dropped from `4880.36ms` median to `86.56ms` pre-PR 8b / `99.81ms` post-PR 8b).
+
+### TypeScript Parity & Real-Repo Verification (PR 8b + `verify-linchpin`)
+- Expanded `new Class()` constructor references (explicit and implicit/inherited constructors, tagged `"relation": "constructor"`) in `refs` and `capsule` with pin checks and B5 scope filtering.
+- Enabled sibling `implements` traversal strictly over `is_reference: true` edges (`scip-typescript` convention, preserving Go's `is_reference: false` isolation) and added single-pass Tree-sitter `interface extends` extraction emitting `"ts-extends"` `implements` edges and member links.
+- Added same-batch/same-file TS overload resolution with sibling overload emission (`"relation": "overload"`; cross-file duplicates remain `AMBIGUOUS_DEFINITION`).
+- Added `ANONYMOUS_STRUCTURAL_SYMBOL` (Rule 4A) and non-truncating 1-hop/2-hop `UNLINKED_OBJECT_LITERAL` (Rule 4B, preserving digit-ending property names and B5 guards).
+- Added `.agents/skills/verify-linchpin` comparing `linchpin refs --require-complete` against `gopls` and `tsserver`: `verify-linchpin --repo all --max-partial-pct 20.0` exits `0` on both Prometheus (`wrong_complete=0`, `partial=29/200 = 14.5%`, `34.13ms` median) and TypeORM (`wrong_complete=0` down from `46`, `partial=32/200 = 16.0%`, `63.63ms` median), with `DataSource` returning all `2,213` unique refs (`2,176` direct + `37` constructor) across 12 pages.
+- Preserved CLI exit codes `0/1/2/3`, HTTP `409` strict semantics, `#![forbid(unsafe_code)]`, and unmodified `examples/` fixtures (`404/404` tests pass).
+
 ## [0.4.1] - 2026-12-26
 
 ### Fixes & CI
