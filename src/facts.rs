@@ -8,10 +8,11 @@
 //! reproduce its proof exactly. Any other edge is stored verbatim in `METADATA`.
 
 use crate::model::{
-    canonical, file_id, parse_scip_symbol, repo_id, sha256_hex, symbol_join_key,
+    canonical, file_id, parse_scip_symbol, relative, repo_id, sha256_hex, symbol_join_key,
     symbol_package_key, Batch, Edge, LinchpinError, Result, SkippedFileRecord, SymbolMeta,
 };
 use crate::store::PackageVersionsMap;
+use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
@@ -324,16 +325,14 @@ impl<'a> FactSource<'a> {
                 .ok_or_else(|| LinchpinError::Usage(format!("target row has no {key}")))
         };
         let repo_key = text("repo")?;
-        let prefix = file_id(&repo_key, "x")?;
-        let prefix = prefix.trim_end_matches('x');
         let mut files = BTreeMap::new();
         for (node, sha) in row["files"].as_object().into_iter().flatten() {
-            let (Some(path), Some(sha)) = (node.strip_prefix(prefix), sha.as_str()) else {
+            let (Some(path), Some(sha)) = (path_in_repo(&repo_key, node), sha.as_str()) else {
                 return Err(LinchpinError::Usage(format!(
                     "file outside its target's repo: {node}"
                 )));
             };
-            files.insert(path.to_string(), sha.to_string());
+            files.insert(path, sha.to_string());
         }
         let (indexer, version) = batch
             .edges
@@ -643,8 +642,21 @@ impl FactFile {
 }
 
 fn def_doc(repo: &str, s: &SymbolMeta, doc_ids: &HashMap<&str, u32>) -> Option<u32> {
-    let path = s.def_file.strip_prefix(&format!("file:{repo}/"))?;
-    doc_ids.get(path).copied()
+    doc_ids
+        .get(path_in_repo(repo, &s.def_file)?.as_str())
+        .copied()
+}
+
+/// The plain path of a file node, if the node belongs to `repo`. File IDs escape paths.
+fn path_in_repo(repo: &str, node: &str) -> Option<String> {
+    let body = node.strip_prefix("file:")?;
+    let path = body
+        .strip_prefix(&relative(repo).ok()?)?
+        .strip_prefix('/')?;
+    let path = percent_decode_str(path).decode_utf8().ok()?;
+    file_id(repo, &path)
+        .is_ok_and(|id| id == node)
+        .then(|| path.into_owned())
 }
 
 /// Ids of symbols with a method name, sorted by `(method name, id)`.
@@ -743,11 +755,8 @@ impl FactFile {
                 out.extend(own.map(|l| self.implements_edge(l)));
             }
         }
-        if let Some(path) = node.strip_prefix(&format!("file:{}/", self.metadata.repo_key)) {
-            if let Ok(doc) = self
-                .documents
-                .binary_search_by(|d| d.path.as_str().cmp(path))
-            {
+        if let Some(path) = path_in_repo(&self.metadata.repo_key, node) {
+            if let Ok(doc) = self.documents.binary_search_by(|d| d.path.cmp(&path)) {
                 let id = doc as u32;
                 let start = self.occurrences.partition_point(|o| o.doc < id);
                 for o in self.occurrences[start..].iter().take_while(|o| o.doc == id) {

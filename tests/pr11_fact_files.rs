@@ -4,7 +4,9 @@
 
 use linchpin::facts::{Directory, FactFile, FactSource, Section, FOOTER_LEN};
 use linchpin::ingestion::ingest;
-use linchpin::model::{canonical, sha256_hex, Batch, Edge, Result, SymbolMeta};
+use linchpin::model::{
+    canonical, file_id, sha256_hex, symbol_join_key, Batch, Edge, Result, SymbolMeta,
+};
 use linchpin::store::{PointerInfo, SQLiteStore, Store};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -519,4 +521,44 @@ fn a_directory_claiming_an_oversized_section_is_rejected_before_allocation() {
     bad[at..at + 32].copy_from_slice(&hex::decode(footer).unwrap());
     let err = FactFile::decode(&bad, &sha256_hex(&bad)).unwrap_err();
     assert!(err.to_string().contains("too large"), "{err}");
+}
+
+/// File IDs are percent-encoded but proofs hold the plain path, as in `app/[id]/page.tsx`.
+#[test]
+fn paths_that_file_ids_escape_are_stored_and_found() {
+    let (path, class) = ("app/[id]/50% é.tsx", "scip:t npm pkg 1.0 `x`/C#");
+    let file = file_id("o/r", path).unwrap();
+    let proof = |line: i32, roles: i32| {
+        json!({
+            "path": path, "range": [line, 0, line, 3], "language": "TypeScript",
+            "position_encoding": 2, "roles": roles, "indexer": "t", "version": "1",
+        })
+    };
+    let edges = vec![
+        Edge::new(class, "defined_in", &file, proof(1, 1)),
+        Edge::new(&file, "references", class, proof(2, 0)),
+        Edge::new("repo:o/r", "includes", &file, json!({"path": path})),
+    ];
+    let meta = SymbolMeta {
+        symbol: class.into(),
+        join_key: symbol_join_key(class),
+        def_file: file.clone(),
+        ..Default::default()
+    };
+    let batch = Batch {
+        edges: edges.clone(),
+        symbol_meta: vec![meta.clone()],
+        ..Default::default()
+    };
+    let row = json!({
+        "repo": "o/r", "target": "ts", "commit": "c", "batch": "b",
+        "files": {file.clone(): "a".repeat(64)},
+    });
+    let facts = round_trip(&row, &batch);
+    assert_eq!(sorted(facts.edges().unwrap()), sorted(edges.clone()));
+    assert_eq!(facts.symbol_meta(class), Some(&meta));
+    let into = facts.lookup(&file, true).unwrap();
+    assert_eq!(sorted(into), sorted([edges[0].clone(), edges[2].clone()]));
+    let from = facts.lookup(&file, false).unwrap();
+    assert_eq!(sorted(from), sorted([edges[1].clone()]));
 }
