@@ -2,8 +2,8 @@
 //! and an in-memory Roaring bitmap reverse-postings index for scoped intersection.
 
 use crate::model::{
-    canonical, digest, parse_scip_symbol, part, symbol_join_key, symbol_package_key, Batch, Edge,
-    Gap, LinchpinError, Result,
+    canonical, digest, parent_or_dot, parse_scip_symbol, part, symbol_join_key, symbol_package_key,
+    Batch, Edge, Gap, LinchpinError, Result,
 };
 use crate::runtime::read_runtime;
 use crate::supply::read_supply;
@@ -701,10 +701,7 @@ impl ArtifactStore {
             .ok_or_else(|| LinchpinError::Usage("manifest missing view name".to_string()))?
             .to_string();
         part(&name)?;
-        let root = manifest_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
+        let root = parent_or_dot(manifest_path).to_path_buf();
         let mut info = Vec::new();
         let mut pending = BTreeMap::new();
         let mut materialized = BTreeMap::new();

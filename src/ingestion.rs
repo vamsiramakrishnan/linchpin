@@ -1,7 +1,7 @@
 //! Immutable view ingestion from trusted CI manifests with explicit UNINDEXED tombstones.
 
 use crate::model::{
-    canonical, digest, file_id, part, repo_id, safe_join, service_id, sha256_hex,
+    canonical, digest, file_id, parent_or_dot, part, repo_id, safe_join, service_id, sha256_hex,
     validate_edge_signature, validate_sha, Batch, Edge, Gap, LinchpinError, Result,
 };
 use crate::runtime::read_runtime;
@@ -397,7 +397,7 @@ pub fn ingest(store: &dyn Store, manifest_path: &Path, base: Option<&str>) -> Re
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    let root = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let root = parent_or_dot(manifest_path);
     let items = doc
         .get("targets")
         .and_then(Value::as_array)

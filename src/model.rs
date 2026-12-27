@@ -602,6 +602,13 @@ impl ConfinedDir {
     }
 }
 
+/// Returns `path.parent()`, normalizing empty (`""`) or absent parents to `"."`.
+pub fn parent_or_dot(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Validates and joins a relative artifact path strictly within `root` via `ConfinedDir`.
 pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
     ConfinedDir::open(root)?.resolve_path(rel)

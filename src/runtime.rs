@@ -2,7 +2,8 @@
 //! Every edge points from dependent to dependency. A trace never creates a symbol.
 
 use crate::model::{
-    part, service_id, sha256_hex, Batch, ConfinedDir, Edge, Gap, LinchpinError, Result,
+    parent_or_dot, part, service_id, sha256_hex, Batch, ConfinedDir, Edge, Gap, LinchpinError,
+    Result,
 };
 use prost::Message;
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -312,7 +313,7 @@ fn load_contracts(
         .get("services")
         .and_then(Value::as_object)
         .ok_or_else(|| LinchpinError::Usage("catalog missing services".to_string()))?;
-    let root = catalog_path.parent().unwrap_or_else(|| Path::new("."));
+    let root = parent_or_dot(catalog_path);
     let confined = ConfinedDir::open(root)?;
     let mut index: BTreeMap<ContractKey, BTreeSet<String>> = BTreeMap::new();
     let mut versions: BTreeMap<(String, String, String, String), String> = BTreeMap::new();
