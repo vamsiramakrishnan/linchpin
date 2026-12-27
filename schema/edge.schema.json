@@ -30,6 +30,7 @@
         "defined_in",
         "depends_on",
         "implemented_by",
+        "implements",
         "includes",
         "observed_event",
         "observed_rpc",
@@ -88,6 +89,21 @@
         "dst": {
           "type": "string",
           "pattern": "^file:.+"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "implements"
+        },
+        "src": {
+          "type": "string",
+          "pattern": "^scip:.+"
+        },
+        "dst": {
+          "type": "string",
+          "pattern": "^scip:.+"
         }
       }
     },

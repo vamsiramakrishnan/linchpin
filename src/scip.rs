@@ -2,8 +2,8 @@
 //! Requires zero external `protoc` binary.
 
 use crate::model::{
-    file_id, relative, repo_id, split_scip_raw, symbol_id, validate_scip_symbol_grammar, Batch,
-    Edge, Gap, LinchpinError, Result,
+    file_id, relative, repo_id, split_scip_raw, symbol_id, symbol_join_key,
+    validate_scip_symbol_grammar, Batch, Edge, Gap, LinchpinError, Result,
 };
 use prost::Message;
 use serde_json::json;
@@ -21,6 +21,8 @@ pub struct Index {
     pub metadata: Option<Metadata>,
     #[prost(message, repeated, tag = "2")]
     pub documents: Vec<Document>,
+    #[prost(message, repeated, tag = "3")]
+    pub external_symbols: Vec<SymbolInformation>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -51,12 +53,56 @@ pub struct Document {
     pub relative_path: String,
     #[prost(message, repeated, tag = "2")]
     pub occurrences: Vec<Occurrence>,
+    #[prost(message, repeated, tag = "3")]
+    pub symbols: Vec<SymbolInformation>,
     #[prost(string, tag = "4")]
     pub language: String,
     #[prost(string, tag = "5")]
     pub text: String,
     #[prost(int32, tag = "6")]
     pub position_encoding: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Signature {
+    #[prost(message, repeated, tag = "2")]
+    pub occurrences: Vec<Occurrence>,
+    #[prost(string, tag = "4")]
+    pub language: String,
+    #[prost(string, tag = "5")]
+    pub text: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Relationship {
+    #[prost(string, tag = "1")]
+    pub symbol: String,
+    #[prost(bool, tag = "2")]
+    pub is_reference: bool,
+    #[prost(bool, tag = "3")]
+    pub is_implementation: bool,
+    #[prost(bool, tag = "4")]
+    pub is_type_definition: bool,
+    #[prost(bool, tag = "5")]
+    pub is_definition: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SymbolInformation {
+    #[prost(string, tag = "1")]
+    pub symbol: String,
+    #[prost(string, repeated, tag = "3")]
+    pub documentation: Vec<String>,
+    #[prost(message, repeated, tag = "4")]
+    pub relationships: Vec<Relationship>,
+    #[prost(int32, tag = "5")]
+    pub kind: i32,
+    #[prost(string, tag = "6")]
+    pub display_name: String,
+    #[prost(message, optional, tag = "7")]
+    pub signature_documentation: Option<Signature>,
+    #[prost(string, tag = "8")]
+    pub enclosing_symbol: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -277,8 +323,57 @@ fn extract_batch_and_docs(index: &Index, repo: &str) -> Result<(Batch, Vec<Strin
                     .push(Edge::new(source.clone(), "references", node, proof));
             }
         }
+        push_implements_edges(&doc.symbols, tool_name, tool_version, &mut batch)?;
     }
+    push_implements_edges(&index.external_symbols, tool_name, tool_version, &mut batch)?;
     Ok((batch, docs))
+}
+
+fn push_implements_edges(
+    infos: &[SymbolInformation],
+    tool_name: &str,
+    tool_version: &str,
+    batch: &mut Batch,
+) -> Result<()> {
+    for info in infos {
+        let impl_sym = info.symbol.as_str();
+        if impl_sym.is_empty()
+            || impl_sym.starts_with("local ")
+            || identity_problem(impl_sym).is_some()
+        {
+            continue;
+        }
+        let impl_node = symbol_id(impl_sym)?;
+        let impl_key = symbol_join_key(&impl_node);
+        for rel in &info.relationships {
+            if !rel.is_implementation {
+                continue;
+            }
+            let iface_sym = rel.symbol.as_str();
+            if iface_sym.is_empty()
+                || iface_sym.starts_with("local ")
+                || identity_problem(iface_sym).is_some()
+            {
+                continue;
+            }
+            let iface_node = symbol_id(iface_sym)?;
+            if impl_key == symbol_join_key(&iface_node) {
+                continue;
+            }
+            batch.edges.push(Edge::new(
+                impl_node.clone(),
+                "implements",
+                iface_node,
+                json!({
+                    "source": "scip",
+                    "is_reference": rel.is_reference,
+                    "indexer": tool_name,
+                    "version": tool_version,
+                }),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Decode raw SCIP protobuf bytes once into both the evidence batch and sorted document list.

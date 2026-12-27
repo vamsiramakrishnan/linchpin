@@ -400,6 +400,45 @@ pub fn capsule(
                             repos.push(r);
                         }
                     }
+                    let is_type = crate::model::parse_scip_symbol(sym)
+                        .is_some_and(|p| p.descriptor.ends_with('#'))
+                        || sym.ends_with('#');
+                    if !is_type {
+                        let (impls, ifaces) = work.related_implements(sym)?;
+                        for rel_sym in impls.into_iter().chain(ifaces) {
+                            let rel_raw = work.take_symbol_refs(&rel_sym, None)?;
+                            let mut rel_refs = work.checked(rel_raw)?;
+                            rel_refs.sort_by(|a, b| {
+                                (&a.1.src, a.1.proof["range"].to_string(), &a.0).cmp(&(
+                                    &b.1.src,
+                                    b.1.proof["range"].to_string(),
+                                    &b.0,
+                                ))
+                            });
+                            for (bid, edge) in rel_refs {
+                                let row = &work.rows[&bid];
+                                let c_repo = row["repo"].as_str().unwrap_or("").to_string();
+                                let c_sha = row["commit"].as_str().unwrap_or("").to_string();
+                                let c_file = edge.proof["path"].as_str().unwrap_or("");
+                                let er = |i| range_1based(&edge.proof, i);
+                                let mut item = json!({
+                                    "symbol": rel_sym,
+                                    "relation": "implements",
+                                    "repo": c_repo, "sha": c_sha, "pin": Value::Null, "file": c_file,
+                                    "line": er(0), "column": er(1), "end_line": er(2), "end_column": er(3),
+                                });
+                                if let Some(snip) =
+                                    read_snippet(opts.workspace_root, c_file, er(0) as usize)
+                                {
+                                    item["snippet"] = json!(snip);
+                                }
+                                callers.push(item);
+                                if c_repo != def_repo && seen_repos.insert(c_repo.clone()) {
+                                    repos.push(c_repo);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

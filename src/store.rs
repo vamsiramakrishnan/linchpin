@@ -657,7 +657,33 @@ impl Store for SQLiteStore {
         selected_batches: &[String],
         symbol: &str,
     ) -> Result<Vec<String>> {
+        if selected_batches.is_empty() {
+            return Ok(Vec::new());
+        }
         let conn = self.conn()?;
+        if !self.postings.is_poisoned() && selected_batches.len() <= 32 {
+            let warm = self.postings.read().ok().is_some_and(|p| {
+                selected_batches
+                    .iter()
+                    .all(|b| p.loaded_batches.contains(b))
+            });
+            if !warm && has_table(&conn, "symbol_join_keys") {
+                let jk = symbol_join_key(symbol);
+                let mut q = conn.prepare_cached(
+                    "SELECT DISTINCT batch FROM facts
+                     WHERE kind = 'references'
+                       AND dst IN (SELECT symbol FROM symbol_join_keys WHERE join_key = ?1)
+                       AND batch IN (SELECT value FROM json_each(?2))
+                     ORDER BY batch",
+                )?;
+                let rows = q.query_map(params![jk, canonical(selected_batches)], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                return rows
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(Into::into);
+            }
+        }
         let mut stmt = conn.prepare_cached("SELECT id FROM batches ORDER BY id")?;
         let all_ids: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(0))?

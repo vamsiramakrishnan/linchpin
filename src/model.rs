@@ -21,6 +21,7 @@ const UNRESERVED_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 pub const SIGNATURES: &[(&str, &str, &str)] = &[
     ("references", "file", "scip"),
     ("defined_in", "scip", "file"),
+    ("implements", "scip", "scip"),
     ("includes", "repo", "file"),
     ("runs", "service", "pkg"),
     ("built_from", "pkg", "repo"),

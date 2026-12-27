@@ -263,6 +263,55 @@ pub fn resolve_refs(
             loc["symbol"] = json!(symbol);
             rows_out.push((e.src, rkey, loc));
         }
+
+        let is_type = crate::model::parse_scip_symbol(symbol)
+            .is_some_and(|p| p.descriptor.ends_with('#'))
+            || symbol.ends_with('#');
+        let (implementers, implemented_ifaces) = work.related_implements(symbol)?;
+        let mut related_seen = BTreeSet::new();
+        for rel_sym in implementers.into_iter().chain(implemented_ifaces) {
+            let rjk = crate::model::symbol_join_key(&rel_sym);
+            if !related_seen.insert(rjk) {
+                continue;
+            }
+            if let Some((def_bid, def_edge)) = work.lookup_def_owner(&rel_sym)? {
+                let dkey = def_edge
+                    .proof
+                    .get("range")
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                if seen_refs.insert((
+                    def_bid.clone(),
+                    def_edge.dst.clone(),
+                    rel_sym.clone(),
+                    dkey.clone(),
+                )) {
+                    let mut loc = location(work, &def_bid, &def_edge);
+                    loc["symbol"] = json!(rel_sym);
+                    loc["relation"] = json!("implements");
+                    rows_out.push((def_edge.dst, dkey, loc));
+                }
+            }
+            if !is_type {
+                let rel_raw = work.take_symbol_refs(&rel_sym, Some(SCAN_BUDGET))?;
+                let rel_checked = work.checked(rel_raw)?;
+                for (b, e) in rel_checked {
+                    let rkey = e
+                        .proof
+                        .get("range")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    if !seen_refs.insert((b.clone(), e.src.clone(), rel_sym.clone(), rkey.clone()))
+                    {
+                        continue;
+                    }
+                    let mut loc = location(work, &b, &e);
+                    loc["symbol"] = json!(rel_sym);
+                    loc["relation"] = json!("implements");
+                    rows_out.push((e.src, rkey, loc));
+                }
+            }
+        }
     }
     rows_out.sort_by(|a, b| {
         let la = &a.2;

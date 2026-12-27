@@ -621,6 +621,29 @@ impl<'a> Investigation<'a> {
                 return Ok(false);
             }
         }
+        if e.kind == "implements" {
+            if let Some((owner_bid, _)) = self.lookup_def_owner(&e.dst)? {
+                let source = &self.rows[bid];
+                let provider = &self.rows[&owner_bid];
+                let src_repo = source.get("repo").and_then(Value::as_str).unwrap_or("");
+                let prov_repo = provider.get("repo").and_then(Value::as_str).unwrap_or("");
+                let prov_commit = provider.get("commit").and_then(Value::as_str).unwrap_or("");
+                let pinned_opt = source
+                    .get("pins")
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get(prov_repo))
+                    .and_then(Value::as_str);
+                if src_repo != prov_repo && pinned_opt != Some(prov_commit) {
+                    self.gaps.insert(Gap::new(
+                        "UNVERIFIED_BINDING",
+                        src_repo,
+                        format!("no matching build pin for {prov_repo}@{prov_commit}"),
+                    ));
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         if e.kind != "references" {
             return Ok(true);
         }
@@ -679,6 +702,67 @@ impl<'a> Investigation<'a> {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// Resolve a single symbol's defining `(batch_id, Edge)` silently (without emitting
+    /// `UNINDEXED_SYMBOL` for unindexed external stdlib/third-party interfaces).
+    pub fn lookup_def_owner(&mut self, sym: &str) -> Result<Option<(String, Edge)>> {
+        if let Some(cached) = self.definitions.get(sym) {
+            return Ok(cached.clone());
+        }
+        let found = self.store.lookup(
+            &self.scip_batches,
+            &[sym.to_string()],
+            false,
+            Some(&["defined_in"]),
+            8,
+        )?;
+        let allowed: Vec<(String, Edge)> = found
+            .into_iter()
+            .filter(|(_, e)| edge_allowed(e, self.scope, &self.denied_nodes))
+            .collect();
+        if allowed.len() == 1 {
+            return Ok(allowed.into_iter().next());
+        }
+        let exact: Vec<(String, Edge)> =
+            allowed.into_iter().filter(|(_, e)| e.src == sym).collect();
+        if exact.len() == 1 {
+            return Ok(exact.into_iter().next());
+        }
+        Ok(None)
+    }
+
+    /// Return `(implementers, implemented_interfaces)` reachable transitively from `sym`
+    /// via validated, scope-filtered `implements` edges (matched by versionless join key).
+    pub fn related_implements(&mut self, sym: &str) -> Result<(Vec<String>, Vec<String>)> {
+        let root_key = symbol_join_key(sym);
+        let bfs = |work: &mut Self, reverse: bool| -> Result<Vec<String>> {
+            let mut visited_keys = BTreeSet::from([root_key.clone()]);
+            let mut frontier = vec![sym.to_string()];
+            let mut out = BTreeMap::new();
+            const MAX_HOPS: usize = 8;
+            for _ in 0..MAX_HOPS {
+                if frontier.is_empty() {
+                    break;
+                }
+                let raw = work.take(&frontier, reverse, Some(&["implements"]), None, None)?;
+                let valid = work.checked(raw)?;
+                let mut next = Vec::new();
+                for (_, e) in valid {
+                    let cand = if reverse { e.src } else { e.dst };
+                    let key = symbol_join_key(&cand);
+                    if visited_keys.insert(key.clone()) {
+                        out.insert(key, cand.clone());
+                        next.push(cand);
+                    }
+                }
+                frontier = next;
+            }
+            Ok(out.into_values().collect())
+        };
+        let implementers = bfs(self, true)?;
+        let interfaces = bfs(self, false)?;
+        Ok((implementers, interfaces))
     }
 
     pub fn checked(&mut self, facts: Vec<(String, Edge)>) -> Result<Vec<(String, Edge)>> {
@@ -1142,7 +1226,10 @@ pub fn diff(
     let mut consumers = BTreeSet::new();
     for res in [&pre, &post] {
         for e in res["edges"].as_array().into_iter().flatten() {
-            if e.get("kind").and_then(Value::as_str) == Some("references") {
+            if matches!(
+                e.get("kind").and_then(Value::as_str),
+                Some("references" | "implements")
+            ) {
                 if let Some(r) = e.get("repo").and_then(Value::as_str) {
                     if r != repo {
                         consumers.insert(r.to_string());

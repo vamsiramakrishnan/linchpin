@@ -87,7 +87,9 @@ fn pr2_scip_accepts_backtick_escaped_multiline_and_rejects_malformed() {
             language: "typescript".to_string(),
             text: String::new(),
             position_encoding: 2,
+            symbols: Vec::new(),
         }],
+        external_symbols: Vec::new(),
     };
     let path = dir.path().join("index.scip");
     std::fs::write(&path, idx.encode_to_vec()).unwrap();
