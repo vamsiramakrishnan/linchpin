@@ -170,7 +170,7 @@ impl Store for ArtifactStore {
         kinds: Option<&[&str]>,
         limit: usize,
     ) -> Result<Vec<(String, Edge)>> {
-        if batch_ids.is_empty() || nodes.is_empty() || kinds == Some(&[]) || limit == 0 {
+        if kinds == Some(&[]) || limit == 0 {
             return Ok(Vec::new());
         }
         let wanted: BTreeSet<&str> = nodes.iter().map(String::as_str).collect();
