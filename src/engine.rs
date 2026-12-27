@@ -3,7 +3,7 @@
 
 use crate::auth::AuthorizedScope;
 use crate::model::{
-    env_get, is_valid_edge_kind, parse_scip_symbol, repo_id, service_id, symbol_join_key,
+    env_get, file_id, is_valid_edge_kind, parse_scip_symbol, repo_id, service_id, symbol_join_key,
     symbol_package_key, Edge, EpistemicCoverage, Gap, LinchpinError, Operation, Result,
 };
 use crate::store::{ArtifactStore, PackageVersionsMap, SQLiteStore, Store};
@@ -285,6 +285,7 @@ pub struct Investigation<'a> {
     embed_rev_cache: Option<BTreeMap<String, Vec<String>>>,
     embed_sym_cache: Option<BTreeMap<String, String>>,
     non_alias_type_cache: BTreeMap<String, Option<bool>>,
+    skipped_files_cache: Option<Vec<(String, crate::model::SkippedFileRecord)>>,
 }
 
 fn go_pkg_of(join_key_or_sym: &str) -> String {
@@ -349,6 +350,66 @@ fn short_type_name(sym: &str) -> String {
     } else {
         format!("{pkg_short}.{ty}")
     }
+}
+
+fn scip_symbol_ident_and_role(sym: &str) -> (String, bool, bool) {
+    let is_pkg = sym.ends_with('/');
+    if is_pkg {
+        return (String::new(), false, true);
+    }
+    let tail = crate::model::scip_descriptor_tail(sym);
+    let (is_member, raw_member) = if let Some((_, after)) = tail.rsplit_once('#') {
+        if after.is_empty() {
+            (false, tail)
+        } else {
+            (true, after)
+        }
+    } else {
+        (false, tail)
+    };
+    let ident = raw_member
+        .strip_suffix("().")
+        .or_else(|| raw_member.strip_suffix("()"))
+        .or_else(|| raw_member.strip_suffix('.'))
+        .or_else(|| raw_member.strip_suffix('#'))
+        .unwrap_or(raw_member)
+        .trim_matches('`')
+        .to_string();
+    (ident, is_member, false)
+}
+
+fn strip_ts_ext_and_index(path: &str) -> &str {
+    let mut s = path;
+    for ext in [
+        ".d.ts", ".mts", ".cts", ".mjs", ".cjs", ".tsx", ".jsx", ".ts", ".js",
+    ] {
+        if let Some(stem) = s.strip_suffix(ext) {
+            s = stem;
+            break;
+        }
+    }
+    s.strip_suffix("/index").unwrap_or(s)
+}
+
+fn ts_import_matches_file(sf_path: &str, imp: &str, target_rel: &str) -> bool {
+    if !imp.starts_with("./") && !imp.starts_with("../") {
+        return false;
+    }
+    let mut parts: Vec<&str> = match sf_path.rsplit_once('/') {
+        Some((dir, _)) => dir.split('/').filter(|p| !p.is_empty()).collect(),
+        None => Vec::new(),
+    };
+    for seg in imp.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let norm = parts.join("/");
+    strip_ts_ext_and_index(&norm) == strip_ts_ext_and_index(target_rel)
 }
 
 fn method_join_key_for_type(type_join_key: &str, method_name: &str) -> String {
@@ -804,6 +865,7 @@ impl<'a> Investigation<'a> {
             embed_rev_cache: None,
             embed_sym_cache: None,
             non_alias_type_cache: BTreeMap::new(),
+            skipped_files_cache: None,
         })
     }
 
@@ -1643,6 +1705,164 @@ impl<'a> Investigation<'a> {
         if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
             self.gaps.insert(gap);
         }
+    }
+
+    /// Check skipped unindexed source files for possible references to `sym` (PR 5
+    /// `SKIPPED_FILE_MATCH`) using language-specific Go/TS clearance rules and B5 filtering.
+    pub fn skipped_file_gaps(&mut self, sym: &str) -> Result<()> {
+        if !sym.starts_with("scip:") || self.scip_batches.is_empty() {
+            return Ok(());
+        }
+        if self.skipped_files_cache.is_none() {
+            let rows = self.store.skipped_files_for_batches(&self.scip_batches)?;
+            self.skipped_files_cache = Some(rows);
+        }
+        let Some(skipped) = self.skipped_files_cache.as_ref() else {
+            return Ok(());
+        };
+        if skipped.is_empty() {
+            return Ok(());
+        }
+        let Some(parsed) = parse_scip_symbol(sym) else {
+            return Ok(());
+        };
+        let (sym_name, is_member, is_pkg) = scip_symbol_ident_and_role(sym);
+        let def_loc = self
+            .definitions
+            .get(sym)
+            .and_then(|o| o.as_ref())
+            .map(|(bid, e)| {
+                let repo = self
+                    .rows
+                    .get(bid)
+                    .and_then(|r| r.get("repo"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let rel = e
+                    .proof
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                (repo, rel)
+            });
+
+        let sym_pkg = go_pkg_of(sym);
+        let mut to_insert = Vec::new();
+        for (bid, sf) in skipped {
+            let Some(row) = self.rows.get(bid) else {
+                continue;
+            };
+            let Some(sf_repo) = row.get("repo").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(fnode) = file_id(sf_repo, &sf.path) else {
+                continue;
+            };
+            if !node_allowed(&fnode, self.scope, &self.denied_nodes) {
+                continue;
+            }
+            let has_flag = |f: &str| sf.flags.binary_search_by(|x| x.as_str().cmp(f)).is_ok();
+            let has_ident = |id: &str| {
+                !id.is_empty()
+                    && sf
+                        .identifiers
+                        .binary_search_by(|x| x.as_str().cmp(id))
+                        .is_ok()
+            };
+            let reason_detail = if sf.language == "go" && parsed.manager == "gomod" {
+                let sf_dir = match sf.path.rsplit_once('/') {
+                    Some((d, _)) => d,
+                    None => "",
+                };
+                let go_mod = row
+                    .get("go_module")
+                    .and_then(Value::as_str)
+                    .unwrap_or(parsed.package_name);
+                let sf_pkg_path = if sf_dir.is_empty() {
+                    go_mod.to_string()
+                } else {
+                    format!("{go_mod}/{sf_dir}")
+                };
+                let same_pkg = sf_pkg_path == sym_pkg && !sf.package_name.ends_with("_test");
+                let imports_sym_pkg = sf.imports.iter().any(|i| i == &sym_pkg);
+                if is_pkg {
+                    if same_pkg || imports_sym_pkg {
+                        Some("skipped Go file in or importing package")
+                    } else {
+                        None
+                    }
+                } else if !same_pkg && !go_is_exported(&sym_name) {
+                    None
+                } else if has_flag("oversized_or_binary") || has_flag("parse_error") {
+                    if same_pkg || imports_sym_pkg || is_member || has_ident(&sym_name) {
+                        Some("unparseable or oversized skipped Go file")
+                    } else {
+                        None
+                    }
+                } else if same_pkg || imports_sym_pkg {
+                    if has_flag("reflect") || has_flag("cgo") || has_flag("go_generate") {
+                        Some("skipped Go file uses reflect/cgo/go:generate in reachable package")
+                    } else if has_ident(&sym_name) {
+                        Some("skipped Go file references symbol name in reachable package")
+                    } else {
+                        None
+                    }
+                } else if is_member && has_ident(&sym_name) {
+                    Some("skipped Go file mentions member name")
+                } else {
+                    None
+                }
+            } else if sf.language == "typescript" && parsed.manager == "npm" {
+                let same_repo = def_loc
+                    .as_ref()
+                    .is_some_and(|(r, _)| !r.is_empty() && r == sf_repo);
+                let pkg_match = !parsed.package_name.is_empty()
+                    && parsed.package_name != "."
+                    && sf.imports.iter().any(|imp| {
+                        imp == parsed.package_name
+                            || imp.starts_with(&format!("{}/", parsed.package_name))
+                    });
+                let rel_match = same_repo
+                    && def_loc.as_ref().is_some_and(|(_, rel)| {
+                        !rel.is_empty()
+                            && sf
+                                .imports
+                                .iter()
+                                .any(|imp| ts_import_matches_file(&sf.path, imp, rel))
+                    });
+                if has_flag("oversized_or_binary")
+                    || has_flag("parse_error")
+                    || has_flag("dynamic_import")
+                {
+                    Some("unparseable, oversized, or dynamic-import skipped TS file")
+                } else if pkg_match || rel_match {
+                    Some("skipped TS file imports symbol module")
+                } else if same_repo && has_ident(&sym_name) {
+                    Some("skipped TS file mentions symbol name")
+                } else {
+                    None
+                }
+            } else if has_ident(&sym_name) && def_loc.as_ref().is_some_and(|(r, _)| r == sf_repo) {
+                Some("skipped source file mentions symbol name")
+            } else {
+                None
+            };
+            if let Some(why) = reason_detail {
+                to_insert.push(Gap::new(
+                    "SKIPPED_FILE_MATCH",
+                    fnode,
+                    format!("{why}: {}", sf.path),
+                ));
+            }
+        }
+        for gap in to_insert {
+            if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
+                self.gaps.insert(gap);
+            }
+        }
+        Ok(())
     }
 
     pub fn checked(&mut self, facts: Vec<(String, Edge)>) -> Result<Vec<(String, Edge)>> {

@@ -105,6 +105,12 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
         Ok(Vec::new())
     }
+    fn skipped_files_for_batches(
+        &self,
+        _batch_ids: &[String],
+    ) -> Result<Vec<(String, crate::model::SkippedFileRecord)>> {
+        Ok(Vec::new())
+    }
     fn extra_gaps(&self) -> Vec<Gap> {
         Vec::new()
     }
@@ -340,7 +346,18 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
              PRIMARY KEY (batch, join_key)
          ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS sm_enclosing ON symbol_meta(batch, enclosing_type);
-         CREATE INDEX IF NOT EXISTS sm_method ON symbol_meta(batch, method_name);",
+         CREATE INDEX IF NOT EXISTS sm_method ON symbol_meta(batch, method_name);
+         CREATE TABLE IF NOT EXISTS skipped_files(
+             batch TEXT NOT NULL REFERENCES batches(id),
+             path TEXT NOT NULL,
+             language TEXT NOT NULL,
+             reason TEXT NOT NULL,
+             package_name TEXT NOT NULL,
+             imports TEXT NOT NULL,
+             identifiers TEXT NOT NULL,
+             flags TEXT NOT NULL,
+             PRIMARY KEY (batch, path)
+         ) WITHOUT ROWID;",
     )?;
     // Idempotent backfill for databases created before symbol_join_keys existed.
     let has_keys: Option<i64> = conn
@@ -498,6 +515,26 @@ impl Store for SQLiteStore {
                             m.enclosing_type,
                             m.method_name,
                             emb
+                        ])?;
+                    }
+                }
+                if !batch.skipped_files.is_empty() {
+                    let mut sf_stmt = tx.prepare_cached(
+                        "INSERT OR IGNORE INTO skipped_files(
+                             batch, path, language, reason, package_name,
+                             imports, identifiers, flags
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    )?;
+                    for sf in &batch.skipped_files {
+                        sf_stmt.execute(params![
+                            bid,
+                            sf.path,
+                            sf.language,
+                            sf.reason,
+                            sf.package_name,
+                            serde_json::to_string(&sf.imports)?,
+                            serde_json::to_string(&sf.identifiers)?,
+                            serde_json::to_string(&sf.flags)?,
                         ])?;
                     }
                 }
@@ -916,6 +953,54 @@ impl Store for SQLiteStore {
         })?;
         collect_symbol_meta_rows(rows)
     }
+
+    fn skipped_files_for_batches(
+        &self,
+        batch_ids: &[String],
+    ) -> Result<Vec<(String, crate::model::SkippedFileRecord)>> {
+        if batch_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        if !has_table(&conn, "skipped_files") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT batch, path, language, reason, package_name, imports, identifiers, flags
+             FROM skipped_files
+             WHERE batch IN (SELECT value FROM json_each(?1))
+             ORDER BY batch, path",
+        )?;
+        let rows = stmt.query_map([canonical(batch_ids)], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (batch, path, language, reason, package_name, imports_s, idents_s, flags_s) = row?;
+            out.push((
+                batch,
+                crate::model::SkippedFileRecord {
+                    path,
+                    language,
+                    reason,
+                    package_name,
+                    imports: serde_json::from_str(&imports_s)?,
+                    identifiers: serde_json::from_str(&idents_s)?,
+                    flags: serde_json::from_str(&flags_s)?,
+                },
+            ));
+        }
+        Ok(out)
+    }
 }
 
 type RawMetaRow = (
@@ -1232,6 +1317,19 @@ impl Store for ArtifactStore {
                 if !m.embedded_types.is_empty() {
                     out.push((bid.clone(), m));
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    fn skipped_files_for_batches(
+        &self,
+        batch_ids: &[String],
+    ) -> Result<Vec<(String, crate::model::SkippedFileRecord)>> {
+        let mut out = Vec::new();
+        for bid in batch_ids {
+            for sf in self.read_batch(bid)?.skipped_files {
+                out.push((bid.clone(), sf));
             }
         }
         Ok(out)

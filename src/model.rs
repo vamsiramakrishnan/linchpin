@@ -260,12 +260,29 @@ pub struct SymbolMeta {
     pub embedded_types: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedFileRecord {
+    pub path: String,
+    pub language: String,
+    pub reason: String,
+    #[serde(default)]
+    pub package_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identifiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Batch {
     pub edges: Vec<Edge>,
     pub gaps: Vec<Gap>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbol_meta: Vec<SymbolMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_files: Vec<SkippedFileRecord>,
 }
 
 /// Read `LINCHPIN_<suffix>`, falling back to legacy `DEPWALK_<suffix>` when unset.

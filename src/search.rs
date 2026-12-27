@@ -313,6 +313,7 @@ pub fn resolve_refs(
             }
         }
         work.missing_impl_gaps(symbol, &related_seen)?;
+        work.skipped_file_gaps(symbol)?;
     }
     rows_out.sort_by(|a, b| {
         let la = &a.2;

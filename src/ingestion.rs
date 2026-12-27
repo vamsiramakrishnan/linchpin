@@ -3,11 +3,13 @@
 use crate::model::{
     canonical, digest, file_id, parent_or_dot, part, repo_id, safe_join, service_id, sha256_hex,
     validate_edge_signature, validate_sha, Batch, Edge, Gap, LinchpinError, Result,
+    SkippedFileRecord,
 };
 use crate::runtime::read_runtime;
 use crate::scip::read_scip_bytes_with_docs;
 use crate::store::Store;
 use crate::supply::{read_supply, require_purl};
+use crate::syntax::summarize_skipped_file;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -283,10 +285,175 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
         ));
     }
     row["files"] = Value::Object(files);
+    if let Some(sources_rel) = raw.get("sources").and_then(Value::as_str) {
+        let src_dir = safe_join(root, sources_rel)?;
+        if indexer == "scip-go" {
+            if let Some(go_mod) = read_go_module_path(&src_dir) {
+                row["go_module"] = json!(go_mod);
+            }
+        }
+        let skipped = collect_skipped_files(&src_dir, indexer, &doc_set)?;
+        if !skipped.is_empty() {
+            let summary: Vec<Value> = skipped
+                .iter()
+                .map(|sf| {
+                    json!({
+                        "path": sf.path,
+                        "language": sf.language,
+                        "reason": sf.reason,
+                    })
+                })
+                .collect();
+            row["skipped_files"] = json!(summary);
+            batch.skipped_files = skipped;
+        }
+    }
     attach_build_identities(&row, &mut batch)?;
     row["status"] = json!("indexed");
     freeze_target(&mut row, &mut batch)?;
     Ok((row, batch))
+}
+
+const MAX_SKIPPED_BYTES: u64 = 2 * 1024 * 1024;
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "vendor",
+    "testdata",
+    "dist",
+    "build",
+    "target",
+];
+
+fn read_go_module_path(src_dir: &Path) -> Option<String> {
+    let gomod = safe_join(src_dir, "go.mod").ok()?;
+    let text = fs::read_to_string(gomod).ok()?;
+    for line in text.lines() {
+        let trimmed = line.split("//").next().unwrap_or("").trim();
+        if let Some(rest) = trimmed.strip_prefix("module ") {
+            let mod_path = rest.trim().trim_matches('"');
+            if !mod_path.is_empty() {
+                return Some(mod_path.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn target_matches_source(indexer: &str, file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    match indexer {
+        "scip-go" => lower.ends_with(".go"),
+        "scip-typescript" => {
+            !lower.ends_with(".d.ts")
+                && [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext))
+        }
+        "scip-python" => lower.ends_with(".py"),
+        "rust-analyzer" => lower.ends_with(".rs"),
+        _ => false,
+    }
+}
+
+fn collect_skipped_files(
+    src_dir: &Path,
+    indexer: &str,
+    doc_set: &BTreeSet<String>,
+) -> Result<Vec<SkippedFileRecord>> {
+    if !matches!(
+        indexer,
+        "scip-go" | "scip-typescript" | "scip-python" | "rust-analyzer"
+    ) {
+        return Ok(Vec::new());
+    }
+    let mut stack = vec![String::new()];
+    let mut out = Vec::new();
+    while let Some(rel_dir) = stack.pop() {
+        let abs_dir = if rel_dir.is_empty() {
+            src_dir.to_path_buf()
+        } else {
+            let candidate = safe_join(src_dir, &rel_dir)?;
+            if indexer == "scip-go" && candidate.join("go.mod").is_file() {
+                continue;
+            }
+            candidate
+        };
+        let Ok(rd) = fs::read_dir(&abs_dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            let rel = if rel_dir.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            if ft.is_dir() {
+                if !SKIP_DIRS.contains(&name) {
+                    stack.push(rel);
+                }
+                continue;
+            }
+            if !ft.is_file() || !target_matches_source(indexer, name) || doc_set.contains(&rel) {
+                continue;
+            }
+            let full = safe_join(src_dir, &rel)?;
+            let meta = fs::metadata(&full)?;
+            if meta.len() > MAX_SKIPPED_BYTES {
+                out.push(SkippedFileRecord {
+                    path: rel,
+                    language: if indexer == "scip-go" {
+                        "go"
+                    } else if indexer == "scip-typescript" {
+                        "typescript"
+                    } else if indexer == "scip-python" {
+                        "python"
+                    } else {
+                        "rust"
+                    }
+                    .to_string(),
+                    reason: "unindexed_source".to_string(),
+                    package_name: String::new(),
+                    imports: Vec::new(),
+                    identifiers: Vec::new(),
+                    flags: vec!["oversized_or_binary".to_string()],
+                });
+                continue;
+            }
+            let bytes = fs::read(&full)?;
+            match String::from_utf8(bytes) {
+                Ok(text) => out.push(summarize_skipped_file(&rel, &text)),
+                Err(_) => out.push(SkippedFileRecord {
+                    path: rel,
+                    language: if indexer == "scip-go" {
+                        "go"
+                    } else {
+                        "unknown"
+                    }
+                    .to_string(),
+                    reason: "unindexed_source".to_string(),
+                    package_name: String::new(),
+                    imports: Vec::new(),
+                    identifiers: Vec::new(),
+                    flags: vec!["oversized_or_binary".to_string()],
+                }),
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
 }
 
 fn build_aux(layer: &str, cfg: &Value, root: &Path) -> Result<(Value, Batch)> {

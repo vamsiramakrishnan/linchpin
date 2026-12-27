@@ -708,3 +708,286 @@ pub fn generate_ast_mutants(
     }
     raw
 }
+
+fn go_build_tag_reason(rel_path: &str, source: &str) -> &'static str {
+    for line in source.lines() {
+        let t = line.trim_start();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with("//go:build") || t.starts_with("// +build") {
+            return "build_tag";
+        }
+        if !t.starts_with("//") && !t.starts_with("/*") {
+            break;
+        }
+    }
+    let stem = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .strip_suffix(".go")
+        .unwrap_or(rel_path);
+    const SUFFIXES: &[&str] = &[
+        "_windows",
+        "_windows_test",
+        "_darwin",
+        "_darwin_test",
+        "_linux_386",
+        "_linux_arm",
+        "_linux_arm64",
+        "_aix",
+        "_aix_test",
+        "_js",
+        "_js_test",
+        "_plan9",
+        "_plan9_test",
+        "_solaris",
+        "_solaris_test",
+        "_openbsd",
+        "_openbsd_test",
+        "_freebsd",
+        "_netbsd",
+        "_dragonfly",
+        "_amd64",
+        "_arm64",
+        "_386",
+        "_other",
+        "_dedupelabels",
+        "_dedupelabels_test",
+        "_slicelabels",
+        "_slicelabels_test",
+    ];
+    if SUFFIXES.iter().any(|s| stem.ends_with(s)) {
+        "build_tag"
+    } else {
+        "unindexed_source"
+    }
+}
+
+fn unquote_str_lit(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('\'') && t.ends_with('\''))
+            || (t.starts_with('`') && t.ends_with('`')))
+    {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn collect_ascii_words(source: &str, out: &mut BTreeSet<String>) {
+    let mut cur = String::new();
+    for c in source.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            if cur.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_' || ch == '$') {
+                out.insert(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if cur.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_' || ch == '$') {
+        out.insert(cur);
+    }
+}
+
+fn walk_go_skipped(
+    node: Node<'_>,
+    src: &str,
+    pkg_name: &mut String,
+    imports: &mut BTreeSet<String>,
+    idents: &mut BTreeSet<String>,
+    flags: &mut BTreeSet<String>,
+) {
+    match node.kind() {
+        "package_clause" if pkg_name.is_empty() => {
+            if let Some(id) = node.named_child(0) {
+                *pkg_name = text_of(id, src).trim().to_string();
+            }
+        }
+        "import_spec" => {
+            if let Some(path) = node.child_by_field_name("path") {
+                let imp = unquote_str_lit(text_of(path, src));
+                if !imp.is_empty() {
+                    if imp == "reflect" {
+                        flags.insert("reflect".to_string());
+                    } else if imp == "C" {
+                        flags.insert("cgo".to_string());
+                    }
+                    imports.insert(imp);
+                }
+            }
+            return;
+        }
+        "comment" => {
+            if text_of(node, src).trim_start().starts_with("//go:generate") {
+                flags.insert("go_generate".to_string());
+            }
+            return;
+        }
+        "identifier" | "field_identifier" | "type_identifier" | "package_identifier" => {
+            let tok = text_of(node, src).trim();
+            if !tok.is_empty() {
+                idents.insert(tok.to_string());
+            }
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_go_skipped(child, src, pkg_name, imports, idents, flags);
+    }
+}
+
+fn walk_ts_skipped(
+    node: Node<'_>,
+    src: &str,
+    imports: &mut BTreeSet<String>,
+    idents: &mut BTreeSet<String>,
+    flags: &mut BTreeSet<String>,
+) {
+    match node.kind() {
+        "import_statement" | "export_statement" => {
+            if let Some(s) = node.child_by_field_name("source") {
+                let imp = unquote_str_lit(text_of(s, src));
+                if !imp.is_empty() {
+                    imports.insert(imp);
+                }
+            }
+        }
+        "call_expression" => {
+            if let Some(func) = node.child_by_field_name("function") {
+                let fn_txt = text_of(func, src).trim();
+                if fn_txt == "require" || func.kind() == "import" {
+                    if let Some(args) = node.child_by_field_name("arguments") {
+                        let mut ac = args.walk();
+                        let first = args.named_children(&mut ac).next();
+                        match first {
+                            Some(arg) if matches!(arg.kind(), "string" | "template_string") => {
+                                let raw = text_of(arg, src);
+                                if raw.contains("${") {
+                                    flags.insert("dynamic_import".to_string());
+                                } else {
+                                    let imp = unquote_str_lit(raw);
+                                    if !imp.is_empty() {
+                                        imports.insert(imp);
+                                    }
+                                }
+                            }
+                            _ => {
+                                flags.insert("dynamic_import".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "identifier"
+        | "property_identifier"
+        | "type_identifier"
+        | "shorthand_property_identifier"
+        | "shorthand_property_identifier_pattern" => {
+            let tok = text_of(node, src).trim();
+            if !tok.is_empty() {
+                idents.insert(tok.to_string());
+            }
+        }
+        "comment" => return,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_ts_skipped(child, src, imports, idents, flags);
+    }
+}
+
+fn walk_generic_idents(node: Node<'_>, src: &str, idents: &mut BTreeSet<String>) {
+    if is_comment_or_string(node.kind()) {
+        return;
+    }
+    if node.kind().contains("identifier") {
+        let tok = text_of(node, src).trim();
+        if !tok.is_empty() {
+            idents.insert(tok.to_string());
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_generic_idents(child, src, idents);
+    }
+}
+
+/// Summarize an unindexed source file using Tree-sitter so query clearance can decide
+/// whether it can refer to a queried symbol without missing `build_tag` or default imports.
+pub fn summarize_skipped_file(rel_path: &str, source: &str) -> crate::model::SkippedFileRecord {
+    let lang = detect_lang(rel_path);
+    let language = match lang {
+        Some(Lang::Go) => "go",
+        Some(Lang::Ts) | Some(Lang::Tsx) => "typescript",
+        Some(Lang::Python) => "python",
+        Some(Lang::Rust) => "rust",
+        None => "unknown",
+    }
+    .to_string();
+    let reason = if matches!(lang, Some(Lang::Go)) {
+        go_build_tag_reason(rel_path, source)
+    } else {
+        "unindexed_source"
+    }
+    .to_string();
+    let mut pkg_name = String::new();
+    let mut imports = BTreeSet::new();
+    let mut idents = BTreeSet::new();
+    let mut flags = BTreeSet::new();
+
+    if let Some(l) = lang {
+        if let Some(tree) = parse(l, source) {
+            let root = tree.root_node();
+            if root.has_error() {
+                flags.insert("parse_error".to_string());
+                collect_ascii_words(source, &mut idents);
+            }
+            match l {
+                Lang::Go => walk_go_skipped(
+                    root,
+                    source,
+                    &mut pkg_name,
+                    &mut imports,
+                    &mut idents,
+                    &mut flags,
+                ),
+                Lang::Ts | Lang::Tsx => {
+                    walk_ts_skipped(root, source, &mut imports, &mut idents, &mut flags);
+                }
+                Lang::Python | Lang::Rust => walk_generic_idents(root, source, &mut idents),
+            }
+        } else {
+            flags.insert("parse_error".to_string());
+            collect_ascii_words(source, &mut idents);
+        }
+    } else {
+        collect_ascii_words(source, &mut idents);
+    }
+    if matches!(lang, Some(Lang::Go))
+        && source
+            .lines()
+            .any(|l| l.trim_start().starts_with("//go:generate"))
+    {
+        flags.insert("go_generate".to_string());
+    }
+
+    crate::model::SkippedFileRecord {
+        path: rel_path.to_string(),
+        language,
+        reason,
+        package_name: pkg_name,
+        imports: imports.into_iter().collect(),
+        identifiers: idents.into_iter().collect(),
+        flags: flags.into_iter().collect(),
+    }
+}

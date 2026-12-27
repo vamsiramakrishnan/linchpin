@@ -304,7 +304,8 @@ def build_manifest(
         for dirpath, dirnames, filenames in os.walk(repo_dir):
             dirnames[:] = [d for d in dirnames if d not in skip_dirs]
             for fn in filenames:
-                if pathlib.Path(fn).suffix.lower() not in exts:
+                is_go_mod = target == "go" and fn == "go.mod"
+                if not is_go_mod and pathlib.Path(fn).suffix.lower() not in exts:
                     continue
                 full = pathlib.Path(dirpath) / fn
                 rel = str(full.relative_to(repo_dir)).replace("\\", "/")
