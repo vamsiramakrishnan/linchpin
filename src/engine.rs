@@ -256,7 +256,11 @@ fn gap_allowed(
         && detail_tokens_allowed(&detail_dec, scope, denied_nodes)
 }
 
-fn edge_allowed(edge: &Edge, scope: &AuthorizedScope, denied_nodes: &BTreeSet<String>) -> bool {
+pub(crate) fn edge_allowed(
+    edge: &Edge,
+    scope: &AuthorizedScope,
+    denied_nodes: &BTreeSet<String>,
+) -> bool {
     node_allowed(&edge.src, scope, denied_nodes) && node_allowed(&edge.dst, scope, denied_nodes)
 }
 
@@ -741,6 +745,73 @@ fn go_sigs_compatible(
     true
 }
 
+fn split_type_and_member_tail(sym: &str) -> Option<(String, String)> {
+    let parsed = parse_scip_symbol(sym)?;
+    let desc = parsed.descriptor;
+    let mut in_bt = false;
+    let mut last_hash = None;
+    let mut chars = desc.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        if in_bt {
+            if c == '`' {
+                if chars.peek().is_some_and(|(_, next)| *next == '`') {
+                    chars.next();
+                } else {
+                    in_bt = false;
+                }
+            }
+        } else if c == '`' {
+            in_bt = true;
+        } else if c == '#' {
+            last_hash = Some(idx);
+        }
+    }
+    let hash_idx = last_hash?;
+    let tail = &desc[hash_idx + 1..];
+    if tail.is_empty() {
+        return None;
+    }
+    let enc_type_sym = format!(
+        "scip:{} {} {} {} {}#",
+        parsed.scheme,
+        parsed.manager,
+        parsed.package_name,
+        parsed.version,
+        &desc[..hash_idx]
+    );
+    Some((enc_type_sym, tail.to_string()))
+}
+
+fn matches_ts_obj_lit_key(sym: &str, prop_name: &str) -> bool {
+    let Some(parsed) = parse_scip_symbol(sym) else {
+        return false;
+    };
+    if parsed.scheme != "scip-typescript" || !parsed.descriptor.ends_with(':') {
+        return false;
+    }
+    let Some(stripped) = sym.strip_suffix(':') else {
+        return false;
+    };
+    let tail = crate::model::scip_descriptor_tail(stripped);
+    let Some(seg) = tail.rsplit(['#', '.', ')']).next() else {
+        return false;
+    };
+    let clean = seg.trim_matches('`');
+    clean
+        .strip_prefix(prop_name)
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_ts_same_file_overload(sym: &str, exact: &[(String, Edge)]) -> bool {
+    if exact.len() < 2 || !parse_scip_symbol(sym).is_some_and(|p| p.scheme == "scip-typescript") {
+        return false;
+    }
+    let (first_bid, first_file) = (&exact[0].0, &exact[0].1.dst);
+    exact
+        .iter()
+        .all(|(b, e)| b == first_bid && &e.dst == first_file)
+}
+
 fn collect_promoted_methods(
     root: &str,
     direct: &BTreeMap<String, BTreeMap<String, (String, String)>>,
@@ -1016,6 +1087,10 @@ impl<'a> Investigation<'a> {
                         self.definitions.insert(sym, Some(exact[0].clone()));
                         continue;
                     }
+                }
+                if is_ts_same_file_overload(&sym, &exact) {
+                    self.definitions.insert(sym, Some(exact[0].clone()));
+                    continue;
                 }
             }
             let code = if count == 0 {
@@ -1475,16 +1550,29 @@ impl<'a> Investigation<'a> {
         if exact.len() == 1 {
             return Ok(exact.into_iter().next());
         }
+        if is_ts_same_file_overload(sym, &exact) {
+            return Ok(Some(exact[0].clone()));
+        }
         Ok(None)
     }
 
     /// Return `(implementers, implemented_interfaces)` reachable transitively from `sym`
     /// via validated, scope-filtered `implements` edges (matched by versionless join key).
+    /// For non-type symbols, sibling implementations are included ONLY across `is_reference: true`
+    /// edges (`scip-typescript` convention), preserving `scip-go`'s `is_reference: false` isolation.
     pub fn related_implements(&mut self, sym: &str) -> Result<(Vec<String>, Vec<String>)> {
         let root_key = symbol_join_key(sym);
-        let bfs = |work: &mut Self, reverse: bool| -> Result<Vec<String>> {
-            let mut visited_keys = BTreeSet::from([root_key.clone()]);
-            let mut frontier = vec![sym.to_string()];
+        let bfs = |work: &mut Self,
+                   seeds: Vec<String>,
+                   reverse: bool,
+                   require_is_ref: bool,
+                   skip_keys: &BTreeSet<String>|
+         -> Result<Vec<String>> {
+            let mut visited_keys = skip_keys.clone();
+            for s in &seeds {
+                visited_keys.insert(symbol_join_key(s));
+            }
+            let mut frontier = seeds;
             let mut out = BTreeMap::new();
             const MAX_HOPS: usize = 8;
             for _ in 0..MAX_HOPS {
@@ -1495,6 +1583,11 @@ impl<'a> Investigation<'a> {
                 let valid = work.checked(raw)?;
                 let mut next = Vec::new();
                 for (_, e) in valid {
+                    if require_is_ref
+                        && e.proof.get("is_reference").and_then(Value::as_bool) != Some(true)
+                    {
+                        continue;
+                    }
                     let cand = if reverse { e.src } else { e.dst };
                     let key = symbol_join_key(&cand);
                     if visited_keys.insert(key.clone()) {
@@ -1506,9 +1599,115 @@ impl<'a> Investigation<'a> {
             }
             Ok(out.into_values().collect())
         };
-        let implementers = bfs(self, true)?;
-        let interfaces = bfs(self, false)?;
-        Ok((implementers, interfaces))
+        let empty_skip = BTreeSet::new();
+        let root_skip = BTreeSet::from([root_key.clone()]);
+        let mut impl_map: BTreeMap<String, String> =
+            bfs(self, vec![sym.to_string()], true, false, &empty_skip)?
+                .into_iter()
+                .map(|s| (symbol_join_key(&s), s))
+                .collect();
+        let mut iface_map: BTreeMap<String, String> =
+            bfs(self, vec![sym.to_string()], false, false, &empty_skip)?
+                .into_iter()
+                .map(|s| (symbol_join_key(&s), s))
+                .collect();
+
+        let parsed = parse_scip_symbol(sym);
+        let is_type =
+            parsed.as_ref().is_some_and(|p| p.descriptor.ends_with('#')) || sym.ends_with('#');
+        if !is_type {
+            let is_ref_roots = bfs(self, vec![sym.to_string()], false, true, &empty_skip)?;
+            if !is_ref_roots.is_empty() {
+                for sib in bfs(self, is_ref_roots, true, true, &root_skip)? {
+                    let sk = symbol_join_key(&sib);
+                    if sk != root_key && !iface_map.contains_key(&sk) {
+                        impl_map.entry(sk).or_insert(sib);
+                    }
+                }
+            }
+            if parsed
+                .as_ref()
+                .is_some_and(|p| p.scheme == "scip-typescript")
+            {
+                if let Some((enc_type_sym, member_tail)) = split_type_and_member_tail(sym) {
+                    if member_tail.ends_with('.')
+                        && !member_tail.ends_with(')')
+                        && !member_tail.contains(':')
+                    {
+                        let enc_jk = symbol_join_key(&enc_type_sym);
+                        let enc_skip = BTreeSet::from([enc_jk.clone()]);
+                        let super_types =
+                            bfs(self, vec![enc_type_sym.clone()], false, true, &empty_skip)?;
+                        let mut sub_map: BTreeMap<String, String> =
+                            bfs(self, vec![enc_type_sym], true, true, &enc_skip)?
+                                .into_iter()
+                                .map(|s| (symbol_join_key(&s), s))
+                                .collect();
+                        if !super_types.is_empty() {
+                            for st in bfs(self, super_types.clone(), true, true, &enc_skip)? {
+                                let k = symbol_join_key(&st);
+                                if k != enc_jk {
+                                    sub_map.entry(k).or_insert(st);
+                                }
+                            }
+                        }
+                        let mut role_by_cand: BTreeMap<String, bool> = BTreeMap::new();
+                        for rt in super_types {
+                            let rk = symbol_join_key(&rt);
+                            if rk != enc_jk {
+                                role_by_cand.insert(format!("{rt}{member_tail}"), true);
+                            }
+                        }
+                        for rt in sub_map.into_values() {
+                            let rk = symbol_join_key(&rt);
+                            if rk != enc_jk {
+                                role_by_cand
+                                    .entry(format!("{rt}{member_tail}"))
+                                    .or_insert(false);
+                            }
+                        }
+                        if !role_by_cand.is_empty() {
+                            let cand_syms: Vec<String> = role_by_cand.keys().cloned().collect();
+                            let cap = cand_syms.len().saturating_mul(4).max(64);
+                            let found = self.store.lookup(
+                                &self.scip_batches,
+                                &cand_syms,
+                                false,
+                                Some(&["defined_in"]),
+                                cap,
+                            )?;
+                            for (_, e) in found {
+                                if !edge_allowed(&e, self.scope, &self.denied_nodes) {
+                                    continue;
+                                }
+                                let mk = symbol_join_key(&e.src);
+                                if mk == root_key {
+                                    continue;
+                                }
+                                let is_super = role_by_cand
+                                    .get(&e.src)
+                                    .copied()
+                                    .or_else(|| {
+                                        role_by_cand.iter().find_map(|(c, v)| {
+                                            (symbol_join_key(c) == mk).then_some(*v)
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                if is_super {
+                                    iface_map.entry(mk).or_insert(e.src);
+                                } else if !iface_map.contains_key(&mk) {
+                                    impl_map.entry(mk).or_insert(e.src);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok((
+            impl_map.into_values().collect(),
+            iface_map.into_values().collect(),
+        ))
     }
 
     fn ensure_embed_caches(&mut self) -> Result<()> {
@@ -2148,6 +2347,167 @@ impl<'a> Investigation<'a> {
         for gap in to_insert {
             if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
                 self.gaps.insert(gap);
+            }
+        }
+        Ok(())
+    }
+
+    fn ref_files_for_symbol(
+        &self,
+        sym: &str,
+        max_refs: usize,
+        max_files: usize,
+    ) -> Result<Vec<String>> {
+        let cand = self.store.candidate_ref_batches(&self.scip_batches, sym)?;
+        if cand.is_empty() {
+            return Ok(Vec::new());
+        }
+        let want_key = symbol_join_key(sym);
+        let raw = self.store.lookup(
+            &cand,
+            &[sym.to_string()],
+            true,
+            Some(&["references"]),
+            max_refs,
+        )?;
+        let mut files = BTreeSet::new();
+        for (_, e) in raw {
+            if symbol_join_key(&e.dst) != want_key
+                || !edge_allowed(&e, self.scope, &self.denied_nodes)
+                || !node_allowed(&e.src, self.scope, &self.denied_nodes)
+            {
+                continue;
+            }
+            files.insert(e.src);
+            if files.len() >= max_files {
+                break;
+            }
+        }
+        Ok(files.into_iter().collect())
+    }
+
+    /// Detect TypeScript anonymous structural symbols (Rule 4A) and 1-hop/2-hop unlinked
+    /// object-literal property definitions (Rule 4B) that `scip-typescript` does not link
+    /// to class/interface properties. Strictly B5-scoped to `self.scip_batches` and allowed nodes.
+    pub fn ts_structural_gaps(&mut self, sym: &str) -> Result<()> {
+        let Some(parsed) = parse_scip_symbol(sym) else {
+            return Ok(());
+        };
+        if parsed.scheme != "scip-typescript" || self.scip_batches.is_empty() {
+            return Ok(());
+        }
+        // Rule 4A: direct query on an anonymous object-literal key or typeLiteral member.
+        if parsed.descriptor.ends_with(':') || parsed.descriptor.contains("typeLiteral") {
+            let gap = Gap::new(
+                "ANONYMOUS_STRUCTURAL_SYMBOL",
+                sym,
+                "anonymous TypeScript object/type literal symbol cannot be proven structurally complete",
+            );
+            if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
+                self.gaps.insert(gap);
+            }
+            return Ok(());
+        }
+        // Rule 4B: TS property (ends with `.` and not `().`).
+        if !parsed.descriptor.ends_with('.') || parsed.descriptor.ends_with("().") {
+            return Ok(());
+        }
+        let Some((enc_type_sym, member_tail)) = split_type_and_member_tail(sym) else {
+            return Ok(());
+        };
+        let prop_name = member_tail.trim_end_matches('.').trim_matches('`');
+        if prop_name.is_empty() || prop_name == "<constructor>" || member_tail.contains(':') {
+            return Ok(());
+        }
+        let enc_jk = symbol_join_key(&enc_type_sym);
+        let mut hop1_files: BTreeSet<String> = BTreeSet::new();
+        if let Some((_, def_edge)) = self.lookup_def_owner(&enc_type_sym)? {
+            if edge_allowed(&def_edge, self.scope, &self.denied_nodes)
+                && node_allowed(&def_edge.dst, self.scope, &self.denied_nodes)
+            {
+                hop1_files.insert(def_edge.dst);
+            }
+        }
+        let enc_refs = self.ref_files_for_symbol(&enc_type_sym, 50_000, 256)?;
+        for fnode in enc_refs {
+            if hop1_files.len() >= 256 {
+                break;
+            }
+            hop1_files.insert(fnode);
+        }
+        if hop1_files.is_empty() {
+            return Ok(());
+        }
+        let hop1_vec: Vec<String> = hop1_files.iter().take(256).cloned().collect();
+        let hop1_meta = self
+            .store
+            .symbol_meta_by_files(&self.scip_batches, &hop1_vec)?;
+        let mut hop2_types: BTreeSet<String> = BTreeSet::new();
+        for (_, m) in &hop1_meta {
+            if !node_allowed(&m.symbol, self.scope, &self.denied_nodes)
+                || !node_allowed(&m.def_file, self.scope, &self.denied_nodes)
+            {
+                continue;
+            }
+            if matches_ts_obj_lit_key(&m.symbol, prop_name) {
+                let gap = Gap::new(
+                    "UNLINKED_OBJECT_LITERAL",
+                    sym,
+                    format!(
+                        "possible unlinked object-literal property `{prop_name}` in referencing file"
+                    ),
+                );
+                if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
+                    self.gaps.insert(gap);
+                }
+                return Ok(());
+            }
+            if m.symbol.ends_with('#') && m.join_key != enc_jk && hop2_types.len() < 32 {
+                hop2_types.insert(m.symbol.clone());
+            }
+        }
+        if hop2_types.is_empty() {
+            return Ok(());
+        }
+        let mut hop2_files: BTreeSet<String> = BTreeSet::new();
+        for ht in hop2_types {
+            if hop2_files.len() >= 64 {
+                break;
+            }
+            for fnode in self.ref_files_for_symbol(&ht, 2_000, 64)? {
+                if hop2_files.len() >= 64 {
+                    break;
+                }
+                if !hop1_files.contains(&fnode) {
+                    hop2_files.insert(fnode);
+                }
+            }
+        }
+        if hop2_files.is_empty() {
+            return Ok(());
+        }
+        let hop2_vec: Vec<String> = hop2_files.into_iter().collect();
+        let hop2_meta = self
+            .store
+            .symbol_meta_by_files(&self.scip_batches, &hop2_vec)?;
+        for (_, m) in hop2_meta {
+            if !node_allowed(&m.symbol, self.scope, &self.denied_nodes)
+                || !node_allowed(&m.def_file, self.scope, &self.denied_nodes)
+            {
+                continue;
+            }
+            if matches_ts_obj_lit_key(&m.symbol, prop_name) {
+                let gap = Gap::new(
+                    "UNLINKED_OBJECT_LITERAL",
+                    sym,
+                    format!(
+                        "possible unlinked object-literal property `{prop_name}` in 2-hop referencing file"
+                    ),
+                );
+                if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
+                    self.gaps.insert(gap);
+                }
+                return Ok(());
             }
         }
         Ok(())

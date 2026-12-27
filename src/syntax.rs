@@ -1234,22 +1234,103 @@ fn find_enclosing_decl<'a>(root: Node<'a>, line_0: usize, lang: Lang) -> Option<
     best
 }
 
-/// Parse `source` once with Tree-sitter, returning the whole-file directive-preserving AST hash
-/// plus per-line declaration AST hashes and normalized access modifiers.
-pub fn file_and_decl_ast_meta(
-    rel_path: &str,
-    source: &str,
-    def_lines_0: &[i32],
-) -> (Option<String>, BTreeMap<i32, DeclAstMeta>) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TsInterfaceExtends {
+    pub iface_line: i32,
+    pub iface_col_u8: i32,
+    pub iface_col_u16: i32,
+    pub bases: Vec<(i32, i32, i32)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FileAstMeta {
+    pub file_hash: Option<String>,
+    pub decls: BTreeMap<i32, DeclAstMeta>,
+    pub ts_extends: Vec<TsInterfaceExtends>,
+}
+
+fn utf8_byte_col_to_utf16(line: &str, byte_col: usize) -> i32 {
+    let clamped = byte_col.min(line.len());
+    let mut end = clamped;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].encode_utf16().count() as i32
+}
+
+fn pos_u8_u16(node: Node<'_>, line_starts: &[usize], src: &str) -> (i32, i32, i32) {
+    let p = node.start_position();
+    let row = p.row;
+    let byte_col = p.column;
+    let line_start = line_starts.get(row).copied().unwrap_or(0);
+    let line_end = src[line_start..]
+        .find('\n')
+        .map_or(src.len(), |off| line_start + off);
+    let line_str = &src[line_start..line_end];
+    let col_u16 = utf8_byte_col_to_utf16(line_str, byte_col);
+    (row as i32, byte_col as i32, col_u16)
+}
+
+fn unwrap_ts_extends_type_ident<'a>(node: Node<'a>) -> Option<Node<'a>> {
+    match node.kind() {
+        "type_identifier" => Some(node),
+        "generic_type" | "nested_type_identifier" => node
+            .child_by_field_name("name")
+            .and_then(unwrap_ts_extends_type_ident),
+        _ => None,
+    }
+}
+
+fn collect_ts_interface_extends(
+    node: Node<'_>,
+    line_starts: &[usize],
+    src: &str,
+    out: &mut Vec<TsInterfaceExtends>,
+) {
+    if node.kind() == "interface_declaration" {
+        if let Some(name_node) = node.child_by_field_name("name") {
+            let mut bases = Vec::new();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "extends_type_clause" {
+                    let mut ec = child.walk();
+                    for ty in child.children_by_field_name("type", &mut ec) {
+                        if let Some(ident) = unwrap_ts_extends_type_ident(ty) {
+                            bases.push(pos_u8_u16(ident, line_starts, src));
+                        }
+                    }
+                }
+            }
+            if !bases.is_empty() {
+                let (iface_line, iface_col_u8, iface_col_u16) =
+                    pos_u8_u16(name_node, line_starts, src);
+                out.push(TsInterfaceExtends {
+                    iface_line,
+                    iface_col_u8,
+                    iface_col_u16,
+                    bases,
+                });
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_ts_interface_extends(child, line_starts, src, out);
+    }
+}
+
+/// Parse `source` once with Tree-sitter, returning the whole-file directive-preserving AST hash,
+/// per-line declaration AST hashes/access modifiers, and TypeScript `interface extends` clauses.
+pub fn file_and_decl_ast_meta(rel_path: &str, source: &str, def_lines_0: &[i32]) -> FileAstMeta {
     let Some(lang) = detect_lang(rel_path) else {
-        return (None, BTreeMap::new());
+        return FileAstMeta::default();
     };
     let Some(tree) = parse(lang, source) else {
-        return (None, BTreeMap::new());
+        return FileAstMeta::default();
     };
     let root = tree.root_node();
     if root.has_error() {
-        return (None, BTreeMap::new());
+        return FileAstMeta::default();
     }
     let file_hash = Some(hash_node_sha256(root, source));
     let mut decls = BTreeMap::new();
@@ -1281,5 +1362,19 @@ pub fn file_and_decl_ast_meta(
             },
         );
     }
-    (file_hash, decls)
+    let mut ts_extends = Vec::new();
+    if matches!(lang, Lang::Ts | Lang::Tsx) {
+        let mut line_starts = vec![0usize];
+        for (idx, b) in source.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        collect_ts_interface_extends(root, &line_starts, source, &mut ts_extends);
+    }
+    FileAstMeta {
+        file_hash,
+        decls,
+        ts_extends,
+    }
 }

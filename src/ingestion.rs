@@ -261,6 +261,64 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
             .enumerate()
             .map(|(i, m)| (m.join_key.clone(), i))
             .collect();
+        let tool_version = batch
+            .edges
+            .iter()
+            .find_map(|e| {
+                e.proof
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+            .unwrap_or_default();
+        type TypeOcc = (i32, i32, i32, i64, String);
+        let mut ts_type_defs: BTreeMap<String, Vec<TypeOcc>> = BTreeMap::new();
+        let mut ts_type_refs: BTreeMap<String, Vec<TypeOcc>> = BTreeMap::new();
+        let mut seen_impl_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+        if indexer == "scip-typescript" {
+            for e in &batch.edges {
+                if e.kind == "implements" {
+                    seen_impl_pairs.insert((
+                        crate::model::symbol_join_key(&e.src),
+                        crate::model::symbol_join_key(&e.dst),
+                    ));
+                    continue;
+                }
+                let (is_def, sym) = if e.kind == "defined_in" && e.src.ends_with('#') {
+                    (true, &e.src)
+                } else if e.kind == "references" && e.dst.ends_with('#') {
+                    (false, &e.dst)
+                } else {
+                    continue;
+                };
+                let (Some(rel_p), Some(arr)) = (
+                    e.proof.get("path").and_then(Value::as_str),
+                    e.proof.get("range").and_then(Value::as_array),
+                ) else {
+                    continue;
+                };
+                if arr.len() != 4 {
+                    continue;
+                }
+                let (Some(l0), Some(c0), Some(c1)) =
+                    (arr[0].as_i64(), arr[1].as_i64(), arr[3].as_i64())
+                else {
+                    continue;
+                };
+                let enc = e
+                    .proof
+                    .get("position_encoding")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(2);
+                let occ = (l0 as i32, c0 as i32, c1 as i32, enc, sym.clone());
+                if is_def {
+                    ts_type_defs.entry(rel_p.to_string()).or_default().push(occ);
+                } else {
+                    ts_type_refs.entry(rel_p.to_string()).or_default().push(occ);
+                }
+            }
+        }
+        let mut extra_impl_edges: Vec<Edge> = Vec::new();
         let mut file_ast_hashes = Map::new();
         for doc in &docs {
             let f = safe_join(&src_dir, doc)?;
@@ -288,14 +346,14 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
             if let Ok(src_text) = std::str::from_utf8(&bytes) {
                 let pairs = def_lines_by_file.get(doc).map(Vec::as_slice).unwrap_or(&[]);
                 let lines: Vec<i32> = pairs.iter().map(|(_, ln)| *ln).collect();
-                let (fh_opt, decls) = crate::syntax::file_and_decl_ast_meta(doc, src_text, &lines);
-                if let Some(fh) = fh_opt {
+                let meta = crate::syntax::file_and_decl_ast_meta(doc, src_text, &lines);
+                if let Some(fh) = meta.file_hash {
                     if let Ok(fnode) = file_id(repo, doc) {
                         file_ast_hashes.insert(fnode, json!(fh));
                     }
                 }
                 for (jk, ln) in pairs {
-                    if let (Some(idx), Some(dm)) = (meta_idx_by_jk.get(jk), decls.get(ln)) {
+                    if let (Some(idx), Some(dm)) = (meta_idx_by_jk.get(jk), meta.decls.get(ln)) {
                         if let Some(m) = batch.symbol_meta.get_mut(*idx) {
                             if m.ast_hash.is_empty() {
                                 m.ast_hash = dm.ast_hash.clone();
@@ -304,8 +362,57 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
                         }
                     }
                 }
+                if indexer == "scip-typescript" && !meta.ts_extends.is_empty() {
+                    let defs_here = ts_type_defs.get(doc).map(Vec::as_slice).unwrap_or(&[]);
+                    let refs_here = ts_type_refs.get(doc).map(Vec::as_slice).unwrap_or(&[]);
+                    fn match_occ(
+                        occs: &[TypeOcc],
+                        line_0: i32,
+                        col_u8: i32,
+                        col_u16: i32,
+                    ) -> Option<&str> {
+                        occs.iter().find_map(|(l0, c0, c1, enc, sym)| {
+                            let col = if *enc == 1 { col_u8 } else { col_u16 };
+                            (*l0 == line_0 && *c0 <= col && col < *c1).then_some(sym.as_str())
+                        })
+                    }
+                    for ext in &meta.ts_extends {
+                        let Some(iface_sym) = match_occ(
+                            defs_here,
+                            ext.iface_line,
+                            ext.iface_col_u8,
+                            ext.iface_col_u16,
+                        ) else {
+                            continue;
+                        };
+                        let iface_jk = crate::model::symbol_join_key(iface_sym);
+                        for &(bl, bu8, bu16) in &ext.bases {
+                            let Some(base_sym) = match_occ(refs_here, bl, bu8, bu16) else {
+                                continue;
+                            };
+                            let base_jk = crate::model::symbol_join_key(base_sym);
+                            if iface_jk == base_jk {
+                                continue;
+                            }
+                            if seen_impl_pairs.insert((iface_jk.clone(), base_jk)) {
+                                extra_impl_edges.push(Edge::new(
+                                    iface_sym.to_string(),
+                                    "implements",
+                                    base_sym.to_string(),
+                                    json!({
+                                        "source": "ts-extends",
+                                        "is_reference": true,
+                                        "indexer": expected_tool,
+                                        "version": tool_version,
+                                    }),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
+        batch.edges.extend(extra_impl_edges);
         if !file_ast_hashes.is_empty() {
             row["file_ast_hashes"] = Value::Object(file_ast_hashes);
         }

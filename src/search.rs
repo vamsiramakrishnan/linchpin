@@ -180,6 +180,18 @@ fn search_definitions(
         .collect())
 }
 
+pub(crate) fn ts_constructor_symbol(sym: &str) -> Option<String> {
+    let parsed = crate::model::parse_scip_symbol(sym)?;
+    if parsed.scheme == "scip-typescript"
+        && parsed.descriptor.ends_with('#')
+        && !parsed.descriptor.contains("typeLiteral")
+    {
+        Some(format!("{sym}`<constructor>`()."))
+    } else {
+        None
+    }
+}
+
 pub fn resolve_refs(
     work: &mut Investigation<'_>,
     bids: &[String],
@@ -334,6 +346,53 @@ pub fn resolve_refs_paged(
             "symbol": symbol,
             "definition": def_loc,
         }));
+        if crate::model::parse_scip_symbol(symbol).is_some_and(|p| p.scheme == "scip-typescript") {
+            if let Some(Some((def_bid, def_edge))) = work.definitions.get(symbol).cloned() {
+                let defs_raw = work.store.lookup(
+                    &work.scip_batches,
+                    std::slice::from_ref(symbol),
+                    false,
+                    Some(&["defined_in"]),
+                    64,
+                )?;
+                let same_file_defs: Vec<(String, Edge)> = defs_raw
+                    .into_iter()
+                    .filter(|(b, e)| {
+                        *b == def_bid
+                            && e.src == *symbol
+                            && e.dst == def_edge.dst
+                            && crate::engine::edge_allowed(e, work.scope, &work.denied_nodes)
+                    })
+                    .collect();
+                if same_file_defs.len() > 1 {
+                    for (b, e) in same_file_defs {
+                        if let Some(arr) = e.proof.get("range").and_then(Value::as_array) {
+                            if arr.len() == 4 {
+                                let start =
+                                    (arr[0].as_i64().unwrap_or(-1), arr[1].as_i64().unwrap_or(-1));
+                                let end =
+                                    (arr[2].as_i64().unwrap_or(-1), arr[3].as_i64().unwrap_or(-1));
+                                if start <= cursor && cursor < end {
+                                    continue;
+                                }
+                            }
+                        }
+                        let rkey = e
+                            .proof
+                            .get("range")
+                            .map(|v| v.to_string())
+                            .unwrap_or_default();
+                        if !seen_refs.insert((b.clone(), e.dst.clone(), symbol.clone(), rkey)) {
+                            continue;
+                        }
+                        let mut loc = location(work, &b, &e);
+                        loc["symbol"] = json!(symbol);
+                        loc["relation"] = json!("overload");
+                        rows_out.push((RefsCursorKey::from_loc(&loc), loc));
+                    }
+                }
+            }
+        }
         let raw_refs = work.take_symbol_refs(symbol, Some(REFS_SCAN_BUDGET))?;
         let refs = work.checked(raw_refs)?;
         for (b, e) in refs {
@@ -353,6 +412,40 @@ pub fn resolve_refs_paged(
         let is_type = crate::model::parse_scip_symbol(symbol)
             .is_some_and(|p| p.descriptor.ends_with('#'))
             || symbol.ends_with('#');
+        if let Some(ctor_sym) = ts_constructor_symbol(symbol) {
+            let ctor_raw = work.take_symbol_refs(&ctor_sym, Some(REFS_SCAN_BUDGET))?;
+            if !ctor_raw.is_empty() {
+                let eff_owner = work.lookup_def_owner(&ctor_sym)?.or_else(|| {
+                    work.definitions
+                        .get(symbol)
+                        .and_then(|o| o.as_ref())
+                        .cloned()
+                });
+                if let Some(owner) = eff_owner {
+                    for (_, e) in &ctor_raw {
+                        if crate::engine::edge_allowed(e, work.scope, &work.denied_nodes) {
+                            work.definitions
+                                .entry(e.dst.clone())
+                                .or_insert_with(|| Some(owner.clone()));
+                        }
+                    }
+                }
+                for (b, e) in work.checked(ctor_raw)? {
+                    let rkey = e
+                        .proof
+                        .get("range")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    if !seen_refs.insert((b.clone(), e.src.clone(), e.dst.clone(), rkey)) {
+                        continue;
+                    }
+                    let mut loc = location(work, &b, &e);
+                    loc["symbol"] = json!(e.dst);
+                    loc["relation"] = json!("constructor");
+                    rows_out.push((RefsCursorKey::from_loc(&loc), loc));
+                }
+            }
+        }
         let (implementers, implemented_ifaces) = work.related_implements(symbol)?;
         let mut related_seen = BTreeSet::new();
         for rel_sym in implementers.into_iter().chain(implemented_ifaces) {
@@ -395,6 +488,7 @@ pub fn resolve_refs_paged(
         }
         work.missing_impl_gaps(symbol, &related_seen)?;
         work.skipped_file_gaps(symbol)?;
+        work.ts_structural_gaps(symbol)?;
     }
     let mut reached_repos: BTreeSet<String> = BTreeSet::new();
     if work.repos.contains_key(&repo_id(repo)?) {

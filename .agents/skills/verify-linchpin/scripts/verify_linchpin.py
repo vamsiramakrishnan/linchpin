@@ -618,6 +618,105 @@ class TsServerClient:
             self._opened.add(full)
         return full
 
+    def _get_lines_and_comments(self, rel: str) -> tuple[list[str], dict[int, list[tuple[int, int]]]]:
+        if not hasattr(self, "_file_cache"):
+            self._file_cache: dict[str, tuple[list[str], dict[int, list[tuple[int, int]]]]] = {}
+        cached = self._file_cache.get(rel)
+        if cached is not None:
+            return cached
+        p = self.repo_dir / rel
+        if not p.is_file():
+            res = ([], {})
+            self._file_cache[rel] = res
+            return res
+        text = p.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        comments: dict[int, list[tuple[int, int]]] = {}
+        i = 0
+        n = len(text)
+        line_no = 1
+        col_u16 = 1
+        state = "code"  # code | line_comment | block_comment | single | double | template
+        while i < n:
+            ch = text[i]
+            nxt = text[i + 1] if i + 1 < n else ""
+            if state == "code":
+                if ch == "/" and nxt == "/":
+                    start_c = col_u16
+                    i += 2
+                    col_u16 += 2
+                    while i < n and text[i] != "\n":
+                        col_u16 += 2 if ord(text[i]) > 0xFFFF else 1
+                        i += 1
+                    comments.setdefault(line_no, []).append((start_c, col_u16))
+                    continue
+                if ch == "/" and nxt == "*":
+                    state = "block_comment"
+                    c_start = col_u16
+                    i += 2
+                    col_u16 += 2
+                    continue
+                if ch == "'":
+                    state = "single"
+                elif ch == '"':
+                    state = "double"
+                elif ch == "`":
+                    state = "template"
+            elif state == "block_comment":
+                if ch == "*" and nxt == "/":
+                    i += 2
+                    col_u16 += 2
+                    comments.setdefault(line_no, []).append((c_start, col_u16))
+                    state = "code"
+                    continue
+                if ch == "\n":
+                    comments.setdefault(line_no, []).append((c_start, col_u16 + 1))
+                    line_no += 1
+                    col_u16 = 1
+                    c_start = 1
+                    i += 1
+                    continue
+            elif state in ("single", "double", "template"):
+                if ch == "\\" and i + 1 < n:
+                    if nxt == "\n":
+                        line_no += 1
+                        col_u16 = 1
+                    else:
+                        col_u16 += (2 if ord(ch) > 0xFFFF else 1) + (2 if ord(nxt) > 0xFFFF else 1)
+                    i += 2
+                    continue
+                if (state == "single" and ch == "'") or (state == "double" and ch == '"') or (state == "template" and ch == "`"):
+                    state = "code"
+            if ch == "\n":
+                line_no += 1
+                col_u16 = 1
+            else:
+                col_u16 += 2 if ord(ch) > 0xFFFF else 1
+            i += 1
+        if state == "block_comment":
+            comments.setdefault(line_no, []).append((c_start, col_u16 + 1))
+        res = (lines, comments)
+        self._file_cache[rel] = res
+        return res
+
+    def _in_comment(self, rel: str, line1: int, col1: int) -> bool:
+        _, comments = self._get_lines_and_comments(rel)
+        return any(s <= col1 < e for s, e in comments.get(line1, ()))
+
+    def _char_at_utf16(self, rel: str, line1: int, col1: int) -> str:
+        lines, _ = self._get_lines_and_comments(rel)
+        if not (1 <= line1 <= len(lines)):
+            return ""
+        ln = lines[line1 - 1]
+        cur = 1
+        for ch in ln:
+            if cur == col1:
+                return ch
+            cur += 2 if ord(ch) > 0xFFFF else 1
+            if cur > col1:
+                return ""
+        return ""
+
     def _to_rel(self, file_path: str) -> str | None:
         try:
             return str(pathlib.Path(file_path).resolve().relative_to(self.repo_dir)).replace("\\", "/")
@@ -635,14 +734,20 @@ class TsServerClient:
             if not lrel or lrel.endswith(".d.ts"):
                 continue
             st = ref.get("start", {})
-            out.add((lrel, int(st.get("line", 0)), int(st.get("offset", 0))))
+            rl, rc = int(st.get("line", 0)), int(st.get("offset", 0))
+            if self._in_comment(lrel, rl, rc):
+                continue
+            out.add((lrel, rl, rc))
         i_resp = self.request("implementation", {"file": full, "line": line1, "offset": col1})
         for loc in i_resp.get("body") or []:
             lrel = self._to_rel(loc.get("file", ""))
             if not lrel or lrel.endswith(".d.ts"):
                 continue
             st = loc.get("start", {})
-            out.add((lrel, int(st.get("line", 0)), int(st.get("offset", 0))))
+            il, ic = int(st.get("line", 0)), int(st.get("offset", 0))
+            if self._char_at_utf16(lrel, il, ic) in ("[", "{"):
+                continue
+            out.add((lrel, il, ic))
         return out
 
     def close(self) -> None:
@@ -799,7 +904,9 @@ def run_repo(
                 continue
             if repo_key == "prometheus" and d["file"].endswith("_test.go"):
                 continue
-            if repo_key == "typeorm" and d["file"].endswith(".d.ts"):
+            if repo_key == "typeorm" and (
+                d["file"].endswith(".d.ts") or d["symbol"].endswith(":")
+            ):
                 continue
             seen_sym.add(d["symbol"])
             chosen.append(d)

@@ -410,6 +410,62 @@ pub fn capsule(
                             repos.push(r);
                         }
                     }
+                    if let Some(ctor_sym) = crate::search::ts_constructor_symbol(sym) {
+                        let ctor_raw = work.take_symbol_refs(&ctor_sym, None)?;
+                        if !ctor_raw.is_empty() {
+                            let eff_owner = work.lookup_def_owner(&ctor_sym)?.or_else(|| {
+                                work.definitions.get(sym).and_then(|o| o.as_ref()).cloned()
+                            });
+                            if let Some(owner) = eff_owner {
+                                for (_, e) in &ctor_raw {
+                                    if crate::engine::edge_allowed(
+                                        e,
+                                        work.scope,
+                                        &work.denied_nodes,
+                                    ) {
+                                        work.definitions
+                                            .entry(e.dst.clone())
+                                            .or_insert_with(|| Some(owner.clone()));
+                                    }
+                                }
+                            }
+                            let mut ctor_refs = work.checked(ctor_raw)?;
+                            ctor_refs.sort_by(|a, b| {
+                                (&a.1.src, a.1.proof["range"].to_string(), &a.0).cmp(&(
+                                    &b.1.src,
+                                    b.1.proof["range"].to_string(),
+                                    &b.0,
+                                ))
+                            });
+                            for (bid, edge) in ctor_refs {
+                                let row = &work.rows[&bid];
+                                let c_repo = row["repo"].as_str().unwrap_or("").to_string();
+                                let c_sha = row["commit"].as_str().unwrap_or("").to_string();
+                                let c_file = edge.proof["path"].as_str().unwrap_or("");
+                                let pin = row
+                                    .get("pins")
+                                    .and_then(Value::as_object)
+                                    .and_then(|m| m.get(&def_repo))
+                                    .and_then(Value::as_str);
+                                let er = |i| range_1based(&edge.proof, i);
+                                let mut item = json!({
+                                    "symbol": edge.dst,
+                                    "relation": "constructor",
+                                    "repo": c_repo, "sha": c_sha, "pin": pin, "file": c_file,
+                                    "line": er(0), "column": er(1), "end_line": er(2), "end_column": er(3),
+                                });
+                                if let Some(snip) =
+                                    read_snippet(opts.workspace_root, c_file, er(0) as usize)
+                                {
+                                    item["snippet"] = json!(snip);
+                                }
+                                callers.push(item);
+                                if c_repo != def_repo && seen_repos.insert(c_repo.clone()) {
+                                    repos.push(c_repo);
+                                }
+                            }
+                        }
+                    }
                     let is_type = crate::model::parse_scip_symbol(sym)
                         .is_some_and(|p| p.descriptor.ends_with('#'))
                         || sym.ends_with('#');
