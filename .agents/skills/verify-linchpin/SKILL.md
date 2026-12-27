@@ -9,6 +9,7 @@ Proves Linchpin gives honest, accurate answers on real repositories (not just `e
 
 ## What it checks
 
+0. On first use, fetches both repos at their pinned commits and installs pinned tools (`scip-go`, `gopls`, `scip-typescript`) into the cache. Needs `go`, `node`, `npm`, `pnpm` and `git`, plus about 8 GB of disk. npm lifecycle scripts never run. A cached clone at any other commit is an error.
 1. Indexes **Prometheus** at `e358251872` with `scip-go` (`GOWORK=off`) and **TypeORM** at `a68efbacdf` with `scip-typescript` (`packages/typeorm`). Caches repos, `GOCACHE`, `GOMODCACHE`, and `index.scip` under `${LINCHPIN_VERIFY_CACHE:-$HOME/.cache/linchpin-verify}`.
 2. Ingests each index with `target/release/linchpin` into a temporary SQLite database, measuring DB size, ingest time, and peak RSS.
 3. Picks `--samples` (default `200`) random defined global symbols per repo with fixed `--seed 42`, **always including `TSDBAdminStats.Delete` in Prometheus**.

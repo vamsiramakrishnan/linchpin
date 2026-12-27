@@ -27,6 +27,13 @@ import urllib.parse
 
 PROM_COMMIT = "e35825187246efe0da4728c9b1819c4392affcdc"
 TYPEORM_COMMIT = "a68efbacdfceca3f2b76ffcbdf7de7c1ab8b09a5"
+SCIP_GO_VERSION = "v0.2.10"
+GOPLS_VERSION = "v0.25.0"
+SCIP_TYPESCRIPT_VERSION = "0.6.2"
+REPOS = {
+    "prometheus": ("https://github.com/prometheus/prometheus", PROM_COMMIT),
+    "typeorm": ("https://github.com/typeorm/typeorm", TYPEORM_COMMIT),
+}
 ROLE_DEFINITION = 0x1
 ROLE_FORWARD_DEFINITION = 0x40
 
@@ -204,7 +211,7 @@ def find_go_bin() -> str:
 def make_go_env(cache_dir: pathlib.Path) -> dict[str, str]:
     env = os.environ.copy()
     go_bin = find_go_bin()
-    env["PATH"] = f"{go_bin}:/go/bin:{env.get('PATH', '')}"
+    env["PATH"] = f"{cache_dir / 'bin'}:{go_bin}:/go/bin:{env.get('PATH', '')}"
     env["GOWORK"] = "off"
     env["GOCACHE"] = str(cache_dir / "gocache")
     env["GOMODCACHE"] = str(cache_dir / "gomodcache")
@@ -220,7 +227,64 @@ def sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def ensure_checkout(repo_key: str, cache_dir: pathlib.Path) -> None:
+    """Fetch the pinned commit, or fail if the cached clone is at a different one."""
+    url, commit = REPOS[repo_key]
+    repo_dir = cache_dir / "repos" / repo_key
+    if not repo_dir.is_dir():
+        print(f"[verify-linchpin] fetching {repo_key}@{commit[:10]}...", flush=True)
+        repo_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=repo_dir.parent) as tmp:
+            staged = pathlib.Path(tmp) / repo_key
+            subprocess.run(["git", "init", "-q", str(staged)], check=True)
+            subprocess.run(["git", "fetch", "-q", "--depth", "1", url, commit], cwd=staged, check=True)
+            subprocess.run(["git", "checkout", "-q", "FETCH_HEAD"], cwd=staged, check=True)
+            staged.rename(repo_dir)
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    if head != commit:
+        raise RuntimeError(f"{repo_dir} is at {head}, expected {commit}")
+
+
+def ensure_go_tool(name: str, package: str, version: str, cache_dir: pathlib.Path) -> None:
+    env = make_go_env(cache_dir)
+    if shutil.which(name, path=env["PATH"]):
+        return
+    print(f"[verify-linchpin] installing {name} {version}...", flush=True)
+    env["GOBIN"] = str(cache_dir / "bin")
+    subprocess.run(["go", "install", f"{package}@{version}"], env=env, check=True)
+
+
+def ensure_tools(repo_key: str, cache_dir: pathlib.Path) -> None:
+    """Install the pinned indexer and language server. npm lifecycle scripts never run."""
+    if repo_key == "prometheus":
+        ensure_go_tool("scip-go", "github.com/scip-code/scip-go/cmd/scip-go", SCIP_GO_VERSION, cache_dir)
+        ensure_go_tool("gopls", "golang.org/x/tools/gopls", GOPLS_VERSION, cache_dir)
+        return
+    tools = cache_dir / "tools"
+    if not (tools / "node_modules" / ".bin" / "scip-typescript").exists():
+        print(f"[verify-linchpin] installing scip-typescript {SCIP_TYPESCRIPT_VERSION}...", flush=True)
+        tools.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                "npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
+                "--prefix", str(tools),
+                f"@sourcegraph/scip-typescript@{SCIP_TYPESCRIPT_VERSION}",
+            ],
+            check=True,
+        )
+    repo_dir = cache_dir / "repos" / "typeorm"
+    if not (repo_dir / "node_modules").is_dir():
+        print("[verify-linchpin] installing typeorm dependencies...", flush=True)
+        subprocess.run(
+            ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"], cwd=repo_dir, check=True
+        )
+
+
 def ensure_index(repo_key: str, cache_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, str]:
+    ensure_checkout(repo_key, cache_dir)
+    ensure_tools(repo_key, cache_dir)
     if repo_key == "prometheus":
         repo_dir = cache_dir / "repos" / "prometheus"
         scip_path = cache_dir / "indexes" / "prometheus" / "index.scip"
