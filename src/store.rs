@@ -1,7 +1,10 @@
 //! Immutable batch storage with bundled C SQLite, atomic view pointers (B7),
 //! and an in-memory Roaring bitmap reverse-postings index for scoped intersection.
 
-use crate::model::{canonical, digest, part, Batch, Edge, Gap, LinchpinError, Result};
+use crate::model::{
+    canonical, digest, parse_scip_symbol, part, symbol_join_key, symbol_package_key, Batch, Edge,
+    Gap, LinchpinError, Result,
+};
 use crate::runtime::read_runtime;
 use crate::supply::read_supply;
 use jiff::Timestamp;
@@ -31,6 +34,9 @@ pub struct PointerInfo {
     pub updated_at: String,
 }
 
+pub type PackageKey = (String, String, String);
+pub type PackageVersionsMap = BTreeMap<PackageKey, BTreeSet<String>>;
+
 pub trait Store: Send + Sync {
     fn publish(
         &self,
@@ -58,14 +64,19 @@ pub trait Store: Send + Sync {
         limit: usize,
     ) -> Result<Vec<(String, Edge)>>;
     /// Returns candidate batch IDs holding inbound `references` edges matching `symbol`
-    /// after Roaring bitmap intersection `incoming(hash(symbol)) ∩ selected_batches`.
-    /// Callers MUST always post-check the full SCIP descriptor bytes on fetched proofs.
+    /// after Roaring bitmap intersection `incoming(hash(join_key(symbol))) ∩ selected_batches`.
+    /// Callers MUST always post-check the full versionless join key bytes on fetched edges.
     fn candidate_ref_batches(
         &self,
         selected_batches: &[String],
         _symbol: &str,
     ) -> Result<Vec<String>> {
         Ok(selected_batches.to_vec())
+    }
+    /// Returns distinct observed SCIP versions per `(scheme, manager, package_name)` referenced
+    /// in a single consumer batch (used for C-3 multi-version disambiguation).
+    fn batch_package_versions(&self, _batch_id: &str) -> Result<PackageVersionsMap> {
+        Ok(PackageVersionsMap::new())
     }
     fn extra_gaps(&self) -> Vec<Gap> {
         Vec::new()
@@ -132,7 +143,7 @@ impl RoaringPostings {
         for row in rrows {
             let (dst, bid) = row?;
             if let Some(&ord) = bid_map.get(bid.as_str()) {
-                staged_refs.push((symbol_hash_u64(&dst), ord));
+                staged_refs.push((symbol_hash_u64(&symbol_join_key(&dst)), ord));
             }
         }
         for (bid, ord) in staged_ords {
@@ -147,7 +158,10 @@ impl RoaringPostings {
     }
 
     fn intersect(&self, selected: &[String], symbol: &str) -> Vec<String> {
-        let Some(incoming) = self.incoming_refs.get(&symbol_hash_u64(symbol)) else {
+        let Some(incoming) = self
+            .incoming_refs
+            .get(&symbol_hash_u64(&symbol_join_key(symbol)))
+        else {
             return Vec::new();
         };
         let mut sel_bitmap = RoaringBitmap::new();
@@ -249,6 +263,17 @@ fn query_opt<T: rusqlite::types::FromSql>(
     Ok(conn.query_row(sql, [p], |r| r.get(0)).optional()?)
 }
 
+fn has_table(conn: &Connection, name: &str) -> bool {
+    matches!(
+        query_opt::<i64>(
+            conn,
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            name
+        ),
+        Ok(Some(_))
+    )
+}
+
 fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY);
@@ -257,6 +282,11 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
              PRIMARY KEY (src, kind, dst, proof, batch)
          ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS inbound ON facts(dst, kind, src, batch);
+         CREATE TABLE IF NOT EXISTS symbol_join_keys(
+             join_key TEXT NOT NULL,
+             symbol TEXT NOT NULL,
+             PRIMARY KEY (join_key, symbol)
+         ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS views(name TEXT PRIMARY KEY, body TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS view_pointers(
              alias TEXT PRIMARY KEY,
@@ -271,18 +301,31 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
              updated_at TEXT NOT NULL
          );",
     )?;
+    // Idempotent backfill for databases created before symbol_join_keys existed.
+    let has_keys: Option<i64> = conn
+        .query_row("SELECT 1 FROM symbol_join_keys LIMIT 1", [], |r| r.get(0))
+        .optional()?;
+    if has_keys.is_none() {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT src FROM facts WHERE src LIKE 'scip:%'
+             UNION
+             SELECT DISTINCT dst FROM facts WHERE dst LIKE 'scip:%'",
+        )?;
+        let syms: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut ins = conn.prepare_cached(
+            "INSERT OR IGNORE INTO symbol_join_keys(join_key, symbol) VALUES (?1, ?2)",
+        )?;
+        for sym in syms {
+            ins.execute(params![symbol_join_key(&sym), sym])?;
+        }
+    }
     Ok(())
 }
 
 fn has_pointer_table(conn: &Connection) -> bool {
-    matches!(
-        query_opt::<i64>(
-            conn,
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            "view_pointers"
-        ),
-        Ok(Some(_))
-    )
+    has_table(conn, "view_pointers")
 }
 
 fn verify_view_batches(conn: &Connection, view_name: &str) -> Result<()> {
@@ -381,8 +424,17 @@ impl Store for SQLiteStore {
                 let mut stmt = tx.prepare_cached(
                     "INSERT OR IGNORE INTO facts(batch, src, kind, dst, proof) VALUES (?, ?, ?, ?, ?)",
                 )?;
+                let mut jk_stmt = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO symbol_join_keys(join_key, symbol) VALUES (?, ?)",
+                )?;
                 for e in &batch.edges {
                     stmt.execute(params![bid, e.src, e.kind, e.dst, canonical(&e.proof)])?;
+                    if e.src.starts_with("scip:") {
+                        jk_stmt.execute(params![symbol_join_key(&e.src), e.src])?;
+                    }
+                    if e.dst.starts_with("scip:") {
+                        jk_stmt.execute(params![symbol_join_key(&e.dst), e.dst])?;
+                    }
                 }
             }
         }
@@ -533,6 +585,25 @@ impl Store for SQLiteStore {
         }
         let side = if reverse { "dst" } else { "src" };
         let conn = self.conn()?;
+        let mut expanded: BTreeSet<String> = nodes.iter().cloned().collect();
+        if nodes.iter().any(|n| n.starts_with("scip:")) && has_table(&conn, "symbol_join_keys") {
+            let keys: Vec<String> = nodes
+                .iter()
+                .filter(|n| n.starts_with("scip:"))
+                .map(|n| symbol_join_key(n))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut kstmt = conn.prepare_cached(
+                "SELECT symbol FROM symbol_join_keys
+                 WHERE join_key IN (SELECT value FROM json_each(?1))",
+            )?;
+            let syms = kstmt.query_map([canonical(&keys)], |r| r.get::<_, String>(0))?;
+            for sym in syms {
+                expanded.insert(sym?);
+            }
+        }
+        let expanded_vec: Vec<String> = expanded.into_iter().collect();
         let kinds_json = kinds.map(canonical);
         let sql = format!(
             "SELECT batch, src, kind, dst, proof FROM facts
@@ -545,7 +616,7 @@ impl Store for SQLiteStore {
         let raw_rows: Vec<(String, String, String, String, String)> = stmt
             .query_map(
                 params![
-                    canonical(&nodes),
+                    canonical(&expanded_vec),
                     canonical(&batch_ids),
                     kinds_json,
                     limit as i64
@@ -559,6 +630,24 @@ impl Store for SQLiteStore {
                 Ok((bid, Edge::new(src, kind, dst, serde_json::from_str(&ps)?)))
             })
             .collect()
+    }
+
+    fn batch_package_versions(&self, batch_id: &str) -> Result<PackageVersionsMap> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT dst FROM facts WHERE batch = ?1 AND kind = 'references'",
+        )?;
+        let syms = stmt.query_map([batch_id], |r| r.get::<_, String>(0))?;
+        let mut out = PackageVersionsMap::new();
+        for sym in syms {
+            let sym = sym?;
+            if let (Some(pk), Some(parsed)) = (symbol_package_key(&sym), parse_scip_symbol(&sym)) {
+                out.entry(pk)
+                    .or_default()
+                    .insert(parsed.version.to_string());
+            }
+        }
+        Ok(out)
     }
 
     fn candidate_ref_batches(
@@ -755,6 +844,11 @@ impl Store for ArtifactStore {
             return Ok(Vec::new());
         }
         let wanted: BTreeSet<&str> = nodes.iter().map(String::as_str).collect();
+        let wanted_keys: BTreeSet<String> = nodes
+            .iter()
+            .filter(|n| n.starts_with("scip:"))
+            .map(|n| symbol_join_key(n))
+            .collect();
         let prefixes: BTreeSet<&str> = wanted.iter().filter_map(|n| n.split(':').next()).collect();
         let mut matches = Vec::new();
         for bid in batch_ids {
@@ -770,7 +864,9 @@ impl Store for ArtifactStore {
                 } else {
                     e.src.as_str()
                 };
-                if wanted.contains(side) && kinds.is_none_or(|ks| ks.contains(&e.kind.as_str())) {
+                let hit = wanted.contains(side)
+                    || (side.starts_with("scip:") && wanted_keys.contains(&symbol_join_key(side)));
+                if hit && kinds.is_none_or(|ks| ks.contains(&e.kind.as_str())) {
                     matches.push((bid.clone(), e));
                 }
             }
@@ -786,6 +882,22 @@ impl Store for ArtifactStore {
         });
         matches.truncate(limit);
         Ok(matches)
+    }
+
+    fn batch_package_versions(&self, batch_id: &str) -> Result<PackageVersionsMap> {
+        let mut out = PackageVersionsMap::new();
+        for e in self.read_batch(batch_id)?.edges {
+            if e.kind == "references" {
+                if let (Some(pk), Some(parsed)) =
+                    (symbol_package_key(&e.dst), parse_scip_symbol(&e.dst))
+                {
+                    out.entry(pk)
+                        .or_default()
+                        .insert(parsed.version.to_string());
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn extra_gaps(&self) -> Vec<Gap> {

@@ -329,6 +329,96 @@ pub fn symbol_id(symbol: &str) -> Result<String> {
     Ok(format!("scip:{symbol}"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedScipSymbol<'a> {
+    pub scheme: &'a str,
+    pub manager: &'a str,
+    pub package_name: &'a str,
+    pub version: &'a str,
+    pub descriptor: &'a str,
+}
+
+/// Parse a global SCIP symbol (with or without leading `scip:`) into its 4 space-delimited
+/// package fields (honoring SCIP `  ` escaping) plus the descriptor tail.
+pub fn parse_scip_symbol(symbol_or_node: &str) -> Option<ParsedScipSymbol<'_>> {
+    let raw = symbol_or_node
+        .strip_prefix("scip:")
+        .unwrap_or(symbol_or_node);
+    if raw.is_empty() || raw == "local" || raw.starts_with("local ") {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut fields = [""; 4];
+    let mut start = 0usize;
+    let mut i = 0usize;
+    for slot in &mut fields {
+        let mut found = None;
+        while i < bytes.len() {
+            if bytes[i] == b' ' {
+                if bytes.get(i + 1) == Some(&b' ') {
+                    i += 2;
+                    continue;
+                }
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let end = found?;
+        if end == start {
+            return None;
+        }
+        *slot = &raw[start..end];
+        start = end + 1;
+        i = start;
+    }
+    let descriptor = &raw[start..];
+    if descriptor.is_empty() {
+        return None;
+    }
+    let scheme = fields[0];
+    let mut manager = fields[1];
+    let package_name = fields[2];
+    let mut version = fields[3];
+    if scheme == "cxx" && manager == "." {
+        manager = "cxx";
+        version = version.strip_suffix('$').unwrap_or(version);
+        if version.is_empty() {
+            return None;
+        }
+    }
+    Some(ParsedScipSymbol {
+        scheme,
+        manager,
+        package_name,
+        version,
+        descriptor,
+    })
+}
+
+/// Return the canonical versionless join key for a global SCIP node while keeping
+/// non-SCIP or unparseable synthetic IDs unchanged.
+pub fn symbol_join_key(node: &str) -> String {
+    if node.starts_with("scip:") {
+        if let Some(p) = parse_scip_symbol(node) {
+            return format!(
+                "scip-join:{} {} {} {}",
+                p.scheme, p.manager, p.package_name, p.descriptor
+            );
+        }
+    }
+    node.to_string()
+}
+
+pub fn symbol_package_key(node: &str) -> Option<(String, String, String)> {
+    let p = parse_scip_symbol(node)?;
+    Some((
+        p.scheme.to_string(),
+        p.manager.to_string(),
+        p.package_name.to_string(),
+    ))
+}
+
 pub fn service_id(namespace: &str, name: &str, environment: &str) -> Result<String> {
     Ok(format!(
         "service:{}/{}/{}",

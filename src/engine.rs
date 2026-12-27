@@ -3,10 +3,10 @@
 
 use crate::auth::AuthorizedScope;
 use crate::model::{
-    env_get, is_valid_edge_kind, repo_id, service_id, Edge, EpistemicCoverage, Gap, LinchpinError,
-    Operation, Result,
+    env_get, is_valid_edge_kind, parse_scip_symbol, repo_id, service_id, symbol_join_key,
+    symbol_package_key, Edge, EpistemicCoverage, Gap, LinchpinError, Operation, Result,
 };
-use crate::store::{ArtifactStore, SQLiteStore, Store};
+use crate::store::{ArtifactStore, PackageVersionsMap, SQLiteStore, Store};
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -280,6 +280,7 @@ pub struct Investigation<'a> {
     pub denied_repos: BTreeSet<String>,
     max_scan: usize,
     deployment_versions: BTreeMap<String, BTreeSet<String>>,
+    batch_pkg_versions: BTreeMap<String, PackageVersionsMap>,
 }
 
 impl<'a> Investigation<'a> {
@@ -395,6 +396,7 @@ impl<'a> Investigation<'a> {
             denied_repos,
             max_scan: (limit.saturating_mul(10)).max(1000),
             deployment_versions: BTreeMap::new(),
+            batch_pkg_versions: BTreeMap::new(),
         })
     }
 
@@ -439,8 +441,8 @@ impl<'a> Investigation<'a> {
         }
     }
 
-    /// Roaring-bitmap-accelerated lookup for inbound `references` edges to `symbol`,
-    /// always followed by full SCIP descriptor byte post-check via `checked`.
+    /// Roaring-bitmap-accelerated lookup for inbound `references` edges matching `symbol`'s
+    /// versionless join key, always followed by full join-key byte post-check and `checked`.
     pub fn take_symbol_refs(
         &mut self,
         symbol: &str,
@@ -452,10 +454,14 @@ impl<'a> Investigation<'a> {
         if cand.is_empty() {
             return Ok(Vec::new());
         }
+        let want_key = symbol_join_key(symbol);
         let nodes = vec![symbol.to_string()];
         let rows = self.take(&nodes, true, Some(&["references"]), Some(&cand), count)?;
-        // Explicit full-descriptor post-check against hash collisions.
-        let exact = rows.into_iter().filter(|(_, e)| e.dst == symbol).collect();
+        // Explicit full-join-key post-check against hash collisions.
+        let exact = rows
+            .into_iter()
+            .filter(|(_, e)| symbol_join_key(&e.dst) == want_key)
+            .collect();
         Ok(exact)
     }
 
@@ -498,29 +504,43 @@ impl<'a> Investigation<'a> {
                 .map(|v| v.to_string())
                 .unwrap_or_default();
             choices
-                .entry(e.src.clone())
+                .entry(symbol_join_key(&e.src))
                 .or_default()
                 .insert((bid.clone(), e.dst.clone(), range_key), (bid, e));
         }
         for sym in unseen {
-            let targets = choices.remove(&sym).unwrap_or_default();
-            let count = targets.len();
-            let mut vals = targets.into_values();
-            if let (Some(val), None) = (vals.next(), vals.next()) {
-                self.definitions.insert(sym, Some(val));
-            } else {
-                let code = if count == 0 {
-                    "UNINDEXED_SYMBOL"
-                } else {
-                    "AMBIGUOUS_DEFINITION"
-                };
-                self.gaps.insert(Gap::new(
-                    code,
-                    sym.clone(),
-                    format!("{count} definitions in selected targets"),
-                ));
-                self.definitions.insert(sym, None);
+            let key = symbol_join_key(&sym);
+            let candidates = choices.get(&key);
+            let count = candidates.map_or(0, BTreeMap::len);
+            if count == 1 {
+                if let Some(val) = candidates.and_then(|m| m.values().next()).cloned() {
+                    self.definitions.insert(sym, Some(val));
+                    continue;
+                }
             }
+            if count > 1 {
+                let exact: Vec<(String, Edge)> = candidates
+                    .into_iter()
+                    .flat_map(BTreeMap::values)
+                    .filter(|(_, e)| e.src == sym)
+                    .cloned()
+                    .collect();
+                if exact.len() == 1 {
+                    self.definitions.insert(sym, Some(exact[0].clone()));
+                    continue;
+                }
+            }
+            let code = if count == 0 {
+                "UNINDEXED_SYMBOL"
+            } else {
+                "AMBIGUOUS_DEFINITION"
+            };
+            self.gaps.insert(Gap::new(
+                code,
+                sym.clone(),
+                format!("{count} definitions in selected targets"),
+            ));
+            self.definitions.insert(sym, None);
         }
         Ok(())
     }
@@ -584,28 +604,59 @@ impl<'a> Investigation<'a> {
         if e.kind != "references" {
             return Ok(true);
         }
-        let Some(Some((owner_bid, _))) = self.definitions.get(&e.dst) else {
+        let Some(Some((owner_bid, def_edge))) = self.definitions.get(&e.dst).cloned() else {
             return Ok(false);
         };
         let source = &self.rows[bid];
-        let provider = &self.rows[owner_bid];
+        let provider = &self.rows[&owner_bid];
         let src_repo = source.get("repo").and_then(Value::as_str).unwrap_or("");
         let prov_repo = provider.get("repo").and_then(Value::as_str).unwrap_or("");
         let prov_commit = provider.get("commit").and_then(Value::as_str).unwrap_or("");
-        if src_repo != prov_repo {
-            let pinned = source
-                .get("pins")
-                .and_then(Value::as_object)
-                .and_then(|p| p.get(prov_repo))
-                .and_then(Value::as_str);
-            if pinned != Some(prov_commit) {
-                self.gaps.insert(Gap::new(
-                    "UNVERIFIED_BINDING",
-                    src_repo,
-                    format!("no matching build pin for {prov_repo}@{prov_commit}"),
-                ));
-                return Ok(false);
+        if let (Some(ref_parsed), Some(def_parsed), Some(pkg_key)) = (
+            parse_scip_symbol(&e.dst),
+            parse_scip_symbol(&def_edge.src),
+            symbol_package_key(&e.dst),
+        ) {
+            if symbol_package_key(&def_edge.src).as_ref() == Some(&pkg_key) {
+                if !self.batch_pkg_versions.contains_key(bid) {
+                    let vers = self.store.batch_package_versions(bid)?;
+                    self.batch_pkg_versions.insert(bid.to_string(), vers);
+                }
+                if let Some(versions) = self
+                    .batch_pkg_versions
+                    .get(bid)
+                    .and_then(|m| m.get(&pkg_key))
+                {
+                    if versions.len() > 1 {
+                        if versions.contains(def_parsed.version) {
+                            if ref_parsed.version != def_parsed.version {
+                                return Ok(false);
+                            }
+                        } else {
+                            self.gaps.insert(Gap::new(
+                                "AMBIGUOUS_VERSION",
+                                src_repo,
+                                "multiple versions of referenced package in consumer; version string does not disambiguate",
+                            ));
+                            return Ok(false);
+                        }
+                    }
+                }
             }
+        }
+        let source = &self.rows[bid];
+        let pinned_opt = source
+            .get("pins")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get(prov_repo))
+            .and_then(Value::as_str);
+        if src_repo != prov_repo && pinned_opt != Some(prov_commit) {
+            self.gaps.insert(Gap::new(
+                "UNVERIFIED_BINDING",
+                src_repo,
+                format!("no matching build pin for {prov_repo}@{prov_commit}"),
+            ));
+            return Ok(false);
         }
         Ok(true)
     }
@@ -775,15 +826,24 @@ impl<'a> Investigation<'a> {
     pub fn walk(&mut self, roots: &[String], opts: &WalkOptions<'_>) -> Result<Value> {
         let mut found: BTreeMap<String, Option<String>> =
             roots.iter().map(|r| (r.clone(), None)).collect();
+        let mut join_to_found: BTreeMap<String, String> = roots
+            .iter()
+            .filter(|r| r.starts_with("scip:"))
+            .map(|r| (symbol_join_key(r), r.clone()))
+            .collect();
         let mut frontier: BTreeSet<String> = roots.iter().cloned().collect();
         let mut edges: Vec<Value> = Vec::new();
         let mut edge_pairs: Vec<(String, String)> = Vec::new();
         let mut bounded = false;
-        let to_hit =
-            |f: &BTreeMap<String, Option<String>>| opts.to.is_some_and(|t| f.contains_key(t));
+        let to_hit = |f: &BTreeMap<String, Option<String>>, jf: &BTreeMap<String, String>| {
+            opts.to.is_some_and(|t| {
+                f.contains_key(t)
+                    || (t.starts_with("scip:") && jf.contains_key(&symbol_join_key(t)))
+            })
+        };
 
         for hop in 0..opts.depth {
-            if frontier.is_empty() || to_hit(&found) {
+            if frontier.is_empty() || to_hit(&found, &join_to_found) {
                 break;
             }
             let facts = if opts.projection {
@@ -803,12 +863,26 @@ impl<'a> Investigation<'a> {
                 let row = &self.rows[&bid];
                 edges.push(edge_to_json(&bid, &e, row));
                 edge_pairs.push((e.src.clone(), e.dst.clone()));
-                let (origin, next) = if opts.reverse {
+                let (raw_origin, next) = if opts.reverse {
                     (e.dst, e.src)
                 } else {
                     (e.src, e.dst)
                 };
-                if !found.contains_key(&next) {
+                let origin = if raw_origin.starts_with("scip:") {
+                    join_to_found
+                        .get(&symbol_join_key(&raw_origin))
+                        .cloned()
+                        .unwrap_or(raw_origin)
+                } else {
+                    raw_origin
+                };
+                let next_already = found.contains_key(&next)
+                    || (next.starts_with("scip:")
+                        && join_to_found.contains_key(&symbol_join_key(&next)));
+                if !next_already {
+                    if next.starts_with("scip:") {
+                        join_to_found.insert(symbol_join_key(&next), next.clone());
+                    }
                     found.insert(next.clone(), Some(origin));
                     next_nodes.insert(next);
                 }
@@ -817,20 +891,27 @@ impl<'a> Investigation<'a> {
             if edges.len() >= self.limit
                 && !frontier.is_empty()
                 && hop + 1 < opts.depth
-                && !to_hit(&found)
+                && !to_hit(&found, &join_to_found)
             {
                 self.truncated = true;
                 break;
             }
         }
-        if !frontier.is_empty() && !to_hit(&found) && !opts.one_hop {
+        if !frontier.is_empty() && !to_hit(&found, &join_to_found) && !opts.one_hop {
             bounded = true;
             self.truncated = true;
         }
         let mut path: Option<Vec<String>> = None;
         if let Some(dest) = opts.to {
-            if found.contains_key(dest) {
-                let mut rev = vec![dest.to_string()];
+            let resolved_dest = if found.contains_key(dest) {
+                Some(dest.to_string())
+            } else if dest.starts_with("scip:") {
+                join_to_found.get(&symbol_join_key(dest)).cloned()
+            } else {
+                None
+            };
+            if let Some(resolved_dest) = resolved_dest {
+                let mut rev = vec![resolved_dest];
                 while let Some(Some(parent)) = rev.last().and_then(|n| found.get(n)) {
                     rev.push(parent.clone());
                 }
@@ -839,9 +920,18 @@ impl<'a> Investigation<'a> {
                     .windows(2)
                     .map(|w| (w[0].clone(), w[1].clone()))
                     .collect();
+                let pair_keys: BTreeSet<(String, String)> = pairs
+                    .iter()
+                    .map(|(a, b)| (symbol_join_key(a), symbol_join_key(b)))
+                    .collect();
                 let mut kept = Vec::new();
                 for (val, pair) in edges.into_iter().zip(edge_pairs) {
-                    if pairs.contains(&pair) {
+                    let pk = (symbol_join_key(&pair.0), symbol_join_key(&pair.1));
+                    let rev_pk = (pk.1.clone(), pk.0.clone());
+                    if pairs.contains(&pair)
+                        || pair_keys.contains(&pk)
+                        || pair_keys.contains(&rev_pk)
+                    {
                         kept.push(val);
                     }
                 }
