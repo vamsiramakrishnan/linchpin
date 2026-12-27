@@ -5,7 +5,7 @@ use crate::model::{
     validate_edge_signature, validate_sha, Batch, Edge, Gap, LinchpinError, Result,
 };
 use crate::runtime::read_runtime;
-use crate::scip::{documents, read_scip};
+use crate::scip::read_scip_bytes_with_docs;
 use crate::store::Store;
 use crate::supply::{read_supply, require_purl};
 use serde_json::{json, Map, Value};
@@ -182,17 +182,14 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
             return Ok((row, empty));
         }
     }
-    let actual_sha = sha256_hex(&fs::read(&scip_path)?);
+    let scip_bytes = fs::read(&scip_path)?;
+    let actual_sha = sha256_hex(&scip_bytes);
     row["artifact"] = json!(actual_sha);
     if actual_sha != expected_sha {
         return unindexed_target(row, repo, target, "SCIP digest mismatch");
     }
-    let mut batch = match read_scip(&scip_path, repo) {
-        Ok(b) => b,
-        Err(e) => return unindexed_target(row, repo, target, e.to_string()),
-    };
-    let docs = match documents(&scip_path) {
-        Ok(d) => d,
+    let (mut batch, docs) = match read_scip_bytes_with_docs(&scip_bytes, &scip_path, repo) {
+        Ok(res) => res,
         Err(e) => return unindexed_target(row, repo, target, e.to_string()),
     };
     if docs.is_empty() {

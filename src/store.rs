@@ -427,12 +427,14 @@ impl Store for SQLiteStore {
                 let mut jk_stmt = tx.prepare_cached(
                     "INSERT OR IGNORE INTO symbol_join_keys(join_key, symbol) VALUES (?, ?)",
                 )?;
+                let mut seen_syms: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
                 for e in &batch.edges {
                     stmt.execute(params![bid, e.src, e.kind, e.dst, canonical(&e.proof)])?;
-                    if e.src.starts_with("scip:") {
+                    if e.src.starts_with("scip:") && seen_syms.insert(e.src.as_str()) {
                         jk_stmt.execute(params![symbol_join_key(&e.src), e.src])?;
                     }
-                    if e.dst.starts_with("scip:") {
+                    if e.dst.starts_with("scip:") && seen_syms.insert(e.dst.as_str()) {
                         jk_stmt.execute(params![symbol_join_key(&e.dst), e.dst])?;
                     }
                 }

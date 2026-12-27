@@ -316,12 +316,37 @@ pub fn file_id(repo: &str, path: &str) -> Result<String> {
     Ok(format!("file:{}/{}", relative(repo)?, relative(path)?))
 }
 
+/// Validates a SCIP global symbol (with or without leading `scip:`) against the SCIP symbol
+/// grammar: backtick-escaped identifiers allow any non-NUL UTF-8 (including `\n`, `\r`, `\t`, `/`)
+/// with `` `` `` escaping a literal backtick; outside backticks ASCII control chars and DEL are
+/// rejected; unclosed backticks, NUL bytes, empty strings, and `local` symbols are rejected.
+pub fn validate_scip_symbol_grammar(raw: &str) -> bool {
+    let s = raw.strip_prefix("scip:").unwrap_or(raw);
+    if s.trim().is_empty() || s == "local" || s.starts_with("local ") || s.contains('\0') {
+        return false;
+    }
+    let mut in_backtick = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_backtick {
+            if c == '`' {
+                if chars.peek() == Some(&'`') {
+                    chars.next();
+                } else {
+                    in_backtick = false;
+                }
+            }
+        } else if (c as u32) < 32 || c == '\x7f' {
+            return false;
+        } else if c == '`' {
+            in_backtick = true;
+        }
+    }
+    !in_backtick
+}
+
 pub fn symbol_id(symbol: &str) -> Result<String> {
-    if symbol.trim().is_empty()
-        || symbol == "local"
-        || symbol.starts_with("local ")
-        || symbol.chars().any(|c| (c as u32) < 32 || c == '\x7f')
-    {
+    if !validate_scip_symbol_grammar(symbol) {
         return Err(LinchpinError::Usage(
             "requires a global SCIP identifier".to_string(),
         ));
@@ -338,9 +363,9 @@ pub struct ParsedScipSymbol<'a> {
     pub descriptor: &'a str,
 }
 
-/// Parse a global SCIP symbol (with or without leading `scip:`) into its 4 space-delimited
-/// package fields (honoring SCIP `  ` escaping) plus the descriptor tail.
-pub fn parse_scip_symbol(symbol_or_node: &str) -> Option<ParsedScipSymbol<'_>> {
+/// Split a global SCIP symbol (without normalizing `cxx .` or trailing `$`) into its 4
+/// space-delimited package fields (honoring SCIP `  ` escaping) plus the descriptor tail.
+pub(crate) fn split_scip_raw(symbol_or_node: &str) -> Option<ParsedScipSymbol<'_>> {
     let raw = symbol_or_node
         .strip_prefix("scip:")
         .unwrap_or(symbol_or_node);
@@ -376,24 +401,58 @@ pub fn parse_scip_symbol(symbol_or_node: &str) -> Option<ParsedScipSymbol<'_>> {
     if descriptor.is_empty() {
         return None;
     }
-    let scheme = fields[0];
-    let mut manager = fields[1];
-    let package_name = fields[2];
-    let mut version = fields[3];
-    if scheme == "cxx" && manager == "." {
-        manager = "cxx";
-        version = version.strip_suffix('$').unwrap_or(version);
-        if version.is_empty() {
+    Some(ParsedScipSymbol {
+        scheme: fields[0],
+        manager: fields[1],
+        package_name: fields[2],
+        version: fields[3],
+        descriptor,
+    })
+}
+
+/// Parse a global SCIP symbol (with or without leading `scip:`) into its 4 space-delimited
+/// package fields (honoring SCIP `  ` escaping) plus the descriptor tail.
+pub fn parse_scip_symbol(symbol_or_node: &str) -> Option<ParsedScipSymbol<'_>> {
+    let mut parsed = split_scip_raw(symbol_or_node)?;
+    if parsed.scheme == "cxx" && parsed.manager == "." {
+        parsed.manager = "cxx";
+        parsed.version = parsed.version.strip_suffix('$').unwrap_or(parsed.version);
+        if parsed.version.is_empty() {
             return None;
         }
     }
-    Some(ParsedScipSymbol {
-        scheme,
-        manager,
-        package_name,
-        version,
-        descriptor,
-    })
+    Some(parsed)
+}
+
+/// Extract the final `/` segment of a SCIP symbol descriptor while ignoring `/` inside
+/// backtick-escaped identifiers (e.g., `` `a``b/c.ts`/fn(). `` -> `"fn()."`).
+pub fn scip_descriptor_tail(symbol_or_node: &str) -> &str {
+    let desc = parse_scip_symbol(symbol_or_node)
+        .map(|p| p.descriptor)
+        .unwrap_or_else(|| {
+            symbol_or_node
+                .strip_prefix("scip:")
+                .unwrap_or(symbol_or_node)
+        });
+    let mut in_backtick = false;
+    let mut last_slash_end = 0usize;
+    let mut chars = desc.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        if in_backtick {
+            if c == '`' {
+                if chars.peek().is_some_and(|(_, next)| *next == '`') {
+                    chars.next();
+                } else {
+                    in_backtick = false;
+                }
+            }
+        } else if c == '`' {
+            in_backtick = true;
+        } else if c == '/' {
+            last_slash_end = idx + 1;
+        }
+    }
+    &desc[last_slash_end..]
 }
 
 /// Return the canonical versionless join key for a global SCIP node while keeping

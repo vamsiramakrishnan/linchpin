@@ -2,7 +2,8 @@
 //! Requires zero external `protoc` binary.
 
 use crate::model::{
-    file_id, relative, repo_id, symbol_id, Batch, Edge, Gap, LinchpinError, Result,
+    file_id, relative, repo_id, split_scip_raw, symbol_id, validate_scip_symbol_grammar, Batch,
+    Edge, Gap, LinchpinError, Result,
 };
 use prost::Message;
 use serde_json::json;
@@ -102,9 +103,8 @@ pub struct Occurrence {
     pub multi_line_range: Option<MultiLineRange>,
 }
 
-fn load_index(path: &Path) -> Result<Index> {
-    let bytes = fs::read(path)?;
-    let index = Index::decode(bytes.as_slice()).map_err(|_| {
+fn load_index_bytes(bytes: &[u8], path: &Path) -> Result<Index> {
+    let index = Index::decode(bytes).map_err(|_| {
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -116,6 +116,11 @@ fn load_index(path: &Path) -> Result<Index> {
         relative(&doc.relative_path)?;
     }
     Ok(index)
+}
+
+fn load_index(path: &Path) -> Result<Index> {
+    let bytes = fs::read(path)?;
+    load_index_bytes(&bytes, path)
 }
 
 pub fn documents(path: &Path) -> Result<Vec<String>> {
@@ -150,18 +155,16 @@ fn canonical_range(occ: &Occurrence) -> Result<[i32; 4]> {
 }
 
 fn identity_problem(symbol: &str) -> Option<&'static str> {
-    if symbol.starts_with("local") || symbol.chars().any(|c| (c as u32) < 32) {
+    if !validate_scip_symbol_grammar(symbol) {
         return Some("INVALID_SYMBOL");
     }
-    let normalized = symbol.replace("  ", "\0");
-    let fields: Vec<&str> = normalized.splitn(5, ' ').collect();
-    if fields.len() != 5 || fields.iter().any(|f| f.is_empty()) {
+    let Some(parsed) = split_scip_raw(symbol) else {
         return Some("INVALID_SYMBOL");
-    }
-    let scheme = fields[0];
-    let mut manager = fields[1];
-    let name = fields[2];
-    let mut version = fields[3];
+    };
+    let scheme = parsed.scheme;
+    let mut manager = parsed.manager;
+    let name = parsed.package_name;
+    let mut version = parsed.version;
     if scheme == "cxx" && manager == "." {
         manager = "cxx";
         version = version.strip_suffix('$').unwrap_or(version);
@@ -186,42 +189,42 @@ fn identity_problem(symbol: &str) -> Option<&'static str> {
     None
 }
 
-/// Read typed SCIP occurrences from disk, leaving cross-snapshot joins to query time.
-pub fn read_scip(path: &Path, repo: &str) -> Result<Batch> {
-    if !path.is_file() {
-        return Ok(Batch {
-            edges: vec![],
-            gaps: vec![Gap::new(
-                "UNINDEXED",
-                repo_id(repo)?,
-                "missing SCIP artifact",
-            )],
-        });
-    }
-    let index = load_index(path)?;
+fn extract_batch_and_docs(index: &Index, repo: &str) -> Result<(Batch, Vec<String>)> {
+    let unique_docs: BTreeSet<String> = index
+        .documents
+        .iter()
+        .map(|d| d.relative_path.clone())
+        .collect();
+    let docs: Vec<String> = unique_docs.into_iter().collect();
     let tool = index.metadata.as_ref().and_then(|m| m.tool_info.as_ref());
     let (tool_name, tool_version) = match tool {
         Some(t) if !t.name.is_empty() => (t.name.as_str(), t.version.as_str()),
         _ => {
-            return Ok(Batch {
+            return Ok((
+                Batch {
+                    edges: vec![],
+                    gaps: vec![Gap::new(
+                        "UNINDEXED",
+                        repo_id(repo)?,
+                        "missing documents or indexer",
+                    )],
+                },
+                docs,
+            ));
+        }
+    };
+    if index.documents.is_empty() {
+        return Ok((
+            Batch {
                 edges: vec![],
                 gaps: vec![Gap::new(
                     "UNINDEXED",
                     repo_id(repo)?,
                     "missing documents or indexer",
                 )],
-            });
-        }
-    };
-    if index.documents.is_empty() {
-        return Ok(Batch {
-            edges: vec![],
-            gaps: vec![Gap::new(
-                "UNINDEXED",
-                repo_id(repo)?,
-                "missing documents or indexer",
-            )],
-        });
+            },
+            docs,
+        ));
     }
     let mut batch = Batch::default();
     for doc in &index.documents {
@@ -275,7 +278,33 @@ pub fn read_scip(path: &Path, repo: &str) -> Result<Batch> {
             }
         }
     }
-    Ok(batch)
+    Ok((batch, docs))
+}
+
+/// Decode raw SCIP protobuf bytes once into both the evidence batch and sorted document list.
+pub fn read_scip_bytes_with_docs(
+    bytes: &[u8],
+    path: &Path,
+    repo: &str,
+) -> Result<(Batch, Vec<String>)> {
+    let index = load_index_bytes(bytes, path)?;
+    extract_batch_and_docs(&index, repo)
+}
+
+/// Read typed SCIP occurrences from disk, leaving cross-snapshot joins to query time.
+pub fn read_scip(path: &Path, repo: &str) -> Result<Batch> {
+    if !path.is_file() {
+        return Ok(Batch {
+            edges: vec![],
+            gaps: vec![Gap::new(
+                "UNINDEXED",
+                repo_id(repo)?,
+                "missing SCIP artifact",
+            )],
+        });
+    }
+    let bytes = fs::read(path)?;
+    Ok(read_scip_bytes_with_docs(&bytes, path, repo)?.0)
 }
 
 /// Convert a 0-based UTF-16 code-unit column into a UTF-8 byte offset within `line_bytes`.

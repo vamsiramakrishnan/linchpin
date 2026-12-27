@@ -4,7 +4,8 @@
 use crate::auth::AuthorizedScope;
 use crate::engine::{diff, Investigation, WalkOptions};
 use crate::model::{
-    canonical, digest, file_id, repo_id, sha256_hex, ConfinedDir, Gap, LinchpinError, Result,
+    canonical, digest, file_id, repo_id, scip_descriptor_tail, sha256_hex, ConfinedDir, Gap,
+    LinchpinError, Result,
 };
 use crate::search::resolve_refs;
 use crate::store::Store;
@@ -114,12 +115,7 @@ fn resolve_hash_focus(work: &mut Investigation<'_>, spec: &str) -> Result<Option
     let needle = sym_name.to_ascii_lowercase();
     let mut matches = BTreeSet::new();
     for (_, edge) in defs {
-        let tail = edge
-            .src
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let tail = scip_descriptor_tail(&edge.src).to_ascii_lowercase();
         let base = tail
             .strip_suffix("().")
             .or_else(|| tail.strip_suffix("()"))
@@ -144,14 +140,14 @@ fn resolve_hash_focus(work: &mut Investigation<'_>, spec: &str) -> Result<Option
     Ok(None)
 }
 
-fn resolve_cursor_focus(work: &mut Investigation<'_>, spec: &str) -> Result<Option<String>> {
+fn resolve_cursor_focus(work: &mut Investigation<'_>, spec: &str) -> Result<Vec<String>> {
     let Some(caps) = CURSOR_RE.captures(spec) else {
         work.gaps.insert(Gap::new(
             "UNKNOWN_NODE",
             spec,
             "invalid cursor focus format",
         ));
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let (line, col) = (caps[2].parse().unwrap_or(0), caps[3].parse().unwrap_or(0));
     let Some((repo, rel)) = find_file_owner(work, &caps[1]) else {
@@ -160,19 +156,27 @@ fn resolve_cursor_focus(work: &mut Investigation<'_>, spec: &str) -> Result<Opti
             spec,
             "file absent from selected view",
         ));
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let bids = indexed_batches(work, &repo)?;
     Ok(resolve_refs(work, &bids, &repo, &rel, line, col, None)?
-        .and_then(|v| v.get("symbol").and_then(Value::as_str).map(String::from)))
+        .and_then(|v| v.get("symbols").and_then(Value::as_array).cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.get("symbol").and_then(Value::as_str).map(String::from))
+        .collect())
 }
 
-fn resolve_focus(work: &mut Investigation<'_>, focus: &str) -> Result<Option<String>> {
+fn resolve_focus(work: &mut Investigation<'_>, focus: &str) -> Result<Vec<String>> {
     if focus.starts_with("scip:") {
-        return Ok(work.exists(focus)?.then(|| focus.to_string()));
+        return Ok(if work.exists(focus)? {
+            vec![focus.to_string()]
+        } else {
+            Vec::new()
+        });
     }
     if focus.contains('#') {
-        return resolve_hash_focus(work, focus);
+        return Ok(resolve_hash_focus(work, focus)?.into_iter().collect());
     }
     if CURSOR_RE.is_match(focus) {
         return resolve_cursor_focus(work, focus);
@@ -182,7 +186,7 @@ fn resolve_focus(work: &mut Investigation<'_>, focus: &str) -> Result<Option<Str
         focus,
         "expected scip:ID, repo/path#symbol, or repo/path:L:C",
     ));
-    Ok(None)
+    Ok(Vec::new())
 }
 
 fn read_snippet(workspace_root: Option<&Path>, rel_path: &str, line: usize) -> Option<String> {
@@ -324,69 +328,95 @@ pub fn capsule(
         .map(|l| l.iter().map(String::as_str).collect())
         .unwrap_or_else(|| DEFAULT_INCLUDE.iter().copied().collect());
     let mut work = Investigation::open(store, opts.view, 500, scope)?;
-    let symbol = resolve_focus(&mut work, opts.focus)?;
-    let (mut definition, mut callers, mut pins_map, mut repos) =
-        (Value::Null, Vec::new(), BTreeMap::new(), Vec::new());
+    let symbols = resolve_focus(&mut work, opts.focus)?;
+    let (mut definitions, mut callers, mut pins_map, mut repos) =
+        (Vec::new(), Vec::new(), BTreeMap::new(), Vec::new());
+    let mut seen_repos = BTreeSet::new();
 
-    if let Some(ref sym) = symbol {
-        work.resolve(&BTreeSet::from([sym.clone()]))?;
-        if let Some(Some((def_bid, def_edge))) = work.definitions.get(sym).cloned() {
-            let def_row = work.rows[&def_bid].clone();
-            let def_repo = def_row["repo"].as_str().unwrap_or("").to_string();
-            let def_sha = def_row["commit"].as_str().unwrap_or("").to_string();
-            let def_path = def_edge.proof["path"].as_str().unwrap_or("");
-            let r = |i| range_1based(&def_edge.proof, i);
-            definition = json!({
-                "repo": def_repo, "sha": def_sha, "file": def_path,
-                "span": format!("{def_path}:{}:{}..{}:{}", r(0), r(1), r(2), r(3)),
-            });
-            repos.push(def_repo.clone());
-            if wanted.contains("callers") || wanted.contains("pins") {
-                let raw_refs = work.take_symbol_refs(sym, None)?;
-                let mut refs = work.checked(raw_refs)?;
-                refs.sort_by(|a, b| {
-                    (&a.1.src, a.1.proof["range"].to_string(), &a.0).cmp(&(
-                        &b.1.src,
-                        b.1.proof["range"].to_string(),
-                        &b.0,
-                    ))
-                });
-                let mut extra_repos = BTreeSet::new();
-                for (bid, edge) in refs {
-                    let row = &work.rows[&bid];
-                    let c_repo = row["repo"].as_str().unwrap_or("").to_string();
-                    let c_sha = row["commit"].as_str().unwrap_or("").to_string();
-                    let c_file = edge.proof["path"].as_str().unwrap_or("");
-                    let pin = row
-                        .get("pins")
-                        .and_then(Value::as_object)
-                        .and_then(|m| m.get(&def_repo))
-                        .and_then(Value::as_str);
-                    let er = |i| range_1based(&edge.proof, i);
-                    let mut item = json!({
-                        "repo": c_repo, "sha": c_sha, "pin": pin, "file": c_file,
-                        "line": er(0), "column": er(1), "end_line": er(2), "end_column": er(3),
+    if !symbols.is_empty() {
+        let sym_set: BTreeSet<String> = symbols.iter().cloned().collect();
+        work.resolve(&sym_set)?;
+        for sym in &symbols {
+            if let Some(Some((def_bid, def_edge))) = work.definitions.get(sym).cloned() {
+                let def_row = work.rows[&def_bid].clone();
+                let def_repo = def_row["repo"].as_str().unwrap_or("").to_string();
+                let def_sha = def_row["commit"].as_str().unwrap_or("").to_string();
+                let def_path = def_edge.proof["path"].as_str().unwrap_or("");
+                let r = |i| range_1based(&def_edge.proof, i);
+                definitions.push(json!({
+                    "symbol": sym,
+                    "repo": def_repo, "sha": def_sha, "file": def_path,
+                    "span": format!("{def_path}:{}:{}..{}:{}", r(0), r(1), r(2), r(3)),
+                }));
+                if seen_repos.insert(def_repo.clone()) {
+                    repos.push(def_repo.clone());
+                }
+                if wanted.contains("callers") || wanted.contains("pins") {
+                    let raw_refs = work.take_symbol_refs(sym, None)?;
+                    let mut refs = work.checked(raw_refs)?;
+                    refs.sort_by(|a, b| {
+                        (&a.1.src, a.1.proof["range"].to_string(), &a.0).cmp(&(
+                            &b.1.src,
+                            b.1.proof["range"].to_string(),
+                            &b.0,
+                        ))
                     });
-                    if let Some(snip) = read_snippet(opts.workspace_root, c_file, er(0) as usize) {
-                        item["snippet"] = json!(snip);
+                    let mut extra_repos = BTreeSet::new();
+                    for (bid, edge) in refs {
+                        let row = &work.rows[&bid];
+                        let c_repo = row["repo"].as_str().unwrap_or("").to_string();
+                        let c_sha = row["commit"].as_str().unwrap_or("").to_string();
+                        let c_file = edge.proof["path"].as_str().unwrap_or("");
+                        let pin = row
+                            .get("pins")
+                            .and_then(Value::as_object)
+                            .and_then(|m| m.get(&def_repo))
+                            .and_then(Value::as_str);
+                        let er = |i| range_1based(&edge.proof, i);
+                        let mut item = json!({
+                            "symbol": sym,
+                            "repo": c_repo, "sha": c_sha, "pin": pin, "file": c_file,
+                            "line": er(0), "column": er(1), "end_line": er(2), "end_column": er(3),
+                        });
+                        if let Some(snip) =
+                            read_snippet(opts.workspace_root, c_file, er(0) as usize)
+                        {
+                            item["snippet"] = json!(snip);
+                        }
+                        callers.push(item);
+                        if c_repo != def_repo {
+                            extra_repos.insert(c_repo.clone());
+                            pins_map.insert(
+                                c_repo.clone(),
+                                json!({
+                                    "repo": c_repo, "provider": def_repo, "pinned_sha": pin, "provider_sha": def_sha,
+                                    "status": if pin == Some(def_sha.as_str()) { "MATCH" } else { "PIN_MISMATCH" },
+                                }),
+                            );
+                        }
                     }
-                    callers.push(item);
-                    if c_repo != def_repo {
-                        extra_repos.insert(c_repo.clone());
-                        pins_map.insert(
-                            c_repo.clone(),
-                            json!({
-                                "repo": c_repo, "provider": def_repo, "pinned_sha": pin, "provider_sha": def_sha,
-                                "status": if pin == Some(def_sha.as_str()) { "MATCH" } else { "PIN_MISMATCH" },
-                            }),
-                        );
+                    for r in extra_repos {
+                        if seen_repos.insert(r.clone()) {
+                            repos.push(r);
+                        }
                     }
                 }
-                repos.extend(extra_repos);
             }
         }
     }
 
+    let first_symbol = symbols.first().cloned();
+    let first_def = definitions
+        .first()
+        .map(|d| {
+            json!({
+                "repo": d["repo"],
+                "sha": d["sha"],
+                "file": d["file"],
+                "span": d["span"],
+            })
+        })
+        .unwrap_or(Value::Null);
     let summary = work.summary();
     let gaps = summary["gaps"].as_array().cloned().unwrap_or_default();
     let blind_spots: Vec<String> = gaps
@@ -399,17 +429,19 @@ pub fn capsule(
             )
         })
         .collect();
-    let sym_hint = symbol
+    let sym_hint = first_symbol
         .as_deref()
-        .map(|s| s.rsplit('/').next().unwrap_or(s).trim_end_matches("()."))
+        .map(|s| scip_descriptor_tail(s).trim_end_matches("()."))
         .unwrap_or(opts.focus);
     let mut payload = json!({
         "view": opts.view,
         "focus": opts.focus,
-        "symbol": symbol,
+        "symbol": first_symbol,
+        "symbols": symbols,
         "coverage": summary["coverage"],
         "truncated": summary["truncated"],
-        "definition": definition,
+        "definition": first_def,
+        "definitions": definitions,
         "verified_callers": if wanted.contains("callers") { callers } else { Vec::new() },
         "pins": if wanted.contains("pins") { pins_map.into_values().collect::<Vec<_>>() } else { Vec::new() },
         "design_docs": if wanted.contains("design_invariants") { load_design_docs(opts.workspace_root, sym_hint) } else { Vec::new() },
@@ -474,7 +506,7 @@ fn base_params_from_scip(defs: &[(String, crate::model::Edge)]) -> BTreeMap<Stri
     let mut params: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut names = BTreeSet::new();
     for (_, edge) in defs {
-        let tail = edge.src.rsplit('/').next().unwrap_or("");
+        let tail = scip_descriptor_tail(&edge.src);
         if let Some(c) = SCIP_PARAM_RE.captures(tail) {
             params
                 .entry(c[1].to_string())
@@ -910,12 +942,23 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
         ));
     }
     let mut work = Investigation::open(store, opts.view, 500, scope)?;
-    let symbol = resolve_focus(&mut work, opts.target_symbol)?.ok_or_else(|| {
-        LinchpinError::Usage(format!(
-            "cannot resolve target symbol {:?}",
-            opts.target_symbol
-        ))
-    })?;
+    let focused = resolve_focus(&mut work, opts.target_symbol)?;
+    let symbol = match focused.as_slice() {
+        [only] => only.clone(),
+        [] => {
+            return Err(LinchpinError::Usage(format!(
+                "cannot resolve target symbol {:?}",
+                opts.target_symbol
+            )))
+        }
+        _ => {
+            return Err(LinchpinError::Usage(format!(
+                "ambiguous cursor focus {:?} matched {} symbols; pass an explicit scip: ID",
+                opts.target_symbol,
+                focused.len()
+            )))
+        }
+    };
     work.resolve(&BTreeSet::from([symbol.clone()]))?;
     let Some(Some((def_bid, _))) = work.definitions.get(&symbol).cloned() else {
         return Err(LinchpinError::Usage(format!(

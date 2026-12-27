@@ -529,6 +529,26 @@ impl<'a> Investigation<'a> {
                     self.definitions.insert(sym, Some(exact[0].clone()));
                     continue;
                 }
+                let is_namespace =
+                    parse_scip_symbol(&sym).is_some_and(|p| p.descriptor.ends_with('/'));
+                if is_namespace {
+                    let pool: Vec<(String, Edge)> = if !exact.is_empty() {
+                        exact
+                    } else {
+                        candidates
+                            .into_iter()
+                            .flat_map(BTreeMap::values)
+                            .cloned()
+                            .collect()
+                    };
+                    if let Some((first_bid, first_edge)) = pool.first() {
+                        if pool.iter().all(|(b, _)| b == first_bid) {
+                            self.definitions
+                                .insert(sym, Some((first_bid.clone(), first_edge.clone())));
+                            continue;
+                        }
+                    }
+                }
             }
             let code = if count == 0 {
                 "UNINDEXED_SYMBOL"

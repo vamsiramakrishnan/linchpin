@@ -207,57 +207,96 @@ pub fn resolve_refs(
         }
     }
     let sym_len = symbols.len();
-    let mut sym_it = symbols.into_iter();
-    let symbol_opt = sym_it.next().filter(|_| sym_it.next().is_none());
-    let Some(symbol) = symbol_opt else {
-        let code = if sym_len == 0 {
-            "NO_INDEXED_OCCURRENCE"
-        } else {
-            "AMBIGUOUS_OCCURRENCE"
-        };
+    if sym_len == 0 {
         work.gaps.insert(Gap::new(
-            code,
+            "NO_INDEXED_OCCURRENCE",
             node,
-            format!("{sym_len} global symbols at {line},{column}"),
+            format!("0 global symbols at {line},{column}"),
         ));
         return Ok(None);
-    };
+    }
     let anchor_count = anchors.len();
     if work.checked(anchors)?.len() != anchor_count {
         return Ok(None);
     }
-    let raw_refs = work.take_symbol_refs(&symbol, Some(SCAN_BUDGET))?;
-    let mut refs = work.checked(raw_refs)?;
-    refs.sort_by(|a, b| {
-        let ra =
-            a.1.proof
-                .get("range")
-                .map(|v| v.to_string())
-                .unwrap_or_default();
-        let rb =
-            b.1.proof
-                .get("range")
-                .map(|v| v.to_string())
-                .unwrap_or_default();
-        (&a.1.src, ra, &a.0).cmp(&(&b.1.src, rb, &b.0))
-    });
-    if refs.len() > work.limit {
-        work.truncated = true;
-        refs.truncate(work.limit);
-    }
-    let def_loc = work
-        .definitions
-        .get(&symbol)
-        .and_then(|opt| opt.as_ref())
-        .map(|(b, e)| location(work, b, e))
-        .unwrap_or(Value::Null);
-    let results: Vec<Value> = refs
+    let allowed_symbols: Vec<String> = symbols
         .into_iter()
-        .map(|(b, e)| location(work, &b, &e))
+        .filter(|sym| crate::engine::node_allowed(sym, work.scope, &work.denied_nodes))
         .collect();
+    if allowed_symbols.is_empty() {
+        work.gaps.insert(Gap::new(
+            "NO_INDEXED_OCCURRENCE",
+            node,
+            format!("0 global symbols at {line},{column}"),
+        ));
+        return Ok(None);
+    }
+    let sym_set: BTreeSet<String> = allowed_symbols.iter().cloned().collect();
+    work.resolve(&sym_set)?;
+
+    let mut symbols_out = Vec::with_capacity(allowed_symbols.len());
+    let mut rows_out: Vec<(String, String, Value)> = Vec::new();
+    let mut seen_refs: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    for symbol in &allowed_symbols {
+        let def_loc = work
+            .definitions
+            .get(symbol)
+            .and_then(|opt| opt.as_ref())
+            .map(|(b, e)| location(work, b, e))
+            .unwrap_or(Value::Null);
+        symbols_out.push(json!({
+            "symbol": symbol,
+            "definition": def_loc,
+        }));
+        let raw_refs = work.take_symbol_refs(symbol, Some(SCAN_BUDGET))?;
+        let refs = work.checked(raw_refs)?;
+        for (b, e) in refs {
+            let rkey = e
+                .proof
+                .get("range")
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            if !seen_refs.insert((b.clone(), e.src.clone(), symbol.clone(), rkey.clone())) {
+                continue;
+            }
+            let mut loc = location(work, &b, &e);
+            loc["symbol"] = json!(symbol);
+            rows_out.push((e.src, rkey, loc));
+        }
+    }
+    rows_out.sort_by(|a, b| {
+        let la = &a.2;
+        let lb = &b.2;
+        (
+            la["file"].as_str().unwrap_or(""),
+            la["line"].as_i64().unwrap_or(0),
+            la["column"].as_i64().unwrap_or(0),
+            la["end_line"].as_i64().unwrap_or(0),
+            la["end_column"].as_i64().unwrap_or(0),
+            la["symbol"].as_str().unwrap_or(""),
+            la["repo"].as_str().unwrap_or(""),
+            la["target"].as_str().unwrap_or(""),
+            la["commit"].as_str().unwrap_or(""),
+        )
+            .cmp(&(
+                lb["file"].as_str().unwrap_or(""),
+                lb["line"].as_i64().unwrap_or(0),
+                lb["column"].as_i64().unwrap_or(0),
+                lb["end_line"].as_i64().unwrap_or(0),
+                lb["end_column"].as_i64().unwrap_or(0),
+                lb["symbol"].as_str().unwrap_or(""),
+                lb["repo"].as_str().unwrap_or(""),
+                lb["target"].as_str().unwrap_or(""),
+                lb["commit"].as_str().unwrap_or(""),
+            ))
+    });
+    if rows_out.len() > work.limit {
+        work.truncated = true;
+        rows_out.truncate(work.limit);
+    }
+    let results: Vec<Value> = rows_out.into_iter().map(|(_, _, loc)| loc).collect();
     Ok(Some(json!({
-        "symbol": symbol,
-        "definition": def_loc,
+        "symbols": symbols_out,
         "results": results,
     })))
 }
@@ -504,7 +543,7 @@ pub fn run_refs(
     let data = if targets.is_empty() {
         work.gaps
             .insert(Gap::new("UNINDEXED", req.repo, "no selected repositories"));
-        json!({"results": []})
+        json!({"symbols": [], "results": []})
     } else {
         resolve_refs(
             &mut work,
@@ -515,7 +554,7 @@ pub fn run_refs(
             req.column,
             req.encoding,
         )?
-        .unwrap_or_else(|| json!({"results": []}))
+        .unwrap_or_else(|| json!({"symbols": [], "results": []}))
     };
     Ok(finalize_summary(&mut work, false, "references", data))
 }

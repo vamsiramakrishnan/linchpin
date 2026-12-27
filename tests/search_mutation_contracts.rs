@@ -384,7 +384,8 @@ fn resolve_refs_validates_encodings_cursor_bounds_malformed_ranges_and_ref_limit
 
     // Exact 1-based cursor conversion and half-open [start, end) range (kills 187:50 x2, 199:38).
     let hit = run_refs(&enc_store, &req(1, 2, Some("utf-16"), 10), &scope).unwrap();
-    assert_eq!(hit["symbol"], json!("scip:s1"));
+    assert!(hit.get("symbol").is_none());
+    assert_eq!(hit["symbols"][0]["symbol"], json!("scip:s1"));
     let past_end = run_refs(&enc_store, &req(1, 3, Some("utf-16"), 10), &scope).unwrap();
     assert!(has_gap(&past_end, "NO_INDEXED_OCCURRENCE"));
 
@@ -402,7 +403,12 @@ fn resolve_refs_validates_encodings_cursor_bounds_malformed_ranges_and_ref_limit
         );
         let r = run_refs(&s, &req(1, 1, None, 10), &scope).unwrap();
         if expect_match {
-            assert_eq!(r["symbol"], json!("scip:m"), "expected match for {range}");
+            assert!(r.get("symbol").is_none());
+            assert_eq!(
+                r["symbols"][0]["symbol"],
+                json!("scip:m"),
+                "expected match for {range}"
+            );
         } else {
             assert!(
                 has_gap(&r, "NO_INDEXED_OCCURRENCE"),
