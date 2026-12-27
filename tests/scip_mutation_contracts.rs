@@ -1,6 +1,9 @@
 //! Targeted contract tests killing all 10 surviving mutants in `src/scip.rs` (Phase 3D-1).
 
-use linchpin::scip::{read_scip, Diagnostic, Document, Index, Metadata, Occurrence, ToolInfo};
+use linchpin::scip::{
+    read_scip, Diagnostic, Document, Index, Metadata, Occurrence, Signature, SymbolInformation,
+    ToolInfo,
+};
 use prost::Message;
 use serde_json::json;
 use tempfile::TempDir;
@@ -174,4 +177,45 @@ fn read_scip_rejects_empty_tool_name_and_filters_only_error_diagnostics() {
     let err_res = read_scip(&p_err, "demo/pricing").unwrap();
     assert!(err_res.edges.is_empty());
     assert!(err_res.gaps.iter().any(|g| g.code == "SCIP_DIAGNOSTIC"));
+}
+
+/// scip-go gives every blank identifier in a package one symbol and lists them in a different
+/// order on each run. The stored row must not depend on that order, or `diff` reports a
+/// `signature_changed` that nobody made.
+#[test]
+fn declarations_sharing_one_symbol_merge_the_same_in_any_order() {
+    let blank = "scip-go gomod example.com/app v1.0.0 `example.com/app`/_.";
+    let declared = |kind: i32, signature: &str, doc: &str| SymbolInformation {
+        symbol: blank.to_string(),
+        documentation: vec![doc.to_string()],
+        relationships: Vec::new(),
+        kind,
+        display_name: "_".to_string(),
+        signature_documentation: Some(Signature {
+            text: signature.to_string(),
+            ..Default::default()
+        }),
+        enclosing_symbol: String::new(),
+    };
+    let declarations = [
+        declared(61, "var _ QueryOpts", "satisfies QueryOpts"),
+        declared(8, "const _ untyped bool = true", ""),
+        declared(0, "var _ struct{ ... }", "wide struct"),
+        declared(61, "var _ struct{ ... }", "other wide struct"),
+    ];
+    let orders = [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]];
+    for order in orders {
+        let dir = TempDir::new().unwrap();
+        let path = write_index(&dir, "scip-go", Vec::new());
+        let mut index = Index::decode(std::fs::read(&path).unwrap().as_slice()).unwrap();
+        index.documents[0].symbols = order.iter().map(|&i| declarations[i].clone()).collect();
+        std::fs::write(&path, index.encode_to_vec()).unwrap();
+
+        let meta = read_scip(&path, "example/app").unwrap().symbol_meta;
+        assert_eq!(meta.len(), 1, "order {order:?}");
+        assert_eq!(meta[0].kind, 8, "order {order:?}");
+        assert_eq!(meta[0].signature, "const _ untyped bool = true");
+        assert_eq!(meta[0].doc_sig, "other wide struct");
+        assert!(meta[0].sig_truncated, "order {order:?}");
+    }
 }
