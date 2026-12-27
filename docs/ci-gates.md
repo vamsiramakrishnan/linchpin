@@ -10,8 +10,8 @@ Triggered on `push` to `main` and `pull_request`. Top-level `permissions: {}`; e
 |---|---|---|---|
 | `verify` | `push`, `pull_request` | 9 min | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo nextest run --locked --all-targets --no-fail-fast`, `cargo build --locked --release`, `bash ci/rebuild.sh`, `git diff --exit-code -- examples` |
 | `security-static` | `push`, `pull_request` | 5 min | `cargo deny check`, `cargo machete .`, `cargo machete fuzz`, `zizmor .github/workflows` |
-| `pr-mutants` | `pull_request` | 9 min | `git diff "${BASE_SHA}...HEAD" -- src/ > pr.diff`, then `cargo mutants --in-diff pr.diff --test-tool nextest --baseline skip --timeout 60 -C --locked` (skips cleanly if no `src/` diff) |
-| `pr-fuzz` | `pull_request` | 9 min | `ci/affected-fuzz-targets.sh "${BASE_SHA}...HEAD"` selects affected targets; if non-empty, installs nightly + `cargo-fuzz 0.13.2`, verifies `fuzz/Cargo.lock`, and runs each target for 60s (`-max_total_time=60 -timeout=5 -rss_limit_mb=512 -max_len=65536`) |
+| `pr-mutants` | `pull_request` | 9 min per shard | `pr-mutants-plan` runs `ci/pr-mutant-shards.sh` to split the mutants in the `src/` diff into shards of about 6. `pr-mutants-shard` runs `cargo mutants --in-diff pr.diff --shard "${SHARD}" --test-tool nextest --baseline skip --timeout 60 -C --locked` on each. `pr-mutants` fails unless the plan and every shard passed. |
+| `pr-fuzz` | `pull_request` | 9 min per target | `pr-fuzz-plan` runs `ci/affected-fuzz-targets.sh "${BASE_SHA}...HEAD"` and checks `fuzz/Cargo.lock`. `pr-fuzz-target` installs nightly + `cargo-fuzz 0.13.2` and runs each affected target in its own job for 60s (`-max_total_time=60 -timeout=5 -rss_limit_mb=512 -max_len=65536`). `pr-fuzz` fails unless the plan and every target passed. |
 
 ### Pinned GitHub Action SHAs
 
