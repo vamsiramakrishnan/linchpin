@@ -2231,6 +2231,87 @@ pub fn query(store: &dyn Store, req: &QueryRequest<'_>, scope: &AuthorizedScope)
     Ok(result)
 }
 
+fn is_skipped_diff_symbol(m: &crate::model::SymbolMeta) -> bool {
+    m.kind == 16 || m.kind == 37 || m.symbol.ends_with('/') || m.join_key.ends_with('/')
+}
+
+fn normalized_effective_sig(m: &crate::model::SymbolMeta) -> String {
+    let raw = if !m.doc_sig.is_empty() {
+        m.doc_sig.as_str()
+    } else {
+        m.signature.as_str()
+    };
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn ast_hash_for_file<'a>(w: &'a Investigation<'_>, rid: &str, fnode: &str) -> Option<&'a str> {
+    w.repos.get(rid)?.iter().find_map(|row| {
+        row.get("file_ast_hashes")
+            .and_then(|m| m.get(fnode))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn merge_walk_results(mut a: Value, b: Value) -> Value {
+    let mut nodes: BTreeSet<String> = a["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(String::from)
+        .collect();
+    for n in b["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        nodes.insert(n.to_string());
+    }
+    let mut edges: Vec<Value> = a["edges"].as_array().cloned().unwrap_or_default();
+    let mut seen_edges: BTreeSet<String> = edges.iter().map(crate::model::canonical).collect();
+    for e in b["edges"].as_array().cloned().unwrap_or_default() {
+        if seen_edges.insert(crate::model::canonical(&e)) {
+            edges.push(e);
+        }
+    }
+    let mut gaps: Vec<Value> = a["gaps"].as_array().cloned().unwrap_or_default();
+    let mut seen_gaps: BTreeSet<String> = gaps.iter().map(crate::model::canonical).collect();
+    for g in b["gaps"].as_array().cloned().unwrap_or_default() {
+        if seen_gaps.insert(crate::model::canonical(&g)) {
+            gaps.push(g);
+        }
+    }
+    let trunc =
+        a["truncated"].as_bool().unwrap_or(false) || b["truncated"].as_bool().unwrap_or(false);
+    let partial =
+        a["coverage"].as_str() == Some("partial") || b["coverage"].as_str() == Some("partial");
+    a["nodes"] = json!(nodes.into_iter().collect::<Vec<_>>());
+    a["edges"] = json!(edges);
+    a["gaps"] = json!(gaps);
+    a["truncated"] = json!(trunc);
+    a["coverage"] = json!(if partial { "partial" } else { "indexed_scope" });
+    a
+}
+
+fn consumers_from_walk(res: &Value, repo: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for e in res["edges"].as_array().into_iter().flatten() {
+        if matches!(
+            e.get("kind").and_then(Value::as_str),
+            Some("references" | "implements")
+        ) {
+            if let Some(r) = e.get("repo").and_then(Value::as_str) {
+                if r != repo {
+                    out.insert(r.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn diff(
     store: &dyn Store,
     base_view: &str,
@@ -2291,6 +2372,7 @@ pub fn diff(
             })
             .collect()
     };
+    let mut inputs_changed = false;
     if changed.is_empty() && semantic_inputs(&before) != semantic_inputs(&after) {
         after.gaps.insert(Gap::new(
             "INPUTS_CHANGED",
@@ -2298,18 +2380,217 @@ pub fn diff(
             "build inputs changed without a source edit, recheck all indexed files",
         ));
         changed = all_files.into_iter().collect();
+        inputs_changed = true;
     }
 
-    let impact = |w: &mut Investigation<'_>, files: &BTreeMap<String, String>| -> Result<Value> {
-        let roots: Vec<String> = changed
-            .iter()
-            .filter(|f| files.contains_key(*f))
-            .cloned()
-            .collect();
+    let mut base_build_roots = BTreeSet::new();
+    let mut head_build_roots = BTreeSet::new();
+    let mut base_behav_roots = BTreeSet::new();
+    let mut head_behav_roots = BTreeSet::new();
+    let mut changed_symbols: Vec<Value> = Vec::new();
+
+    if inputs_changed {
+        for f in &changed {
+            if a.contains_key(f) {
+                base_build_roots.insert(f.clone());
+            }
+            if b.contains_key(f) {
+                head_build_roots.insert(f.clone());
+            }
+        }
+    } else if !changed.is_empty() {
+        let mut need_sym_diff = Vec::new();
+        for f in &changed {
+            if let (Some(ha), Some(hb)) = (
+                ast_hash_for_file(&before, &rid, f),
+                ast_hash_for_file(&after, &rid, f),
+            ) {
+                if ha == hb {
+                    // Comment/whitespace-only change with identical directives: 0 impact.
+                    continue;
+                }
+            }
+            need_sym_diff.push(f.clone());
+        }
+        if !need_sym_diff.is_empty() {
+            let base_meta_rows = before
+                .store
+                .symbol_meta_by_files(&before.scip_batches, &need_sym_diff)?;
+            let head_meta_rows = after
+                .store
+                .symbol_meta_by_files(&after.scip_batches, &need_sym_diff)?;
+            let mut base_by_file: BTreeMap<String, BTreeMap<String, crate::model::SymbolMeta>> =
+                BTreeMap::new();
+            let mut head_by_file: BTreeMap<String, BTreeMap<String, crate::model::SymbolMeta>> =
+                BTreeMap::new();
+            for (_, m) in base_meta_rows {
+                if !is_skipped_diff_symbol(&m) {
+                    base_by_file
+                        .entry(m.def_file.clone())
+                        .or_default()
+                        .insert(m.join_key.clone(), m);
+                }
+            }
+            for (_, m) in head_meta_rows {
+                if !is_skipped_diff_symbol(&m) {
+                    head_by_file
+                        .entry(m.def_file.clone())
+                        .or_default()
+                        .insert(m.join_key.clone(), m);
+                }
+            }
+
+            for f in &need_sym_diff {
+                let bm_map = base_by_file.get(f);
+                let hm_map = head_by_file.get(f);
+                let bm_empty = bm_map.is_none_or(BTreeMap::is_empty);
+                let hm_empty = hm_map.is_none_or(BTreeMap::is_empty);
+                if bm_empty && hm_empty {
+                    // Conservative fallback when no SymbolMeta exists for this file.
+                    if a.contains_key(f) {
+                        base_build_roots.insert(f.clone());
+                    }
+                    if b.contains_key(f) {
+                        head_build_roots.insert(f.clone());
+                    }
+                    changed_symbols.push(json!({
+                        "symbol": f,
+                        "classification": "file_fallback",
+                    }));
+                    continue;
+                }
+                let empty = BTreeMap::new();
+                let bmap = bm_map.unwrap_or(&empty);
+                let hmap = hm_map.unwrap_or(&empty);
+                let all_jks: BTreeSet<&String> = bmap.keys().chain(hmap.keys()).collect();
+                let add_enclosing_and_siblings =
+                    |enc: &str,
+                     src_map: &BTreeMap<String, crate::model::SymbolMeta>,
+                     roots: &mut BTreeSet<String>| {
+                        if enc.is_empty() {
+                            return;
+                        }
+                        if let Some(em) = src_map.get(enc) {
+                            roots.insert(em.symbol.clone());
+                        }
+                        for sib in src_map.values() {
+                            if sib.enclosing_type == enc {
+                                roots.insert(sib.symbol.clone());
+                            }
+                        }
+                    };
+                for jk in all_jks {
+                    match (bmap.get(jk), hmap.get(jk)) {
+                        (Some(bm), None) => {
+                            base_build_roots.insert(bm.symbol.clone());
+                            add_enclosing_and_siblings(
+                                &bm.enclosing_type,
+                                bmap,
+                                &mut base_build_roots,
+                            );
+                            changed_symbols.push(json!({
+                                "join_key": jk,
+                                "symbol": bm.symbol,
+                                "classification": "removed",
+                            }));
+                        }
+                        (None, Some(hm)) => {
+                            if !hm.enclosing_type.is_empty() {
+                                // C-6: added member impacts enclosing type + base sibling members.
+                                add_enclosing_and_siblings(
+                                    &hm.enclosing_type,
+                                    bmap,
+                                    &mut base_build_roots,
+                                );
+                                if let Some(em) = hmap.get(&hm.enclosing_type) {
+                                    head_build_roots.insert(em.symbol.clone());
+                                }
+                            }
+                            changed_symbols.push(json!({
+                                "join_key": jk,
+                                "symbol": hm.symbol,
+                                "classification": "added",
+                            }));
+                        }
+                        (Some(bm), Some(hm)) => {
+                            let sig_b = normalized_effective_sig(bm);
+                            let sig_h = normalized_effective_sig(hm);
+                            let access_changed = !bm.access_modifier.is_empty()
+                                && !hm.access_modifier.is_empty()
+                                && bm.access_modifier != hm.access_modifier;
+                            if sig_b != sig_h || bm.kind != hm.kind || access_changed {
+                                base_build_roots.insert(bm.symbol.clone());
+                                head_build_roots.insert(hm.symbol.clone());
+                                add_enclosing_and_siblings(
+                                    &bm.enclosing_type,
+                                    bmap,
+                                    &mut base_build_roots,
+                                );
+                                add_enclosing_and_siblings(
+                                    &hm.enclosing_type,
+                                    hmap,
+                                    &mut head_build_roots,
+                                );
+                                let cls = if access_changed && sig_b == sig_h {
+                                    "access_changed"
+                                } else {
+                                    "signature_changed"
+                                };
+                                changed_symbols.push(json!({
+                                    "join_key": jk,
+                                    "symbol": hm.symbol,
+                                    "classification": cls,
+                                }));
+                            } else if !bm.ast_hash.is_empty() && !hm.ast_hash.is_empty() {
+                                if bm.ast_hash != hm.ast_hash {
+                                    if bm.sig_truncated || hm.sig_truncated {
+                                        base_build_roots.insert(bm.symbol.clone());
+                                        head_build_roots.insert(hm.symbol.clone());
+                                        changed_symbols.push(json!({
+                                            "join_key": jk,
+                                            "symbol": hm.symbol,
+                                            "classification": "truncated_body_changed",
+                                        }));
+                                    } else {
+                                        base_behav_roots.insert(bm.symbol.clone());
+                                        head_behav_roots.insert(hm.symbol.clone());
+                                        changed_symbols.push(json!({
+                                            "join_key": jk,
+                                            "symbol": hm.symbol,
+                                            "classification": "behavioral_changed",
+                                        }));
+                                    }
+                                }
+                            } else if !sig_b.is_empty() {
+                                base_behav_roots.insert(bm.symbol.clone());
+                                head_behav_roots.insert(hm.symbol.clone());
+                                changed_symbols.push(json!({
+                                    "join_key": jk,
+                                    "symbol": hm.symbol,
+                                    "classification": "behavioral_changed",
+                                }));
+                            } else {
+                                base_build_roots.insert(bm.symbol.clone());
+                                head_build_roots.insert(hm.symbol.clone());
+                                changed_symbols.push(json!({
+                                    "join_key": jk,
+                                    "symbol": hm.symbol,
+                                    "classification": "file_fallback",
+                                }));
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let walk_roots = |w: &mut Investigation<'_>, roots: &BTreeSet<String>| -> Result<Value> {
         if roots.len() > limit {
             w.truncated = true;
         }
-        let bounded: Vec<String> = roots.into_iter().take(limit).collect();
+        let bounded: Vec<String> = roots.iter().take(limit).cloned().collect();
         let opts = WalkOptions {
             reverse: true,
             depth,
@@ -2320,24 +2601,55 @@ pub fn diff(
         };
         w.walk(&bounded, &opts)
     };
-    let pre = impact(&mut before, &a)?;
-    let post = impact(&mut after, &b)?;
 
-    let mut consumers = BTreeSet::new();
-    for res in [&pre, &post] {
-        for e in res["edges"].as_array().into_iter().flatten() {
-            if matches!(
-                e.get("kind").and_then(Value::as_str),
-                Some("references" | "implements")
-            ) {
-                if let Some(r) = e.get("repo").and_then(Value::as_str) {
-                    if r != repo {
-                        consumers.insert(r.to_string());
-                    }
-                }
-            }
+    let has_build = !base_build_roots.is_empty() || !head_build_roots.is_empty();
+    let has_behav = !base_behav_roots.is_empty() || !head_behav_roots.is_empty();
+    let mut build_impact = BTreeSet::new();
+    let mut behavioral_impact = BTreeSet::new();
+
+    let (pre, post) = match (has_build, has_behav) {
+        (true, false) => {
+            let p1 = walk_roots(&mut before, &base_build_roots)?;
+            let p2 = walk_roots(&mut after, &head_build_roots)?;
+            build_impact.extend(consumers_from_walk(&p1, repo));
+            build_impact.extend(consumers_from_walk(&p2, repo));
+            (p1, p2)
         }
-    }
+        (false, true) => {
+            let p1 = walk_roots(&mut before, &base_behav_roots)?;
+            let p2 = walk_roots(&mut after, &head_behav_roots)?;
+            behavioral_impact.extend(consumers_from_walk(&p1, repo));
+            behavioral_impact.extend(consumers_from_walk(&p2, repo));
+            (p1, p2)
+        }
+        (true, true) => {
+            let p1_build = walk_roots(&mut before, &base_build_roots)?;
+            let p2_build = walk_roots(&mut after, &head_build_roots)?;
+            build_impact.extend(consumers_from_walk(&p1_build, repo));
+            build_impact.extend(consumers_from_walk(&p2_build, repo));
+            let p1_behav = walk_roots(&mut before, &base_behav_roots)?;
+            let p2_behav = walk_roots(&mut after, &head_behav_roots)?;
+            behavioral_impact.extend(consumers_from_walk(&p1_behav, repo));
+            behavioral_impact.extend(consumers_from_walk(&p2_behav, repo));
+            (
+                merge_walk_results(p1_build, p1_behav),
+                merge_walk_results(p2_build, p2_behav),
+            )
+        }
+        (false, false) => {
+            let empty = BTreeSet::new();
+            (
+                walk_roots(&mut before, &empty)?,
+                walk_roots(&mut after, &empty)?,
+            )
+        }
+    };
+
+    let consumers: BTreeSet<String> = build_impact
+        .iter()
+        .chain(behavioral_impact.iter())
+        .cloned()
+        .collect();
     let truncated =
         pre["truncated"].as_bool().unwrap_or(false) || post["truncated"].as_bool().unwrap_or(false);
     let partial =
@@ -2345,8 +2657,11 @@ pub fn diff(
     Ok(json!({
         "repo": repo,
         "changed": changed,
+        "changed_symbols": changed_symbols,
         "base": pre,
         "head": post,
+        "build_impact": build_impact.into_iter().collect::<Vec<_>>(),
+        "behavioral_impact": behavioral_impact.into_iter().collect::<Vec<_>>(),
         "impacted_repos": consumers.into_iter().collect::<Vec<_>>(),
         "truncated": truncated,
         "coverage": if partial { "partial" } else { "indexed_scope" },

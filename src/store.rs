@@ -105,6 +105,13 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
         Ok(Vec::new())
     }
+    fn symbol_meta_by_files(
+        &self,
+        _batch_ids: &[String],
+        _file_nodes: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        Ok(Vec::new())
+    }
     fn skipped_files_for_batches(
         &self,
         _batch_ids: &[String],
@@ -343,6 +350,10 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
              enclosing_type TEXT NOT NULL,
              method_name TEXT NOT NULL,
              embedded_types TEXT NOT NULL,
+             def_file TEXT NOT NULL DEFAULT '',
+             ast_hash TEXT NOT NULL DEFAULT '',
+             access_modifier TEXT NOT NULL DEFAULT '',
+             sig_truncated INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (batch, join_key)
          ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS sm_enclosing ON symbol_meta(batch, enclosing_type);
@@ -359,6 +370,38 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
              PRIMARY KEY (batch, path)
          ) WITHOUT ROWID;",
     )?;
+    // Idempotent migration for pre-PR-6 symbol_meta tables.
+    let mut existing_cols = BTreeSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(symbol_meta)")?;
+        let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for n in names {
+            existing_cols.insert(n?);
+        }
+    }
+    for (col, ddl) in [
+        (
+            "def_file",
+            "ALTER TABLE symbol_meta ADD COLUMN def_file TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "ast_hash",
+            "ALTER TABLE symbol_meta ADD COLUMN ast_hash TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "access_modifier",
+            "ALTER TABLE symbol_meta ADD COLUMN access_modifier TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "sig_truncated",
+            "ALTER TABLE symbol_meta ADD COLUMN sig_truncated INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !existing_cols.contains(col) {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS sm_file ON symbol_meta(batch, def_file);")?;
     // Idempotent backfill for databases created before symbol_join_keys existed.
     let has_keys: Option<i64> = conn
         .query_row("SELECT 1 FROM symbol_join_keys LIMIT 1", [], |r| r.get(0))
@@ -500,8 +543,9 @@ impl Store for SQLiteStore {
                     let mut sm_stmt = tx.prepare_cached(
                         "INSERT OR IGNORE INTO symbol_meta(
                              batch, join_key, symbol, kind, signature, doc_sig,
-                             enclosing_type, method_name, embedded_types
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                             enclosing_type, method_name, embedded_types,
+                             def_file, ast_hash, access_modifier, sig_truncated
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     )?;
                     for m in &batch.symbol_meta {
                         let emb = serde_json::to_string(&m.embedded_types)?;
@@ -514,7 +558,11 @@ impl Store for SQLiteStore {
                             m.doc_sig,
                             m.enclosing_type,
                             m.method_name,
-                            emb
+                            emb,
+                            m.def_file,
+                            m.ast_hash,
+                            m.access_modifier,
+                            if m.sig_truncated { 1i64 } else { 0i64 },
                         ])?;
                     }
                 }
@@ -822,25 +870,17 @@ impl Store for SQLiteStore {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare_cached(
-            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name, embedded_types
+            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
+                    embedded_types, def_file, ast_hash, access_modifier, sig_truncated
              FROM symbol_meta
              WHERE batch IN (SELECT value FROM json_each(?1))
                AND join_key IN (SELECT value FROM json_each(?2))
              ORDER BY batch, join_key",
         )?;
-        let rows = stmt.query_map(params![canonical(batch_ids), canonical(join_keys)], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i32>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, String>(8)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![canonical(batch_ids), canonical(join_keys)],
+            map_meta_row,
+        )?;
         collect_symbol_meta_rows(rows)
     }
 
@@ -857,7 +897,8 @@ impl Store for SQLiteStore {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare_cached(
-            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name, embedded_types
+            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
+                    embedded_types, def_file, ast_hash, access_modifier, sig_truncated
              FROM symbol_meta
              WHERE batch IN (SELECT value FROM json_each(?1))
                AND enclosing_type IN (SELECT value FROM json_each(?2))
@@ -865,19 +906,7 @@ impl Store for SQLiteStore {
         )?;
         let rows = stmt.query_map(
             params![canonical(batch_ids), canonical(enclosing_types)],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i32>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                ))
-            },
+            map_meta_row,
         )?;
         collect_symbol_meta_rows(rows)
     }
@@ -895,7 +924,8 @@ impl Store for SQLiteStore {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare_cached(
-            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name, embedded_types
+            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
+                    embedded_types, def_file, ast_hash, access_modifier, sig_truncated
              FROM symbol_meta
              WHERE batch IN (SELECT value FROM json_each(?1))
                AND method_name IN (SELECT value FROM json_each(?2))
@@ -903,19 +933,7 @@ impl Store for SQLiteStore {
         )?;
         let rows = stmt.query_map(
             params![canonical(batch_ids), canonical(method_names)],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i32>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                ))
-            },
+            map_meta_row,
         )?;
         collect_symbol_meta_rows(rows)
     }
@@ -932,25 +950,41 @@ impl Store for SQLiteStore {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare_cached(
-            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name, embedded_types
+            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
+                    embedded_types, def_file, ast_hash, access_modifier, sig_truncated
              FROM symbol_meta
              WHERE batch IN (SELECT value FROM json_each(?1))
                AND embedded_types != '[]'
              ORDER BY batch, join_key",
         )?;
-        let rows = stmt.query_map([canonical(batch_ids)], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i32>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, String>(8)?,
-            ))
-        })?;
+        let rows = stmt.query_map([canonical(batch_ids)], map_meta_row)?;
+        collect_symbol_meta_rows(rows)
+    }
+
+    fn symbol_meta_by_files(
+        &self,
+        batch_ids: &[String],
+        file_nodes: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        if batch_ids.is_empty() || file_nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        if !has_table(&conn, "symbol_meta") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
+                    embedded_types, def_file, ast_hash, access_modifier, sig_truncated
+             FROM symbol_meta
+             WHERE batch IN (SELECT value FROM json_each(?1))
+               AND def_file IN (SELECT value FROM json_each(?2))
+             ORDER BY batch, join_key",
+        )?;
+        let rows = stmt.query_map(
+            params![canonical(batch_ids), canonical(file_nodes)],
+            map_meta_row,
+        )?;
         collect_symbol_meta_rows(rows)
     }
 
@@ -1013,7 +1047,29 @@ type RawMetaRow = (
     String,
     String,
     String,
+    String,
+    String,
+    String,
+    i64,
 );
+
+fn map_meta_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMetaRow> {
+    Ok((
+        r.get::<_, String>(0)?,
+        r.get::<_, String>(1)?,
+        r.get::<_, String>(2)?,
+        r.get::<_, i32>(3)?,
+        r.get::<_, String>(4)?,
+        r.get::<_, String>(5)?,
+        r.get::<_, String>(6)?,
+        r.get::<_, String>(7)?,
+        r.get::<_, String>(8)?,
+        r.get::<_, String>(9)?,
+        r.get::<_, String>(10)?,
+        r.get::<_, String>(11)?,
+        r.get::<_, i64>(12)?,
+    ))
+}
 
 fn collect_symbol_meta_rows<I>(rows: I) -> Result<Vec<(String, crate::model::SymbolMeta)>>
 where
@@ -1021,8 +1077,21 @@ where
 {
     let mut out = Vec::new();
     for row in rows {
-        let (batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name, emb) =
-            row?;
+        let (
+            batch,
+            join_key,
+            symbol,
+            kind,
+            signature,
+            doc_sig,
+            enclosing_type,
+            method_name,
+            emb,
+            def_file,
+            ast_hash,
+            access_modifier,
+            sig_truncated,
+        ) = row?;
         let embedded_types: Vec<String> = serde_json::from_str(&emb)?;
         out.push((
             batch,
@@ -1035,6 +1104,10 @@ where
                 enclosing_type,
                 method_name,
                 embedded_types,
+                def_file,
+                ast_hash,
+                access_modifier,
+                sig_truncated: sig_truncated != 0,
             },
         ));
     }
@@ -1315,6 +1388,23 @@ impl Store for ArtifactStore {
         for bid in batch_ids {
             for m in self.read_batch(bid)?.symbol_meta {
                 if !m.embedded_types.is_empty() {
+                    out.push((bid.clone(), m));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn symbol_meta_by_files(
+        &self,
+        batch_ids: &[String],
+        file_nodes: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        let wanted: BTreeSet<&str> = file_nodes.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for bid in batch_ids {
+            for m in self.read_batch(bid)?.symbol_meta {
+                if wanted.contains(m.def_file.as_str()) {
                     out.push((bid.clone(), m));
                 }
             }

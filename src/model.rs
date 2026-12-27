@@ -258,6 +258,14 @@ pub struct SymbolMeta {
     pub method_name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub embedded_types: Vec<String>,
+    #[serde(default)]
+    pub def_file: String,
+    #[serde(default)]
+    pub ast_hash: String,
+    #[serde(default)]
+    pub access_modifier: String,
+    #[serde(default)]
+    pub sig_truncated: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

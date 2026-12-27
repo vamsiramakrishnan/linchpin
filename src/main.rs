@@ -309,6 +309,8 @@ fn brief_diff(result: &Value) -> Value {
     };
     let (changed, changed_count) = take20("changed");
     let (impacted, impacted_count) = take20("impacted_repos");
+    let (build_imp, build_count) = take20("build_impact");
+    let (behav_imp, behav_count) = take20("behavioral_impact");
     let side_brief = |side: &str| {
         let gaps = result[side]["gaps"].as_array().cloned().unwrap_or_default();
         let gc = gaps.len();
@@ -325,6 +327,10 @@ fn brief_diff(result: &Value) -> Value {
         "truncated": result["truncated"],
         "changed": changed,
         "changed_count": changed_count,
+        "build_impact": build_imp,
+        "build_impact_count": build_count,
+        "behavioral_impact": behav_imp,
+        "behavioral_impact_count": behav_count,
         "impacted_repos": impacted,
         "impacted_repos_count": impacted_count,
         "base": side_brief("base"),

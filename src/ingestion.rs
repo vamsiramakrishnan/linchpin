@@ -237,6 +237,31 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
         .collect();
     if let Some(sources_rel) = raw.get("sources").and_then(Value::as_str) {
         let src_dir = safe_join(root, sources_rel)?;
+        let mut def_lines_by_file: BTreeMap<String, Vec<(String, i32)>> = BTreeMap::new();
+        for e in &batch.edges {
+            if e.kind == "defined_in" {
+                if let (Some(rel_p), Some(line_0)) = (
+                    e.proof.get("path").and_then(Value::as_str),
+                    e.proof
+                        .get("range")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_i64),
+                ) {
+                    def_lines_by_file
+                        .entry(rel_p.to_string())
+                        .or_default()
+                        .push((crate::model::symbol_join_key(&e.src), line_0 as i32));
+                }
+            }
+        }
+        let meta_idx_by_jk: BTreeMap<String, usize> = batch
+            .symbol_meta
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.join_key.clone(), i))
+            .collect();
+        let mut file_ast_hashes = Map::new();
         for doc in &docs {
             let f = safe_join(&src_dir, doc)?;
             if !f.is_file() {
@@ -247,7 +272,8 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
                     format!("missing indexed source: {doc}"),
                 );
             }
-            let val = sha256_hex(&fs::read(&f)?);
+            let bytes = fs::read(&f)?;
+            let val = sha256_hex(&bytes);
             if let Some(prev) = hashes.get(doc) {
                 if prev != &val {
                     return unindexed_target(
@@ -259,6 +285,29 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
                 }
             }
             hashes.insert(doc.clone(), val);
+            if let Ok(src_text) = std::str::from_utf8(&bytes) {
+                let pairs = def_lines_by_file.get(doc).map(Vec::as_slice).unwrap_or(&[]);
+                let lines: Vec<i32> = pairs.iter().map(|(_, ln)| *ln).collect();
+                let (fh_opt, decls) = crate::syntax::file_and_decl_ast_meta(doc, src_text, &lines);
+                if let Some(fh) = fh_opt {
+                    if let Ok(fnode) = file_id(repo, doc) {
+                        file_ast_hashes.insert(fnode, json!(fh));
+                    }
+                }
+                for (jk, ln) in pairs {
+                    if let (Some(idx), Some(dm)) = (meta_idx_by_jk.get(jk), decls.get(ln)) {
+                        if let Some(m) = batch.symbol_meta.get_mut(*idx) {
+                            if m.ast_hash.is_empty() {
+                                m.ast_hash = dm.ast_hash.clone();
+                                m.access_modifier = dm.access_modifier.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !file_ast_hashes.is_empty() {
+            row["file_ast_hashes"] = Value::Object(file_ast_hashes);
         }
     }
     let doc_set: BTreeSet<String> = docs.iter().cloned().collect();

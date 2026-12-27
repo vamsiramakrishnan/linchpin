@@ -276,6 +276,7 @@ fn extract_batch_and_docs(index: &Index, repo: &str) -> Result<(Batch, Vec<Strin
     }
     let mut meta_map: BTreeMap<String, SymbolMeta> = BTreeMap::new();
     let mut embeds_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut def_files: BTreeMap<String, String> = BTreeMap::new();
     let mut batch = Batch::default();
     for doc in &index.documents {
         let source = file_id(repo, &doc.relative_path)?;
@@ -320,6 +321,9 @@ fn extract_batch_and_docs(index: &Index, repo: &str) -> Result<(Batch, Vec<Strin
             let is_def = (occ.symbol_roles & ROLE_DEFINITION) != 0
                 && (occ.symbol_roles & ROLE_FORWARD_DEFINITION) == 0;
             if is_def {
+                def_files
+                    .entry(symbol_join_key(&node))
+                    .or_insert_with(|| source.clone());
                 range_defs.entry(span).or_default().push(node.clone());
                 batch
                     .edges
@@ -361,6 +365,13 @@ fn extract_batch_and_docs(index: &Index, repo: &str) -> Result<(Batch, Vec<Strin
             let mut merged: BTreeSet<String> = m.embedded_types.iter().cloned().collect();
             merged.extend(embedded_vec);
             m.embedded_types = merged.into_iter().collect();
+        }
+    }
+    for (jk, fnode) in def_files {
+        if let Some(m) = meta_map.get_mut(&jk) {
+            if m.def_file.is_empty() {
+                m.def_file = fnode;
+            }
         }
     }
     batch.symbol_meta = meta_map.into_values().collect();
@@ -471,6 +482,7 @@ fn collect_symbol_meta(
                 }
             }
         }
+        let sig_truncated = is_signature_truncated(&signature) || is_signature_truncated(&doc_sig);
         let entry = out.entry(join_key.clone()).or_insert_with(|| SymbolMeta {
             symbol: node,
             join_key,
@@ -480,12 +492,19 @@ fn collect_symbol_meta(
             enclosing_type,
             method_name,
             embedded_types: Vec::new(),
+            def_file: String::new(),
+            ast_hash: String::new(),
+            access_modifier: String::new(),
+            sig_truncated,
         });
         if entry.signature.is_empty() && !signature.is_empty() {
             entry.signature = signature;
         }
         if entry.doc_sig.is_empty() && !doc_sig.is_empty() {
             entry.doc_sig = doc_sig;
+        }
+        if sig_truncated {
+            entry.sig_truncated = true;
         }
         if entry.kind == 0 && info.kind != 0 {
             entry.kind = info.kind;
@@ -497,6 +516,29 @@ fn collect_symbol_meta(
         }
     }
     Ok(())
+}
+
+fn is_signature_truncated(sig: &str) -> bool {
+    if sig.contains("/* ... */") {
+        return true;
+    }
+    let mut rest = sig;
+    while let Some(idx) = rest.find("...") {
+        let after = &rest[idx + 3..];
+        let trimmed = after.trim_start();
+        if trimmed
+            .strip_prefix(|c: char| c.is_ascii_digit())
+            .is_some_and(|t| t.contains("more"))
+        {
+            return true;
+        }
+        let next = after.chars().next();
+        if !next.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '*')) {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 fn push_implements_edges(

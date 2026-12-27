@@ -991,3 +991,295 @@ pub fn summarize_skipped_file(rel_path: &str, source: &str) -> crate::model::Ski
         flags: flags.into_iter().collect(),
     }
 }
+
+/// Returns `true` for semantic/compiler directive comments that must affect AST hashes.
+pub fn is_directive_comment(text: &str) -> bool {
+    let t = text.trim_start();
+    const DIRECTIVES: &[&str] = &[
+        "//go:build",
+        "// +build",
+        "//go:embed",
+        "//go:linkname",
+        "//go:noinline",
+        "//go:nosplit",
+        "//go:wasmimport",
+        "//go:wasmexport",
+        "//go:generate",
+        "/// <reference",
+        "@ts-expect-error",
+        "@ts-ignore",
+        "@ts-nocheck",
+        "# type: ignore",
+    ];
+    DIRECTIVES.iter().any(|d| t.contains(d))
+}
+
+fn is_comment_node(kind: &str) -> bool {
+    matches!(kind, "comment" | "line_comment" | "block_comment")
+}
+
+fn hash_cst_node(node: Node<'_>, src: &str, hasher: &mut sha2::Sha256) {
+    use sha2::Digest;
+    let kind = node.kind();
+    if is_comment_node(kind) {
+        let txt = text_of(node, src).trim();
+        if is_directive_comment(txt) {
+            hasher.update(b"D:");
+            hasher.update(txt.as_bytes());
+            hasher.update(b"\0");
+        }
+        return;
+    }
+    let child_count = node.child_count();
+    if child_count == 0 {
+        let txt = text_of(node, src).trim();
+        if !txt.is_empty() {
+            hasher.update(b"L:");
+            hasher.update(kind.as_bytes());
+            hasher.update(b":");
+            hasher.update(txt.as_bytes());
+            hasher.update(b"\0");
+        }
+        return;
+    }
+    hasher.update(b"N:");
+    hasher.update(kind.as_bytes());
+    hasher.update(b"\0");
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        hash_cst_node(child, src, hasher);
+    }
+    hasher.update(b"E\0");
+}
+
+fn hash_node_sha256(node: Node<'_>, src: &str) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hash_cst_node(node, src, &mut hasher);
+    hex::encode(hasher.finalize())
+}
+
+/// Comment-stripped, whitespace-normalized Tree-sitter CST hash preserving compiler directives.
+/// Returns `None` on unknown language or syntax error so callers fall back conservatively.
+pub fn file_ast_hash(rel_path: &str, source: &str) -> Option<String> {
+    let lang = detect_lang(rel_path)?;
+    let tree = parse(lang, source)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    Some(hash_node_sha256(root, source))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclAstMeta {
+    pub ast_hash: String,
+    pub access_modifier: String,
+}
+
+fn is_decl_node_kind(kind: &str, lang: Lang) -> bool {
+    match lang {
+        Lang::Ts | Lang::Tsx => matches!(
+            kind,
+            "function_declaration"
+                | "generator_function_declaration"
+                | "method_definition"
+                | "method_signature"
+                | "property_signature"
+                | "public_field_definition"
+                | "field_definition"
+                | "class_declaration"
+                | "interface_declaration"
+                | "type_alias_declaration"
+                | "enum_declaration"
+                | "variable_declarator"
+                | "lexical_declaration"
+        ),
+        Lang::Go => matches!(
+            kind,
+            "function_declaration"
+                | "method_declaration"
+                | "type_spec"
+                | "const_spec"
+                | "var_spec"
+                | "field_declaration"
+                | "method_elem"
+        ),
+        Lang::Rust => matches!(
+            kind,
+            "function_item"
+                | "struct_item"
+                | "enum_item"
+                | "trait_item"
+                | "type_item"
+                | "const_item"
+                | "static_item"
+                | "impl_item"
+        ),
+        Lang::Python => matches!(kind, "function_definition" | "class_definition"),
+    }
+}
+
+fn extract_access_modifier(node: Node<'_>, src: &str, lang: Lang) -> String {
+    match lang {
+        Lang::Ts | Lang::Tsx => {
+            let mut mods = BTreeSet::new();
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                match child.kind() {
+                    "accessibility_modifier" | "override_modifier" => {
+                        let t = text_of(child, src).trim();
+                        if !t.is_empty() {
+                            mods.insert(t.to_string());
+                        }
+                    }
+                    "readonly" | "abstract" | "static" => {
+                        mods.insert(child.kind().to_string());
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(name) = node.child_by_field_name("name") {
+                if name.kind() == "private_property_identifier"
+                    || text_of(name, src).starts_with('#')
+                {
+                    mods.insert("private".to_string());
+                }
+            }
+            if node
+                .parent()
+                .is_some_and(|p| p.kind() == "export_statement")
+            {
+                mods.insert("export".to_string());
+            }
+            if matches!(
+                node.kind(),
+                "method_definition"
+                    | "method_signature"
+                    | "property_signature"
+                    | "public_field_definition"
+                    | "field_definition"
+            ) && !mods.contains("private")
+                && !mods.contains("protected")
+                && !mods.contains("public")
+            {
+                mods.insert("public".to_string());
+            }
+            mods.into_iter().collect::<Vec<_>>().join(" ")
+        }
+        Lang::Rust => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "visibility_modifier" {
+                    return text_of(child, src).trim().to_string();
+                }
+            }
+            "private".to_string()
+        }
+        Lang::Go => {
+            if let Some(name) = node.child_by_field_name("name") {
+                if is_go_exported(text_of(name, src).trim()) {
+                    "exported".to_string()
+                } else {
+                    "unexported".to_string()
+                }
+            } else {
+                String::new()
+            }
+        }
+        Lang::Python => {
+            if let Some(name) = node.child_by_field_name("name") {
+                let n = text_of(name, src).trim();
+                if n.starts_with("__") && !n.ends_with("__") {
+                    "private".to_string()
+                } else if n.starts_with('_') {
+                    "protected".to_string()
+                } else {
+                    "public".to_string()
+                }
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+fn find_enclosing_decl<'a>(root: Node<'a>, line_0: usize, lang: Lang) -> Option<Node<'a>> {
+    let mut best: Option<Node<'a>> = None;
+    let mut cur = root;
+    loop {
+        if is_decl_node_kind(cur.kind(), lang) {
+            best = Some(cur);
+        }
+        let mut cursor = cur.walk();
+        let next = cur
+            .named_children(&mut cursor)
+            .find(|c| c.start_position().row <= line_0 && line_0 <= c.end_position().row);
+        match next {
+            Some(c) if c.id() != cur.id() => cur = c,
+            _ => break,
+        }
+    }
+    if matches!(lang, Lang::Go) {
+        if let Some(decl) = best {
+            if decl.kind() == "const_spec" {
+                if let Some(parent) = decl.parent() {
+                    if parent.kind() == "const_declaration" {
+                        return Some(parent);
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Parse `source` once with Tree-sitter, returning the whole-file directive-preserving AST hash
+/// plus per-line declaration AST hashes and normalized access modifiers.
+pub fn file_and_decl_ast_meta(
+    rel_path: &str,
+    source: &str,
+    def_lines_0: &[i32],
+) -> (Option<String>, BTreeMap<i32, DeclAstMeta>) {
+    let Some(lang) = detect_lang(rel_path) else {
+        return (None, BTreeMap::new());
+    };
+    let Some(tree) = parse(lang, source) else {
+        return (None, BTreeMap::new());
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return (None, BTreeMap::new());
+    }
+    let file_hash = Some(hash_node_sha256(root, source));
+    let mut decls = BTreeMap::new();
+    for &ln in def_lines_0 {
+        if ln < 0 || decls.contains_key(&ln) {
+            continue;
+        }
+        let Some(decl) = find_enclosing_decl(root, ln as usize, lang) else {
+            continue;
+        };
+        let mut hash_target = decl;
+        if matches!(lang, Lang::Go) && decl.kind() == "const_declaration" {
+            // Hash entire const_declaration when iota is present so shifts invalidate siblings.
+            if !text_of(decl, source).contains("iota") {
+                if let Some(spec) = decl.named_children(&mut decl.walk()).find(|c| {
+                    c.start_position().row <= ln as usize && ln as usize <= c.end_position().row
+                }) {
+                    hash_target = spec;
+                }
+            }
+        }
+        let ast_hash = hash_node_sha256(hash_target, source);
+        let access_modifier = extract_access_modifier(decl, source, lang);
+        decls.insert(
+            ln,
+            DeclAstMeta {
+                ast_hash,
+                access_modifier,
+            },
+        );
+    }
+    (file_hash, decls)
+}
