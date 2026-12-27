@@ -91,6 +91,7 @@ fn unindexed_target(
     let mut batch = Batch {
         edges: vec![],
         gaps: vec![Gap::new("UNINDEXED", format!("{repo}:{target}"), why)],
+        ..Default::default()
     };
     freeze_target(&mut row, &mut batch)?;
     Ok((row, batch))
@@ -208,6 +209,7 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
                 format!("{repo}:{target}"),
                 "no eligible global occurrences",
             )],
+            ..Default::default()
         };
         fallback.gaps.extend(batch.gaps);
         freeze_target(&mut row, &mut fallback)?;

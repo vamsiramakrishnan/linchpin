@@ -96,6 +96,7 @@ fn publish_diamond_view(store: &SQLiteStore, with_cycle: bool) {
                 ),
             ],
             gaps: vec![],
+            ..Default::default()
         },
     );
     let mut b_edges = vec![
@@ -132,6 +133,7 @@ fn publish_diamond_view(store: &SQLiteStore, with_cycle: bool) {
         Batch {
             edges: b_edges,
             gaps: vec![],
+            ..Default::default()
         },
     );
     batches.insert(
@@ -158,6 +160,7 @@ fn publish_diamond_view(store: &SQLiteStore, with_cycle: bool) {
                 ),
             ],
             gaps: vec![],
+            ..Default::default()
         },
     );
     batches.insert(
@@ -184,6 +187,7 @@ fn publish_diamond_view(store: &SQLiteStore, with_cycle: bool) {
                 ),
             ],
             gaps: vec![],
+            ..Default::default()
         },
     );
     let view_name = if with_cycle { "cycle" } else { "diamond" };
@@ -949,6 +953,7 @@ fn wave_orders_downstream_node_after_cycle() {
                 ),
             ],
             gaps: vec![],
+            ..Default::default()
         },
     );
     batches.insert(
@@ -981,6 +986,7 @@ fn wave_orders_downstream_node_after_cycle() {
                 ),
             ],
             gaps: vec![],
+            ..Default::default()
         },
     );
     batches.insert(
@@ -1001,6 +1007,7 @@ fn wave_orders_downstream_node_after_cycle() {
                 ),
             ],
             gaps: vec![],
+            ..Default::default()
         },
     );
     batches.insert(
@@ -1021,6 +1028,7 @@ fn wave_orders_downstream_node_after_cycle() {
                 ),
             ],
             gaps: vec![],
+            ..Default::default()
         },
     );
     let pin_a = json!({"org/a": "a".repeat(40)});
@@ -1101,6 +1109,7 @@ fn query_hides_denied_service_in_runtime_gap_detail() {
                     "deadbeef01020304",
                     secret_svc,
                 )],
+                ..Default::default()
             },
         ),
     ]);

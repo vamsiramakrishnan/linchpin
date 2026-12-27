@@ -74,6 +74,7 @@ fn publish_view(
             ),
         ],
         gaps: vec![],
+        ..Default::default()
     };
     let mut s_edges = vec![Edge::new(
         "repo:example.org/shop",
@@ -87,6 +88,7 @@ fn publish_view(
     let s_batch = Batch {
         edges: s_edges,
         gaps: vec![],
+        ..Default::default()
     };
     let manifest = json!({
         "version": 1,
@@ -223,6 +225,7 @@ fn pr0_cross_version_refs_diff_rdeps_capsule_preserve_raw_symbols() {
                 Batch {
                     edges: vec![def_edge(SYM_SHA, p_file)],
                     gaps: vec![],
+                    ..Default::default()
                 },
             )]),
         )

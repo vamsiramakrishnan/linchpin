@@ -243,10 +243,29 @@ impl Gap {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolMeta {
+    pub symbol: String,
+    pub join_key: String,
+    pub kind: i32,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default)]
+    pub doc_sig: String,
+    #[serde(default)]
+    pub enclosing_type: String,
+    #[serde(default)]
+    pub method_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedded_types: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Batch {
     pub edges: Vec<Edge>,
     pub gaps: Vec<Gap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_meta: Vec<SymbolMeta>,
 }
 
 /// Read `LINCHPIN_<suffix>`, falling back to legacy `DEPWALK_<suffix>` when unset.

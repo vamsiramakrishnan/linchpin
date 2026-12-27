@@ -88,6 +88,7 @@ fn roaring_candidate_ref_batches_distinguishes_distinct_symbols() {
             json!({}),
         )],
         gaps: Vec::new(),
+        ..Default::default()
     };
     let b2 = Batch {
         edges: vec![Edge::new(
@@ -97,6 +98,7 @@ fn roaring_candidate_ref_batches_distinguishes_distinct_symbols() {
             json!({}),
         )],
         gaps: Vec::new(),
+        ..Default::default()
     };
     store
         .publish(
@@ -233,6 +235,7 @@ fn publish_does_not_mutate_facts_of_existing_immutable_batch() {
                 Batch {
                     edges: vec![e1.clone()],
                     gaps: Vec::new(),
+                    ..Default::default()
                 },
             )]),
         )
@@ -246,6 +249,7 @@ fn publish_does_not_mutate_facts_of_existing_immutable_batch() {
                 Batch {
                     edges: vec![e1, e2],
                     gaps: Vec::new(),
+                    ..Default::default()
                 },
             )]),
         )

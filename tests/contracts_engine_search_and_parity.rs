@@ -365,6 +365,7 @@ fn publish_gap_fixture(store: &dyn Store, gaps: &BTreeSet<Gap>) {
         Batch {
             edges: vec![pricing_edge.clone()],
             gaps: gap_vec.clone(),
+            ..Default::default()
         },
     );
     base_batches.insert(
@@ -372,6 +373,7 @@ fn publish_gap_fixture(store: &dyn Store, gaps: &BTreeSet<Gap>) {
         Batch {
             edges: vec![shop_edge],
             gaps: Vec::new(),
+            ..Default::default()
         },
     );
     let base_manifest = json!({
@@ -413,6 +415,7 @@ fn publish_gap_fixture(store: &dyn Store, gaps: &BTreeSet<Gap>) {
         Batch {
             edges: vec![pricing_edge],
             gaps: gap_vec,
+            ..Default::default()
         },
     );
     let head_manifest = json!({

@@ -362,6 +362,7 @@ fn take_and_exists_stop_on_first_exhausted_lookup() {
                 Batch {
                     edges: sbom,
                     gaps: Vec::new(),
+                    ..Default::default()
                 },
             )]),
         )
@@ -486,6 +487,7 @@ fn runtime_deployment_mismatch_triggers_only_from_runtime_evidence_batches() {
                     Batch {
                         edges: rt,
                         gaps: Vec::new(),
+                        ..Default::default()
                     },
                 ),
             ]),
@@ -567,6 +569,7 @@ fn repository_projection_returns_cross_repo_edges_and_drops_self_loops_and_unind
                     Batch {
                         edges: b_p,
                         gaps: Vec::new(),
+                        ..Default::default()
                     },
                 ),
                 (
@@ -574,6 +577,7 @@ fn repository_projection_returns_cross_repo_edges_and_drops_self_loops_and_unind
                     Batch {
                         edges: b_s,
                         gaps: Vec::new(),
+                        ..Default::default()
                     },
                 ),
             ]),
@@ -725,6 +729,7 @@ fn walk_path_stops_at_destination_and_deps_marks_limit_truncation_with_remaining
                 Batch {
                     edges: sbom,
                     gaps: Vec::new(),
+                    ..Default::default()
                 },
             )]),
         )
@@ -834,6 +839,7 @@ fn query_validates_kinds_and_blast_populates_non_evidence_impacted_repos() {
                     Batch {
                         edges: b_s,
                         gaps: Vec::new(),
+                        ..Default::default()
                     },
                 ),
                 (
@@ -841,6 +847,7 @@ fn query_validates_kinds_and_blast_populates_non_evidence_impacted_repos() {
                     Batch {
                         edges: b_ev,
                         gaps: Vec::new(),
+                        ..Default::default()
                     },
                 ),
             ]),

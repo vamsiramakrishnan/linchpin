@@ -124,6 +124,7 @@ fn investigation_exists_hides_nodes_only_connected_to_denied_repo() {
                     json!({}),
                 )],
                 gaps: vec![],
+                ..Default::default()
             },
         ),
     ]);
@@ -280,6 +281,7 @@ fn runtime_deployment_mismatch_ignores_denied_service_edges() {
                     ),
                 ],
                 gaps: vec![],
+                ..Default::default()
             },
         ),
     ]);
@@ -427,6 +429,7 @@ fn b5_blocks_percent_encoded_raw_at_unencoded_contract_and_delimiter_leaks() {
                     ),
                 ],
                 gaps: vec![],
+                ..Default::default()
             },
         ),
     ]);
@@ -628,6 +631,7 @@ fn b5_walk_and_runtime_runs_do_not_leak_truncation_from_denied_edges() {
             Batch {
                 edges: supply_edges,
                 gaps: vec![],
+                ..Default::default()
             },
         ),
         (
@@ -635,6 +639,7 @@ fn b5_walk_and_runtime_runs_do_not_leak_truncation_from_denied_edges() {
             Batch {
                 edges: rt_edges,
                 gaps: vec![],
+                ..Default::default()
             },
         ),
     ]);
@@ -723,6 +728,7 @@ fn b5_exists_finds_allowed_edge_behind_1001_denied_edges() {
             Batch {
                 edges,
                 gaps: vec![],
+                ..Default::default()
             },
         ),
     ]);

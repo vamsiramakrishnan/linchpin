@@ -281,6 +281,409 @@ pub struct Investigation<'a> {
     max_scan: usize,
     deployment_versions: BTreeMap<String, BTreeSet<String>>,
     batch_pkg_versions: BTreeMap<String, PackageVersionsMap>,
+    embed_cache: Option<BTreeMap<String, Vec<String>>>,
+    embed_rev_cache: Option<BTreeMap<String, Vec<String>>>,
+    embed_sym_cache: Option<BTreeMap<String, String>>,
+    non_alias_type_cache: BTreeMap<String, Option<bool>>,
+}
+
+fn go_pkg_of(join_key_or_sym: &str) -> String {
+    let raw = join_key_or_sym
+        .strip_prefix("scip-join:")
+        .or_else(|| join_key_or_sym.strip_prefix("scip:"))
+        .unwrap_or(join_key_or_sym);
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut spaces = 0usize;
+    let needed = if join_key_or_sym.starts_with("scip-join:") {
+        3
+    } else {
+        4
+    };
+    while i < bytes.len() && spaces < needed {
+        if bytes[i] == b' ' {
+            if bytes.get(i + 1) == Some(&b' ') {
+                i += 2;
+                continue;
+            }
+            spaces += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let desc = &raw[start..];
+    let mut in_bt = false;
+    let mut last_slash = 0usize;
+    let mut chars = desc.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        if in_bt {
+            if c == '`' {
+                if chars.peek().is_some_and(|(_, n)| *n == '`') {
+                    chars.next();
+                } else {
+                    in_bt = false;
+                }
+            }
+        } else if c == '`' {
+            in_bt = true;
+        } else if c == '/' {
+            last_slash = idx;
+        }
+    }
+    desc[..last_slash].trim_matches('`').to_string()
+}
+
+fn go_is_exported(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase)
+}
+
+fn short_type_name(sym: &str) -> String {
+    let pkg = go_pkg_of(sym);
+    let pkg_short = pkg.rsplit('/').next().unwrap_or(&pkg);
+    let ty = crate::model::scip_descriptor_tail(sym)
+        .trim_end_matches('#')
+        .trim_matches('`');
+    if pkg_short.is_empty() {
+        ty.to_string()
+    } else {
+        format!("{pkg_short}.{ty}")
+    }
+}
+
+fn method_join_key_for_type(type_join_key: &str, method_name: &str) -> String {
+    format!("{type_join_key}{method_name}.")
+}
+
+/// Split `s` on commas at nesting depth 0 across `()`, `[]`, `{}`.
+fn go_split_top_level(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let seg = s[start..i].trim();
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, c) in s[open_idx..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_idx + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Count Go parameters/results accounting for grouped names like `a, b int` and variadic `...T`.
+/// In Go, either all items in a param list are unnamed types or each named group carries its type
+/// on the last comma-separated segment of that group.
+fn count_go_params(inner: &str) -> (usize, bool) {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return (0, false);
+    }
+    let parts = go_split_top_level(trimmed);
+    if parts.is_empty() {
+        return (0, false);
+    }
+    let variadic = parts.last().is_some_and(|p| {
+        p.starts_with("...")
+            || p.split_whitespace()
+                .last()
+                .is_some_and(|t| t.starts_with("..."))
+    });
+    (parts.len(), variadic)
+}
+
+fn go_pkg_prefix(join_key_or_sym: &str) -> String {
+    let tail = crate::model::scip_descriptor_tail(join_key_or_sym);
+    match join_key_or_sym.strip_suffix(tail) {
+        Some(prefix) if prefix.ends_with('/') => prefix.to_string(),
+        _ => String::new(),
+    }
+}
+
+struct GoMethodSig {
+    param_count: usize,
+    variadic: bool,
+    result_count: usize,
+    result_types: Vec<Option<(String, String)>>,
+}
+
+fn is_go_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn parse_go_wrapper_and_ident(raw: &str) -> Option<(String, String)> {
+    let mut rest = raw.trim();
+    if rest.is_empty()
+        || rest.contains('.')
+        || rest.contains('(')
+        || rest.contains('{')
+        || rest.contains(' ')
+        || rest.contains('\t')
+        || rest.starts_with("map[")
+        || rest.starts_with("chan")
+        || rest.starts_with("func")
+        || rest.starts_with("struct")
+        || rest.starts_with("interface")
+    {
+        return None;
+    }
+    let mut wrapper = String::new();
+    loop {
+        if let Some(after) = rest.strip_prefix('*') {
+            wrapper.push('*');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("[]") {
+            wrapper.push_str("[]");
+            rest = after;
+        } else {
+            break;
+        }
+    }
+    if !is_go_ident(rest) {
+        return None;
+    }
+    Some((wrapper, rest.to_string()))
+}
+
+fn parse_go_result_types(ret: &str) -> (usize, Vec<Option<(String, String)>>) {
+    if ret.is_empty() {
+        return (0, Vec::new());
+    }
+    if !ret.starts_with('(') {
+        return (1, vec![parse_go_wrapper_and_ident(ret)]);
+    }
+    let Some(rclose) = find_matching_paren(ret, 0) else {
+        return (0, Vec::new());
+    };
+    let parts = go_split_top_level(&ret[1..rclose]);
+    if parts.is_empty() {
+        return (0, Vec::new());
+    }
+    let has_named = parts.iter().any(|p| p.contains(char::is_whitespace));
+    if !has_named {
+        let parsed = parts
+            .iter()
+            .map(|p| parse_go_wrapper_and_ident(p))
+            .collect();
+        return (parts.len(), parsed);
+    }
+    // Named result list (e.g. `(n int, err error)` or `(a, b int)`): propagate trailing types right-to-left.
+    let mut out = vec![None; parts.len()];
+    let mut current_type: Option<(String, String)> = None;
+    for (idx, part) in parts.iter().enumerate().rev() {
+        let trimmed = part.trim();
+        let toks: Vec<&str> = trimmed.split_whitespace().collect();
+        if toks.len() >= 2 {
+            // Complex multi-token types fail closed.
+            let ty_tok = if toks.len() == 2 && is_go_ident(toks[0]) {
+                parse_go_wrapper_and_ident(toks[1])
+            } else {
+                None
+            };
+            current_type = ty_tok.clone();
+            out[idx] = ty_tok;
+        } else if toks.len() == 1 && is_go_ident(toks[0]) {
+            out[idx] = current_type.clone();
+        } else {
+            current_type = None;
+            out[idx] = None;
+        }
+    }
+    (parts.len(), out)
+}
+
+/// Parse arity and simple nominal return types from a Go `scip-go` method signature such as
+/// `func (*DB).Delete(ctx context.Context, mint, maxt int64, ms ...*labels.Matcher) error`.
+/// Returns `None` on unrecognized syntax (callers must fail closed and treat as compatible).
+fn go_method_sig_info(sig: &str) -> Option<GoMethodSig> {
+    let rest = sig.trim().strip_prefix("func ")?.trim_start();
+    // Skip receiver `(...)` if present and require `func (Recv).Method(...)` syntax.
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close = find_matching_paren(rest, 0)?;
+    let after_recv = rest[close + 1..].trim_start();
+    if !after_recv.starts_with('.') {
+        return None;
+    }
+    let params_open = after_recv.find('(')?;
+    let params_close = find_matching_paren(after_recv, params_open)?;
+    let params_inner = &after_recv[params_open + 1..params_close];
+    let (param_count, variadic) = count_go_params(params_inner);
+    let ret = after_recv[params_close + 1..].trim();
+    if ret.starts_with('(') && find_matching_paren(ret, 0).is_none() {
+        return None;
+    }
+    let (result_count, result_types) = parse_go_result_types(ret);
+    Some(GoMethodSig {
+        param_count,
+        variadic,
+        result_count,
+        result_types,
+    })
+}
+
+fn canonical_go_builtin(name: &str) -> Option<&'static str> {
+    match name {
+        "bool" => Some("bool"),
+        "string" => Some("string"),
+        "error" => Some("error"),
+        "int" => Some("int"),
+        "int8" => Some("int8"),
+        "int16" => Some("int16"),
+        "int32" | "rune" => Some("int32"),
+        "int64" => Some("int64"),
+        "uint" => Some("uint"),
+        "uint8" | "byte" => Some("uint8"),
+        "uint16" => Some("uint16"),
+        "uint32" => Some("uint32"),
+        "uint64" => Some("uint64"),
+        "uintptr" => Some("uintptr"),
+        "float32" => Some("float32"),
+        "float64" => Some("float64"),
+        "complex64" => Some("complex64"),
+        "complex128" => Some("complex128"),
+        _ => None,
+    }
+}
+
+fn is_defined_nominal_go_type(sig: &str, name: &str) -> bool {
+    let first = sig.lines().next().unwrap_or("").trim();
+    let Some(after) = first
+        .strip_prefix("type ")
+        .and_then(|s| s.strip_prefix(name))
+    else {
+        return false;
+    };
+    if after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let rest = after.trim_start();
+    if rest.is_empty() || rest.starts_with('=') {
+        return false;
+    }
+    let before_brace = rest.split('{').next().unwrap_or(rest);
+    !before_brace.contains(" = ")
+}
+
+/// Sound Go interface-method signature compatibility check: returns `false` only when BOTH
+/// signatures parse cleanly and either their `(param_count, variadic, result_count)` differ or
+/// a return slot holds provably distinct unshadowed builtins or local non-alias defined types
+/// in the same defining Go package. Fails closed (`true`) on aliases, `any`, and complex syntax.
+fn go_sigs_compatible(
+    iface_sig: &str,
+    iface_pkg_prefix: &str,
+    impl_sig: &str,
+    impl_pkg_prefix: &str,
+    type_cache: &BTreeMap<String, Option<bool>>,
+) -> bool {
+    let (Some(a), Some(b)) = (go_method_sig_info(iface_sig), go_method_sig_info(impl_sig)) else {
+        return true;
+    };
+    if (a.param_count, a.variadic, a.result_count) != (b.param_count, b.variadic, b.result_count) {
+        return false;
+    }
+    for (ra, rb) in a.result_types.iter().zip(b.result_types.iter()) {
+        let (Some((wa, na)), Some((wb, nb))) = (ra, rb) else {
+            continue;
+        };
+        let ka = if iface_pkg_prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{iface_pkg_prefix}{na}#")
+        };
+        let kb = if impl_pkg_prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{impl_pkg_prefix}{nb}#")
+        };
+        let st_a = type_cache.get(&ka).copied().flatten();
+        let st_b = type_cache.get(&kb).copied().flatten();
+        if let (Some(ca), Some(cb)) = (canonical_go_builtin(na), canonical_go_builtin(nb)) {
+            if st_a.is_none() && st_b.is_none() && (wa != wb || ca != cb) {
+                return false;
+            }
+        }
+        if !iface_pkg_prefix.is_empty()
+            && iface_pkg_prefix == impl_pkg_prefix
+            && st_a == Some(true)
+            && st_b == Some(true)
+            && (wa != wb || na != nb)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_promoted_methods(
+    root: &str,
+    direct: &BTreeMap<String, BTreeMap<String, (String, String)>>,
+    fwd: Option<&BTreeMap<String, Vec<String>>>,
+) -> BTreeMap<String, (String, String)> {
+    let mut out = BTreeMap::new();
+    let mut visited = BTreeSet::from([root.to_string()]);
+    let mut stack = vec![root.to_string()];
+    for _ in 0..8 {
+        if stack.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for cur in stack {
+            if let Some(ms) = direct.get(&cur) {
+                for (mn, val) in ms {
+                    out.entry(mn.clone()).or_insert_with(|| val.clone());
+                }
+            }
+            if let Some(children) = fwd.and_then(|m| m.get(&cur)) {
+                for c in children {
+                    if visited.insert(c.clone()) {
+                        next.push(c.clone());
+                    }
+                }
+            }
+        }
+        stack = next;
+    }
+    out
 }
 
 impl<'a> Investigation<'a> {
@@ -397,6 +800,10 @@ impl<'a> Investigation<'a> {
             max_scan: (limit.saturating_mul(10)).max(1000),
             deployment_versions: BTreeMap::new(),
             batch_pkg_versions: BTreeMap::new(),
+            embed_cache: None,
+            embed_rev_cache: None,
+            embed_sym_cache: None,
+            non_alias_type_cache: BTreeMap::new(),
         })
     }
 
@@ -529,24 +936,13 @@ impl<'a> Investigation<'a> {
                     self.definitions.insert(sym, Some(exact[0].clone()));
                     continue;
                 }
-                let is_namespace =
-                    parse_scip_symbol(&sym).is_some_and(|p| p.descriptor.ends_with('/'));
-                if is_namespace {
-                    let pool: Vec<(String, Edge)> = if !exact.is_empty() {
-                        exact
-                    } else {
-                        candidates
-                            .into_iter()
-                            .flat_map(BTreeMap::values)
-                            .cloned()
-                            .collect()
-                    };
-                    if let Some((first_bid, first_edge)) = pool.first() {
-                        if pool.iter().all(|(b, _)| b == first_bid) {
-                            self.definitions
-                                .insert(sym, Some((first_bid.clone(), first_edge.clone())));
-                            continue;
-                        }
+                let is_go_init = parse_scip_symbol(&sym)
+                    .is_some_and(|p| p.manager == "gomod" && p.descriptor.ends_with("/init()."));
+                if is_go_init && !exact.is_empty() {
+                    let first_bid = &exact[0].0;
+                    if exact.iter().all(|(b, _)| b == first_bid) {
+                        self.definitions.insert(sym, Some(exact[0].clone()));
+                        continue;
                     }
                 }
             }
@@ -763,6 +1159,490 @@ impl<'a> Investigation<'a> {
         let implementers = bfs(self, true)?;
         let interfaces = bfs(self, false)?;
         Ok((implementers, interfaces))
+    }
+
+    fn ensure_embed_caches(&mut self) -> Result<()> {
+        if self.embed_cache.is_some() {
+            return Ok(());
+        }
+        let rows = self.store.symbol_meta_with_embeds(&self.scip_batches)?;
+        let mut fwd: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut rev: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut syms: BTreeMap<String, String> = BTreeMap::new();
+        for (_, m) in rows {
+            syms.entry(m.join_key.clone()).or_insert(m.symbol);
+            let e = fwd.entry(m.join_key.clone()).or_default();
+            for target in m.embedded_types {
+                if !e.contains(&target) {
+                    e.push(target.clone());
+                }
+                let r = rev.entry(target).or_default();
+                if !r.contains(&m.join_key) {
+                    r.push(m.join_key.clone());
+                }
+            }
+        }
+        self.embed_cache = Some(fwd);
+        self.embed_rev_cache = Some(rev);
+        self.embed_sym_cache = Some(syms);
+        Ok(())
+    }
+
+    fn transitive_embed_closure(&mut self, root_key: &str) -> Result<Vec<String>> {
+        self.ensure_embed_caches()?;
+        let fwd = self.embed_cache.as_ref();
+        let mut visited = BTreeSet::from([root_key.to_string()]);
+        let mut frontier = vec![root_key.to_string()];
+        for _ in 0..8 {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for k in frontier {
+                if let Some(children) = fwd.and_then(|m| m.get(&k)) {
+                    for c in children {
+                        if visited.insert(c.clone()) {
+                            next.push(c.clone());
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+        Ok(visited.into_iter().collect())
+    }
+
+    fn reverse_embed_closure(&mut self, roots: &[String]) -> Result<BTreeSet<String>> {
+        self.ensure_embed_caches()?;
+        let rev = self.embed_rev_cache.as_ref();
+        let mut visited: BTreeSet<String> = roots.iter().cloned().collect();
+        let mut frontier: Vec<String> = roots.to_vec();
+        for _ in 0..8 {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for k in frontier {
+                if let Some(parents) = rev.and_then(|m| m.get(&k)) {
+                    for p in parents {
+                        if visited.insert(p.clone()) {
+                            next.push(p.clone());
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+        Ok(visited)
+    }
+
+    /// Detect Go interface/type method-set matches missing an explicit SCIP `implements` link
+    /// (PR 4 `MISSING_IMPLEMENTATION_LINK`). Evaluates only within `self.scip_batches` (B5-safe),
+    /// resolves Go embeds transitively, and enforces Go package visibility for unexported methods.
+    pub fn missing_impl_gaps(&mut self, sym: &str, linked_keys: &BTreeSet<String>) -> Result<()> {
+        if !sym.starts_with("scip:") || self.scip_batches.is_empty() {
+            return Ok(());
+        }
+        let sym_key = symbol_join_key(sym);
+        let meta_rows = self
+            .store
+            .symbol_meta_by_join_keys(&self.scip_batches, std::slice::from_ref(&sym_key))?;
+        let Some((_, meta)) = meta_rows.into_iter().next() else {
+            return Ok(());
+        };
+        let (is_iface_side, type_key, queried_method) = match meta.kind {
+            21 => (true, meta.join_key.clone(), None),
+            67 if !meta.enclosing_type.is_empty() && !meta.method_name.is_empty() => (
+                true,
+                meta.enclosing_type.clone(),
+                Some(meta.method_name.clone()),
+            ),
+            49 | 7 => (false, meta.join_key.clone(), None),
+            26 if !meta.enclosing_type.is_empty() && !meta.method_name.is_empty() => (
+                false,
+                meta.enclosing_type.clone(),
+                Some(meta.method_name.clone()),
+            ),
+            _ => return Ok(()),
+        };
+
+        let type_closure = self.transitive_embed_closure(&type_key)?;
+        let own_method_rows = self
+            .store
+            .symbol_meta_by_enclosing(&self.scip_batches, &type_closure)?;
+        // Also collect linked symbol keys at the type level if querying a method.
+        let mut all_linked = linked_keys.clone();
+        if queried_method.is_some() {
+            let t_rows = self
+                .store
+                .symbol_meta_by_join_keys(&self.scip_batches, std::slice::from_ref(&type_key))?;
+            if let Some((_, t_meta)) = t_rows.into_iter().next() {
+                let (t_impls, t_ifaces) = self.related_implements(&t_meta.symbol)?;
+                for x in t_impls.into_iter().chain(t_ifaces) {
+                    all_linked.insert(symbol_join_key(&x));
+                }
+            }
+        }
+
+        if is_iface_side {
+            // Required method name -> (defining interface join_key, signature), shortest embed depth wins.
+            let mut direct_req: BTreeMap<String, BTreeMap<String, (String, String)>> =
+                BTreeMap::new();
+            for (_, m) in &own_method_rows {
+                if (m.kind == 67 || m.kind == 66) && !m.method_name.is_empty() {
+                    direct_req
+                        .entry(m.enclosing_type.clone())
+                        .or_default()
+                        .entry(m.method_name.clone())
+                        .or_insert_with(|| (m.enclosing_type.clone(), m.signature.clone()));
+                }
+            }
+            let req_methods =
+                collect_promoted_methods(&type_key, &direct_req, self.embed_cache.as_ref());
+            if req_methods.is_empty() {
+                return Ok(());
+            }
+            let req_names: Vec<String> = req_methods.keys().cloned().collect();
+            let matching_rows = self
+                .store
+                .symbol_meta_by_method_names(&self.scip_batches, &req_names)?;
+            let seed_types: Vec<String> = matching_rows
+                .into_iter()
+                .filter(|(_, m)| {
+                    (m.kind == 26 || m.kind == 67 || m.kind == 66)
+                        && !m.enclosing_type.is_empty()
+                        && m.enclosing_type != type_key
+                })
+                .map(|(_, m)| m.enclosing_type)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if seed_types.is_empty() {
+                return Ok(());
+            }
+            let cand_types = self.reverse_embed_closure(&seed_types)?;
+            // Expand all embedded types of candidates in one batched closure walk.
+            let mut all_needed_enc: BTreeSet<String> = cand_types.clone();
+            self.ensure_embed_caches()?;
+            let mut frontier: Vec<String> = cand_types.iter().cloned().collect();
+            for _ in 0..8 {
+                if frontier.is_empty() {
+                    break;
+                }
+                let mut next = Vec::new();
+                for k in frontier {
+                    if let Some(children) = self.embed_cache.as_ref().and_then(|m| m.get(&k)) {
+                        for c in children {
+                            if all_needed_enc.insert(c.clone()) {
+                                next.push(c.clone());
+                            }
+                        }
+                    }
+                }
+                frontier = next;
+            }
+            let enc_vec: Vec<String> = all_needed_enc.into_iter().collect();
+            let all_m_rows = self
+                .store
+                .symbol_meta_by_enclosing(&self.scip_batches, &enc_vec)?;
+            let mut direct_methods: BTreeMap<String, BTreeMap<String, (String, String)>> =
+                BTreeMap::new();
+            for (_, m) in all_m_rows {
+                if (m.kind == 26 || m.kind == 67 || m.kind == 66) && !m.method_name.is_empty() {
+                    let owner = m.enclosing_type.clone();
+                    direct_methods
+                        .entry(m.enclosing_type)
+                        .or_default()
+                        .entry(m.method_name)
+                        .or_insert((owner, m.signature));
+                }
+            }
+            let cand_vec: Vec<String> = cand_types.into_iter().collect();
+            let cand_meta_rows = self
+                .store
+                .symbol_meta_by_join_keys(&self.scip_batches, &cand_vec)?;
+            let cand_meta: BTreeMap<String, (String, i32)> = cand_meta_rows
+                .into_iter()
+                .map(|(_, m)| (m.join_key, (m.symbol, m.kind)))
+                .collect();
+
+            // Batch-preload nominal Go return type metadata for all referenced methods in one query.
+            let mut preload_items: Vec<(&str, &str)> = Vec::new();
+            for (iowner, isig) in req_methods.values() {
+                preload_items.push((iowner.as_str(), isig.as_str()));
+            }
+            for methods in direct_methods.values() {
+                for (cowner, csig) in methods.values() {
+                    preload_items.push((cowner.as_str(), csig.as_str()));
+                }
+            }
+            self.preload_go_return_types(preload_items)?;
+
+            let mut missing_names = BTreeSet::new();
+            for ckey in cand_vec {
+                if ckey == type_key || all_linked.contains(&ckey) {
+                    continue;
+                }
+                if let Some(ref mname) = queried_method {
+                    if all_linked.contains(&method_join_key_for_type(&ckey, mname))
+                        || all_linked.contains(&format!("{ckey}{mname}()."))
+                    {
+                        continue;
+                    }
+                }
+                let Some((csym, ckind)) = cand_meta.get(&ckey) else {
+                    continue;
+                };
+                if !matches!(*ckind, 49 | 7 | 21 | 50 | 0) {
+                    continue;
+                }
+                // Check Go visibility for unexported interface methods.
+                let cpkg = go_pkg_of(&ckey);
+                let visible = req_methods
+                    .iter()
+                    .all(|(mn, (iowner, _))| go_is_exported(mn) || cpkg == go_pkg_of(iowner));
+                if !visible {
+                    continue;
+                }
+                if !node_allowed(csym, self.scope, &self.denied_nodes) {
+                    continue;
+                }
+                let promoted =
+                    collect_promoted_methods(&ckey, &direct_methods, self.embed_cache.as_ref());
+                if req_methods.iter().all(|(mn, (iowner, isig))| {
+                    promoted.get(mn).is_some_and(|(cowner, csig)| {
+                        go_sigs_compatible(
+                            isig,
+                            &go_pkg_prefix(iowner),
+                            csig,
+                            &go_pkg_prefix(cowner),
+                            &self.non_alias_type_cache,
+                        )
+                    })
+                }) {
+                    missing_names.insert(short_type_name(csym));
+                }
+            }
+            self.insert_missing_impl_gaps(sym, "implementer", missing_names);
+        } else {
+            // Concrete type or method -> find unlinked interfaces whose method set is satisfied.
+            // Use BFS shortest-depth promotion so outer struct methods shadow embedded ones.
+            let mut direct_own: BTreeMap<String, BTreeMap<String, (String, String)>> =
+                BTreeMap::new();
+            for (_, m) in &own_method_rows {
+                if (m.kind == 26 || m.kind == 67 || m.kind == 66) && !m.method_name.is_empty() {
+                    direct_own
+                        .entry(m.enclosing_type.clone())
+                        .or_default()
+                        .entry(m.method_name.clone())
+                        .or_insert_with(|| (m.enclosing_type.clone(), m.signature.clone()));
+                }
+            }
+            let promoted_t =
+                collect_promoted_methods(&type_key, &direct_own, self.embed_cache.as_ref());
+            if promoted_t.is_empty() {
+                return Ok(());
+            }
+            let search_names: Vec<String> = match &queried_method {
+                Some(mn) => vec![mn.clone()],
+                None => promoted_t.keys().cloned().collect(),
+            };
+            let matching_rows = self
+                .store
+                .symbol_meta_by_method_names(&self.scip_batches, &search_names)?;
+            let seed_ifaces: Vec<String> = matching_rows
+                .into_iter()
+                .filter(|(_, m)| {
+                    (m.kind == 67 || m.kind == 66)
+                        && !m.enclosing_type.is_empty()
+                        && m.enclosing_type != type_key
+                })
+                .map(|(_, m)| m.enclosing_type)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if seed_ifaces.is_empty() {
+                return Ok(());
+            }
+            let cand_ifaces = self.reverse_embed_closure(&seed_ifaces)?;
+            let mut all_needed_enc: BTreeSet<String> = cand_ifaces.clone();
+            self.ensure_embed_caches()?;
+            let mut frontier: Vec<String> = cand_ifaces.iter().cloned().collect();
+            for _ in 0..8 {
+                if frontier.is_empty() {
+                    break;
+                }
+                let mut next = Vec::new();
+                for k in frontier {
+                    if let Some(children) = self.embed_cache.as_ref().and_then(|m| m.get(&k)) {
+                        for c in children {
+                            if all_needed_enc.insert(c.clone()) {
+                                next.push(c.clone());
+                            }
+                        }
+                    }
+                }
+                frontier = next;
+            }
+            let enc_vec: Vec<String> = all_needed_enc.into_iter().collect();
+            let all_m_rows = self
+                .store
+                .symbol_meta_by_enclosing(&self.scip_batches, &enc_vec)?;
+            let mut direct_iface_methods: BTreeMap<String, BTreeMap<String, (String, String)>> =
+                BTreeMap::new();
+            for (_, m) in all_m_rows {
+                if (m.kind == 67 || m.kind == 66) && !m.method_name.is_empty() {
+                    let owner = m.enclosing_type.clone();
+                    direct_iface_methods
+                        .entry(m.enclosing_type)
+                        .or_default()
+                        .entry(m.method_name)
+                        .or_insert((owner, m.signature));
+                }
+            }
+            let iface_vec: Vec<String> = cand_ifaces.into_iter().collect();
+            let iface_meta_rows = self
+                .store
+                .symbol_meta_by_join_keys(&self.scip_batches, &iface_vec)?;
+            let iface_meta: BTreeMap<String, (String, i32)> = iface_meta_rows
+                .into_iter()
+                .map(|(_, m)| (m.join_key, (m.symbol, m.kind)))
+                .collect();
+
+            let mut preload_items: Vec<(&str, &str)> = Vec::new();
+            for (cowner, csig) in promoted_t.values() {
+                preload_items.push((cowner.as_str(), csig.as_str()));
+            }
+            for methods in direct_iface_methods.values() {
+                for (iowner, isig) in methods.values() {
+                    preload_items.push((iowner.as_str(), isig.as_str()));
+                }
+            }
+            self.preload_go_return_types(preload_items)?;
+
+            let tpkg = go_pkg_of(&type_key);
+            let mut missing_names = BTreeSet::new();
+            for ikey in iface_vec {
+                if ikey == type_key || all_linked.contains(&ikey) {
+                    continue;
+                }
+                if let Some(ref mname) = queried_method {
+                    let iface_m_key = method_join_key_for_type(&ikey, mname);
+                    if all_linked.contains(&iface_m_key) {
+                        continue;
+                    }
+                }
+                let Some((isym, ikind)) = iface_meta.get(&ikey) else {
+                    continue;
+                };
+                if *ikind != 21 {
+                    continue;
+                }
+                if !node_allowed(isym, self.scope, &self.denied_nodes) {
+                    continue;
+                }
+                let req = collect_promoted_methods(
+                    &ikey,
+                    &direct_iface_methods,
+                    self.embed_cache.as_ref(),
+                );
+                if req.is_empty() {
+                    continue;
+                }
+                if let Some(ref qm) = queried_method {
+                    if !req.contains_key(qm) {
+                        continue;
+                    }
+                }
+                let visible = req
+                    .iter()
+                    .all(|(mn, (iowner, _))| go_is_exported(mn) || tpkg == go_pkg_of(iowner));
+                if !visible {
+                    continue;
+                }
+                if req.iter().all(|(mn, (iowner, isig))| {
+                    promoted_t.get(mn).is_some_and(|(cowner, csig)| {
+                        go_sigs_compatible(
+                            isig,
+                            &go_pkg_prefix(iowner),
+                            csig,
+                            &go_pkg_prefix(cowner),
+                            &self.non_alias_type_cache,
+                        )
+                    })
+                }) {
+                    missing_names.insert(short_type_name(isym));
+                }
+            }
+            // Note: Error() string matching builtin.error is only added on compiler-proven miss (C-6).
+            self.insert_missing_impl_gaps(sym, "interface", missing_names);
+        }
+        Ok(())
+    }
+
+    fn preload_go_return_types<'b>(
+        &mut self,
+        items: impl IntoIterator<Item = (&'b str, &'b str)>,
+    ) -> Result<()> {
+        let mut needed: BTreeMap<String, String> = BTreeMap::new();
+        for (owner_key, sig) in items {
+            let prefix = go_pkg_prefix(owner_key);
+            if prefix.is_empty() {
+                continue;
+            }
+            let Some(info) = go_method_sig_info(sig) else {
+                continue;
+            };
+            for slot in info.result_types.into_iter().flatten() {
+                let ident = slot.1;
+                let jk = format!("{prefix}{ident}#");
+                if !self.non_alias_type_cache.contains_key(&jk) {
+                    needed.entry(jk).or_insert(ident);
+                }
+            }
+        }
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<String> = needed.keys().cloned().collect();
+        let rows = self
+            .store
+            .symbol_meta_by_join_keys(&self.scip_batches, &keys)?;
+        let mut resolved: BTreeMap<String, Option<bool>> =
+            keys.iter().map(|k| (k.clone(), None)).collect();
+        for (_, m) in rows {
+            if let Some(ident) = needed.get(&m.join_key) {
+                let nominal = is_defined_nominal_go_type(&m.signature, ident);
+                let entry = resolved.entry(m.join_key).or_insert(None);
+                *entry = match *entry {
+                    Some(false) => Some(false),
+                    _ => Some(nominal),
+                };
+            }
+        }
+        self.non_alias_type_cache.extend(resolved);
+        Ok(())
+    }
+
+    fn insert_missing_impl_gaps(&mut self, sym: &str, role: &str, names: BTreeSet<String>) {
+        if names.is_empty() {
+            return;
+        }
+        let all: Vec<String> = names.into_iter().collect();
+        let shown = all.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let extra = if all.len() > 5 {
+            format!(" (+{} more)", all.len() - 5)
+        } else {
+            String::new()
+        };
+        let gap = Gap::new(
+            "MISSING_IMPLEMENTATION_LINK",
+            sym,
+            format!("possible unlinked {role}: {shown}{extra}"),
+        );
+        if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
+            self.gaps.insert(gap);
+        }
     }
 
     pub fn checked(&mut self, facts: Vec<(String, Edge)>) -> Result<Vec<(String, Edge)>> {

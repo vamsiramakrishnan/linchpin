@@ -144,6 +144,7 @@ fn pr2_multi_symbol_cursor_uses_c5_shape_for_refs_and_capsule() {
             ),
         ],
         gaps: vec![],
+        ..Default::default()
     };
     let manifest = json!({
         "version": 1,

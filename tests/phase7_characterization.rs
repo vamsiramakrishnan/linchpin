@@ -336,6 +336,7 @@ fn char_primitives_overlay_wave_and_bisect_schemas() {
                     def_proof.clone(),
                 )],
                 gaps: vec![],
+                ..Default::default()
             },
         ),
         (
@@ -352,6 +353,7 @@ fn char_primitives_overlay_wave_and_bisect_schemas() {
                     Edge::new(pkg_a, "depends_on", pkg_b, json!({})),
                 ],
                 gaps: vec![],
+                ..Default::default()
             },
         ),
         (
@@ -362,6 +364,7 @@ fn char_primitives_overlay_wave_and_bisect_schemas() {
                     Edge::new(pkg_b, "depends_on", pkg_a, json!({})),
                 ],
                 gaps: vec![],
+                ..Default::default()
             },
         ),
     ]);

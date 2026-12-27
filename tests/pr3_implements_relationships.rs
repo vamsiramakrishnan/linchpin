@@ -211,6 +211,7 @@ fn publish_impl_graph(store: &SQLiteStore) {
             ),
         ],
         gaps: vec![],
+        ..Default::default()
     };
     let b_impl1 = Batch {
         edges: vec![
@@ -242,6 +243,7 @@ fn publish_impl_graph(store: &SQLiteStore) {
             ),
         ],
         gaps: vec![],
+        ..Default::default()
     };
     let b_secret = Batch {
         edges: vec![
@@ -273,6 +275,7 @@ fn publish_impl_graph(store: &SQLiteStore) {
             ),
         ],
         gaps: vec![],
+        ..Default::default()
     };
 
     let manifest = json!({

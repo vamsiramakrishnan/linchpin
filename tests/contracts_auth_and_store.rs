@@ -317,6 +317,7 @@ fn build_graph_stores(g: &GeneratedGraph) -> BuiltStores {
         let batch = Batch {
             edges,
             gaps: Vec::new(),
+            ..Default::default()
         };
         full_batches.insert(bid.clone(), batch.clone());
         full_targets_v1.push(row_v1.clone());
@@ -377,6 +378,7 @@ fn build_graph_stores(g: &GeneratedGraph) -> BuiltStores {
         Batch {
             edges: full_supply_edges,
             gaps: Vec::new(),
+            ..Default::default()
         },
     );
     pruned_batches.insert(
@@ -384,6 +386,7 @@ fn build_graph_stores(g: &GeneratedGraph) -> BuiltStores {
         Batch {
             edges: pruned_supply_edges,
             gaps: Vec::new(),
+            ..Default::default()
         },
     );
     let full_supply_row = json!({
@@ -486,6 +489,7 @@ fn build_graph_stores(g: &GeneratedGraph) -> BuiltStores {
         Batch {
             edges: full_runtime_edges,
             gaps: Vec::new(),
+            ..Default::default()
         },
     );
     pruned_batches.insert(
@@ -493,6 +497,7 @@ fn build_graph_stores(g: &GeneratedGraph) -> BuiltStores {
         Batch {
             edges: pruned_runtime_edges,
             gaps: Vec::new(),
+            ..Default::default()
         },
     );
     let full_runtime_row = json!({

@@ -2,12 +2,12 @@
 //! Requires zero external `protoc` binary.
 
 use crate::model::{
-    file_id, relative, repo_id, split_scip_raw, symbol_id, symbol_join_key,
-    validate_scip_symbol_grammar, Batch, Edge, Gap, LinchpinError, Result,
+    file_id, parse_scip_symbol, relative, repo_id, split_scip_raw, symbol_id, symbol_join_key,
+    validate_scip_symbol_grammar, Batch, Edge, Gap, LinchpinError, Result, SymbolMeta,
 };
 use prost::Message;
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -254,6 +254,7 @@ fn extract_batch_and_docs(index: &Index, repo: &str) -> Result<(Batch, Vec<Strin
                         repo_id(repo)?,
                         "missing documents or indexer",
                     )],
+                    ..Default::default()
                 },
                 docs,
             ));
@@ -268,13 +269,18 @@ fn extract_batch_and_docs(index: &Index, repo: &str) -> Result<(Batch, Vec<Strin
                     repo_id(repo)?,
                     "missing documents or indexer",
                 )],
+                ..Default::default()
             },
             docs,
         ));
     }
+    let mut meta_map: BTreeMap<String, SymbolMeta> = BTreeMap::new();
+    let mut embeds_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut batch = Batch::default();
     for doc in &index.documents {
         let source = file_id(repo, &doc.relative_path)?;
+        let mut range_defs: BTreeMap<[i32; 4], Vec<String>> = BTreeMap::new();
+        let mut range_refs: BTreeMap<[i32; 4], Vec<String>> = BTreeMap::new();
         for occ in &doc.occurrences {
             if occ.diagnostics.iter().any(|d| d.severity == SEVERITY_ERROR) {
                 batch.gaps.push(Gap::new(
@@ -314,19 +320,183 @@ fn extract_batch_and_docs(index: &Index, repo: &str) -> Result<(Batch, Vec<Strin
             let is_def = (occ.symbol_roles & ROLE_DEFINITION) != 0
                 && (occ.symbol_roles & ROLE_FORWARD_DEFINITION) == 0;
             if is_def {
+                range_defs.entry(span).or_default().push(node.clone());
                 batch
                     .edges
                     .push(Edge::new(node, "defined_in", source.clone(), proof));
             } else {
+                if node.ends_with('#') {
+                    range_refs.entry(span).or_default().push(node.clone());
+                }
                 batch
                     .edges
                     .push(Edge::new(source.clone(), "references", node, proof));
             }
         }
+        // Detect Go embedded fields/interfaces from exact same-range (field def, type ref) pairs.
+        for (span, defs) in range_defs {
+            let Some(refs) = range_refs.get(&span) else {
+                continue;
+            };
+            for d in defs {
+                if let Some((enc_key, _)) = split_enclosing_and_member(&d) {
+                    if !d.ends_with('#') {
+                        for r in refs {
+                            let r_key = symbol_join_key(r);
+                            if r_key != enc_key {
+                                embeds_map.entry(enc_key.clone()).or_default().insert(r_key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         push_implements_edges(&doc.symbols, tool_name, tool_version, &mut batch)?;
+        collect_symbol_meta(&doc.symbols, &mut meta_map)?;
     }
     push_implements_edges(&index.external_symbols, tool_name, tool_version, &mut batch)?;
+    for (enc_key, embedded) in embeds_map {
+        let embedded_vec: Vec<String> = embedded.into_iter().collect();
+        if let Some(m) = meta_map.get_mut(&enc_key) {
+            let mut merged: BTreeSet<String> = m.embedded_types.iter().cloned().collect();
+            merged.extend(embedded_vec);
+            m.embedded_types = merged.into_iter().collect();
+        }
+    }
+    batch.symbol_meta = meta_map.into_values().collect();
     Ok((batch, docs))
+}
+
+fn split_enclosing_and_member(node: &str) -> Option<(String, String)> {
+    let parsed = parse_scip_symbol(node)?;
+    let desc = parsed.descriptor;
+    // Find last '#' outside backticks.
+    let mut in_bt = false;
+    let mut last_hash = None;
+    let mut chars = desc.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        if in_bt {
+            if c == '`' {
+                if chars.peek().is_some_and(|(_, next)| *next == '`') {
+                    chars.next();
+                } else {
+                    in_bt = false;
+                }
+            }
+        } else if c == '`' {
+            in_bt = true;
+        } else if c == '#' {
+            last_hash = Some(idx);
+        }
+    }
+    let hash_idx = last_hash?;
+    let tail = &desc[hash_idx + 1..];
+    if tail.is_empty() {
+        return None;
+    }
+    let enc_node = format!(
+        "scip:{} {} {} {} {}#",
+        parsed.scheme,
+        parsed.manager,
+        parsed.package_name,
+        parsed.version,
+        &desc[..hash_idx]
+    );
+    let member = tail
+        .strip_suffix("().")
+        .or_else(|| tail.strip_suffix("()"))
+        .or_else(|| tail.strip_suffix('.'))
+        .unwrap_or(tail)
+        .trim_matches('`');
+    if member.is_empty() {
+        return None;
+    }
+    Some((symbol_join_key(&enc_node), member.to_string()))
+}
+
+fn collect_symbol_meta(
+    infos: &[SymbolInformation],
+    out: &mut BTreeMap<String, SymbolMeta>,
+) -> Result<()> {
+    for info in infos {
+        let sym = info.symbol.as_str();
+        if sym.is_empty() || sym.starts_with("local ") || identity_problem(sym).is_some() {
+            continue;
+        }
+        let node = symbol_id(sym)?;
+        let join_key = symbol_join_key(&node);
+        let sig_doc = info
+            .signature_documentation
+            .as_ref()
+            .map(|s| s.text.as_str())
+            .filter(|s| !s.is_empty());
+        let doc_sig = info.documentation.first().cloned().unwrap_or_default();
+        let signature = sig_doc.unwrap_or(doc_sig.as_str()).to_string();
+        let (enclosing_type, method_name) = match info.kind {
+            26 | 67 | 66 => split_enclosing_and_member(&node).unwrap_or_default(),
+            _ => split_enclosing_and_member(&node)
+                .map(|(enc, _)| (enc, String::new()))
+                .unwrap_or_default(),
+        };
+        let mut embedded_ifaces: BTreeSet<String> = BTreeSet::new();
+        if info.kind == 21 {
+            if let Some(sig) = &info.signature_documentation {
+                let sig_lines: Vec<&str> = sig.text.lines().collect();
+                for occ in &sig.occurrences {
+                    let osym = occ.symbol.as_str();
+                    if osym.is_empty()
+                        || osym.starts_with("local ")
+                        || !osym.ends_with('#')
+                        || identity_problem(osym).is_some()
+                    {
+                        continue;
+                    }
+                    let line_idx = occ
+                        .single_line_range
+                        .as_ref()
+                        .map(|r| r.line)
+                        .or_else(|| occ.multi_line_range.as_ref().map(|r| r.start_line))
+                        .or_else(|| occ.range.first().copied())
+                        .unwrap_or(-1);
+                    if line_idx > 0 {
+                        if let Some(ltxt) = sig_lines.get(line_idx as usize) {
+                            if !ltxt.contains('(') && !ltxt.trim_start().starts_with("type ") {
+                                let okey = symbol_join_key(&symbol_id(osym)?);
+                                if okey != join_key {
+                                    embedded_ifaces.insert(okey);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let entry = out.entry(join_key.clone()).or_insert_with(|| SymbolMeta {
+            symbol: node,
+            join_key,
+            kind: info.kind,
+            signature: signature.clone(),
+            doc_sig: doc_sig.clone(),
+            enclosing_type,
+            method_name,
+            embedded_types: Vec::new(),
+        });
+        if entry.signature.is_empty() && !signature.is_empty() {
+            entry.signature = signature;
+        }
+        if entry.doc_sig.is_empty() && !doc_sig.is_empty() {
+            entry.doc_sig = doc_sig;
+        }
+        if entry.kind == 0 && info.kind != 0 {
+            entry.kind = info.kind;
+        }
+        if !embedded_ifaces.is_empty() {
+            let mut merged: BTreeSet<String> = entry.embedded_types.iter().cloned().collect();
+            merged.extend(embedded_ifaces);
+            entry.embedded_types = merged.into_iter().collect();
+        }
+    }
+    Ok(())
 }
 
 fn push_implements_edges(
@@ -396,6 +566,7 @@ pub fn read_scip(path: &Path, repo: &str) -> Result<Batch> {
                 repo_id(repo)?,
                 "missing SCIP artifact",
             )],
+            ..Default::default()
         });
     }
     let bytes = fs::read(path)?;

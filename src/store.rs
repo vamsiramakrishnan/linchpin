@@ -78,6 +78,33 @@ pub trait Store: Send + Sync {
     fn batch_package_versions(&self, _batch_id: &str) -> Result<PackageVersionsMap> {
         Ok(PackageVersionsMap::new())
     }
+    fn symbol_meta_by_join_keys(
+        &self,
+        _batch_ids: &[String],
+        _join_keys: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        Ok(Vec::new())
+    }
+    fn symbol_meta_by_enclosing(
+        &self,
+        _batch_ids: &[String],
+        _enclosing_types: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        Ok(Vec::new())
+    }
+    fn symbol_meta_by_method_names(
+        &self,
+        _batch_ids: &[String],
+        _method_names: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        Ok(Vec::new())
+    }
+    fn symbol_meta_with_embeds(
+        &self,
+        _batch_ids: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        Ok(Vec::new())
+    }
     fn extra_gaps(&self) -> Vec<Gap> {
         Vec::new()
     }
@@ -299,7 +326,21 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
              old_view TEXT,
              new_view TEXT NOT NULL,
              updated_at TEXT NOT NULL
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS symbol_meta(
+             batch TEXT NOT NULL REFERENCES batches(id),
+             join_key TEXT NOT NULL,
+             symbol TEXT NOT NULL,
+             kind INTEGER NOT NULL,
+             signature TEXT NOT NULL,
+             doc_sig TEXT NOT NULL,
+             enclosing_type TEXT NOT NULL,
+             method_name TEXT NOT NULL,
+             embedded_types TEXT NOT NULL,
+             PRIMARY KEY (batch, join_key)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS sm_enclosing ON symbol_meta(batch, enclosing_type);
+         CREATE INDEX IF NOT EXISTS sm_method ON symbol_meta(batch, method_name);",
     )?;
     // Idempotent backfill for databases created before symbol_join_keys existed.
     let has_keys: Option<i64> = conn
@@ -436,6 +477,28 @@ impl Store for SQLiteStore {
                     }
                     if e.dst.starts_with("scip:") && seen_syms.insert(e.dst.as_str()) {
                         jk_stmt.execute(params![symbol_join_key(&e.dst), e.dst])?;
+                    }
+                }
+                if !batch.symbol_meta.is_empty() {
+                    let mut sm_stmt = tx.prepare_cached(
+                        "INSERT OR IGNORE INTO symbol_meta(
+                             batch, join_key, symbol, kind, signature, doc_sig,
+                             enclosing_type, method_name, embedded_types
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    )?;
+                    for m in &batch.symbol_meta {
+                        let emb = serde_json::to_string(&m.embedded_types)?;
+                        sm_stmt.execute(params![
+                            bid,
+                            m.join_key,
+                            m.symbol,
+                            m.kind,
+                            m.signature,
+                            m.doc_sig,
+                            m.enclosing_type,
+                            m.method_name,
+                            emb
+                        ])?;
                     }
                 }
             }
@@ -708,6 +771,189 @@ impl Store for SQLiteStore {
         }
         Ok(out)
     }
+
+    fn symbol_meta_by_join_keys(
+        &self,
+        batch_ids: &[String],
+        join_keys: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        if batch_ids.is_empty() || join_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        if !has_table(&conn, "symbol_meta") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name, embedded_types
+             FROM symbol_meta
+             WHERE batch IN (SELECT value FROM json_each(?1))
+               AND join_key IN (SELECT value FROM json_each(?2))
+             ORDER BY batch, join_key",
+        )?;
+        let rows = stmt.query_map(params![canonical(batch_ids), canonical(join_keys)], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i32>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+        collect_symbol_meta_rows(rows)
+    }
+
+    fn symbol_meta_by_enclosing(
+        &self,
+        batch_ids: &[String],
+        enclosing_types: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        if batch_ids.is_empty() || enclosing_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        if !has_table(&conn, "symbol_meta") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name, embedded_types
+             FROM symbol_meta
+             WHERE batch IN (SELECT value FROM json_each(?1))
+               AND enclosing_type IN (SELECT value FROM json_each(?2))
+             ORDER BY batch, join_key",
+        )?;
+        let rows = stmt.query_map(
+            params![canonical(batch_ids), canonical(enclosing_types)],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i32>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            },
+        )?;
+        collect_symbol_meta_rows(rows)
+    }
+
+    fn symbol_meta_by_method_names(
+        &self,
+        batch_ids: &[String],
+        method_names: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        if batch_ids.is_empty() || method_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        if !has_table(&conn, "symbol_meta") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name, embedded_types
+             FROM symbol_meta
+             WHERE batch IN (SELECT value FROM json_each(?1))
+               AND method_name IN (SELECT value FROM json_each(?2))
+             ORDER BY batch, join_key",
+        )?;
+        let rows = stmt.query_map(
+            params![canonical(batch_ids), canonical(method_names)],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i32>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            },
+        )?;
+        collect_symbol_meta_rows(rows)
+    }
+
+    fn symbol_meta_with_embeds(
+        &self,
+        batch_ids: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        if batch_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        if !has_table(&conn, "symbol_meta") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name, embedded_types
+             FROM symbol_meta
+             WHERE batch IN (SELECT value FROM json_each(?1))
+               AND embedded_types != '[]'
+             ORDER BY batch, join_key",
+        )?;
+        let rows = stmt.query_map([canonical(batch_ids)], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i32>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+        collect_symbol_meta_rows(rows)
+    }
+}
+
+type RawMetaRow = (
+    String,
+    String,
+    String,
+    i32,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
+fn collect_symbol_meta_rows<I>(rows: I) -> Result<Vec<(String, crate::model::SymbolMeta)>>
+where
+    I: Iterator<Item = rusqlite::Result<RawMetaRow>>,
+{
+    let mut out = Vec::new();
+    for row in rows {
+        let (batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name, emb) =
+            row?;
+        let embedded_types: Vec<String> = serde_json::from_str(&emb)?;
+        out.push((
+            batch,
+            crate::model::SymbolMeta {
+                symbol,
+                join_key,
+                kind,
+                signature,
+                doc_sig,
+                enclosing_type,
+                method_name,
+                embedded_types,
+            },
+        ));
+    }
+    Ok(out)
 }
 
 /// Read-only on-demand manifest store (via `LINCHPIN_MANIFEST`). Never writes to SQLite.
@@ -925,6 +1171,72 @@ impl Store for ArtifactStore {
         Ok(out)
     }
 
+    fn symbol_meta_by_join_keys(
+        &self,
+        batch_ids: &[String],
+        join_keys: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        let wanted: BTreeSet<&str> = join_keys.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for bid in batch_ids {
+            for m in self.read_batch(bid)?.symbol_meta {
+                if wanted.contains(m.join_key.as_str()) {
+                    out.push((bid.clone(), m));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn symbol_meta_by_enclosing(
+        &self,
+        batch_ids: &[String],
+        enclosing_types: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        let wanted: BTreeSet<&str> = enclosing_types.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for bid in batch_ids {
+            for m in self.read_batch(bid)?.symbol_meta {
+                if wanted.contains(m.enclosing_type.as_str()) {
+                    out.push((bid.clone(), m));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn symbol_meta_by_method_names(
+        &self,
+        batch_ids: &[String],
+        method_names: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        let wanted: BTreeSet<&str> = method_names.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for bid in batch_ids {
+            for m in self.read_batch(bid)?.symbol_meta {
+                if wanted.contains(m.method_name.as_str()) {
+                    out.push((bid.clone(), m));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn symbol_meta_with_embeds(
+        &self,
+        batch_ids: &[String],
+    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
+        let mut out = Vec::new();
+        for bid in batch_ids {
+            for m in self.read_batch(bid)?.symbol_meta {
+                if !m.embedded_types.is_empty() {
+                    out.push((bid.clone(), m));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn extra_gaps(&self) -> Vec<Gap> {
         match self.gaps.lock() {
             Ok(gaps) => gaps.iter().cloned().collect(),
@@ -980,6 +1292,7 @@ mod tests {
                 json!({}),
             )],
             gaps: vec![],
+            ..Default::default()
         };
         let manifest = json!({"targets": [{"batch": "b1", "repo": "demo/a", "target": "ts"}]});
         store
