@@ -62,6 +62,18 @@ fn publish_view(
     shop_refs: &[&str],
     shop_pin: &str,
 ) {
+    let refs = shop_refs.iter().zip(5..);
+    let refs = refs.map(|(sym, line)| ref_edge("file:example.org/shop//checkout.go", sym, line));
+    publish_refs(store, view, pricing_sym, refs.collect(), shop_pin);
+}
+
+fn publish_refs(
+    store: &SQLiteStore,
+    view: &str,
+    pricing_sym: &str,
+    shop_refs: Vec<Edge>,
+    shop_pin: &str,
+) {
     let p_file = "file:example.org/pricing//price.go";
     let s_file = "file:example.org/shop//checkout.go";
     let p_batch = Batch {
@@ -83,9 +95,7 @@ fn publish_view(
         s_file,
         json!({"path": "checkout.go"}),
     )];
-    for (idx, rsym) in shop_refs.iter().enumerate() {
-        s_edges.push(ref_edge(s_file, rsym, 5 + idx as i32));
-    }
+    s_edges.extend(shop_refs);
     let s_batch = Batch {
         edges: s_edges,
         gaps: vec![],
@@ -328,6 +338,34 @@ fn pr0_multi_version_consumer_settled_by_version_string() {
         "only the v1.0.0 ref should match, got {refs}"
     );
     assert_eq!(results[0]["line"], 6);
+}
+
+/// A fact file stores a reference with an unusual proof whole. Its version must still count.
+#[test]
+fn a_version_seen_only_in_an_unusual_reference_still_makes_the_package_ambiguous() {
+    let store = SQLiteStore::open_memory().unwrap();
+    let s_file = "file:example.org/shop//checkout.go";
+    let mut unusual = ref_edge(s_file, SYM_V2, 6);
+    unusual.proof["note"] = json!("kept");
+    let refs = vec![ref_edge(s_file, SYM_V1, 5), unusual];
+    publish_refs(&store, "v1", SYM_SHA, refs, C1);
+    let request = RefsRequest {
+        view: "v1",
+        repo: "example.org/pricing",
+        file: "price.go",
+        line: 3,
+        column: 6,
+        encoding: None,
+        limit: 20,
+        cursor: None,
+    };
+    let refs = run_refs(&store, &request, &AuthorizedScope::unrestricted_local()).unwrap();
+    assert_eq!(refs["coverage"], "partial", "refs={refs}");
+    let mut gaps = refs["gaps"].as_array().unwrap().iter();
+    assert!(
+        gaps.any(|g| g["code"] == "AMBIGUOUS_VERSION"),
+        "refs={refs}"
+    );
 }
 
 #[test]
