@@ -121,6 +121,9 @@ pub struct RepoRecord {
     /// The host's own ID for the repo. Without one, a renamed repo is a new repo.
     pub host_repo_id: Option<String>,
     pub path: String,
+    /// The key the repo had until this manifest gave it an ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_key: Option<String>,
 }
 
 impl RepoRecord {
@@ -134,6 +137,7 @@ impl RepoRecord {
             host: name.host.clone(),
             host_repo_id: host_repo_id.map(String::from),
             path: name.path.clone(),
+            old_key: None,
         }
     }
 }
@@ -151,6 +155,8 @@ pub struct RepoDirectory {
     repos: BTreeMap<String, Names>,
     /// Who holds each name now. An old name keeps working until another repo takes it.
     holders: BTreeMap<RepoName, String>,
+    /// The key each repo got with its ID, by the key it had before.
+    new_keys: BTreeMap<String, String>,
 }
 
 impl RepoDirectory {
@@ -169,11 +175,46 @@ impl RepoDirectory {
         }
     }
 
-    /// Record what a manifest says. A repo that reuses another's name takes the name over.
+    pub(crate) fn add_new_key(&mut self, old: String, new: String) {
+        self.new_keys.insert(old, new);
+    }
+
+    /// Record what a manifest says. A repo that reuses another's name takes the name over. But if
+    /// that name's holder has no ID, and no manifest gave this ID before, they are one repo that
+    /// has just gained its ID.
     pub(crate) fn register(&mut self, record: &RepoRecord) -> Result<()> {
         let name = RepoName::new(&record.host, &record.path)?;
+        let old = RepoRecord::new(&name, None).repo_key;
+        if !self.repos.contains_key(&record.repo_key) && self.holders.get(&name) == Some(&old) {
+            self.add_new_key(old, record.repo_key.clone());
+        }
         self.add_alias(&record.repo_key, name, true, true);
         Ok(())
+    }
+
+    /// Give a row of an older view the new keys of the repos in `updates`. Otherwise their old
+    /// rows would stay beside their new ones, and pins on them would no longer match. Other repos
+    /// keep their old keys, because their facts still use them.
+    pub(crate) fn update_keys(&self, row: &mut Value, updates: &BTreeSet<String>) {
+        let new = |key: &str| {
+            let new = self.new_keys.get(key).filter(|new| updates.contains(*new));
+            new.map_or(key, String::as_str).to_string()
+        };
+        if let Some(repo) = row["repo"].as_str().map(new) {
+            row["repo"] = json!(repo);
+        }
+        if let Some(pins) = row.get_mut("pins").and_then(Value::as_object_mut) {
+            *pins = std::mem::take(pins)
+                .into_iter()
+                .map(|(repo, spec)| {
+                    let spec = match spec.as_str().and_then(replaced_repo) {
+                        Some((repo, sha)) => json!(format!("replace:{}@{sha}", new(repo))),
+                        None => spec,
+                    };
+                    (new(&repo), spec)
+                })
+                .collect();
+        }
     }
 
     /// The key of the repo that `name` names now, or the name itself if no known repo has it.
@@ -359,7 +400,7 @@ pub(crate) fn identify(doc: &Value, known: RepoDirectory) -> Result<IdentifiedMa
         Some(Value::String(h)) if hosted => h,
         Some(_) => return Err(usage("`host` must be a string in a version 2 manifest")),
     };
-    let mut directory = known;
+    let mut directory = known.clone();
     let mut records: BTreeMap<String, RepoRecord> = BTreeMap::new();
     let mut keys: BTreeMap<RepoName, String> = BTreeMap::new();
     let mut targets = doc
@@ -411,6 +452,11 @@ pub(crate) fn identify(doc: &Value, known: RepoDirectory) -> Result<IdentifiedMa
                     "{name} is pinned twice, to different versions"
                 )));
             }
+        }
+    }
+    for (old, new) in &directory.new_keys {
+        if let (false, Some(record)) = (known.new_keys.contains_key(old), records.get_mut(new)) {
+            record.old_key = Some(old.clone());
         }
     }
     Ok(IdentifiedManifest {

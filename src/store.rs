@@ -330,7 +330,7 @@ fn query_opt<T: rusqlite::types::FromSql>(
 }
 
 /// Written to `PRAGMA user_version`. Raise it whenever stored IDs or tables change.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Whether the database is new and needs its tables. One that another version wrote is refused:
 /// its IDs differ, so queries would miss facts without saying so.
@@ -387,6 +387,8 @@ fn ensure_schema(conn: &mut Connection) -> Result<()> {
              host TEXT NOT NULL,
              host_repo_id TEXT,
              path TEXT NOT NULL,
+             -- The key this repo got with its ID. NULL if it had an ID from the start or has none.
+             new_key TEXT REFERENCES repos(repo_key),
              UNIQUE (host, host_repo_id)
          );
          CREATE TABLE repo_aliases(
@@ -405,16 +407,58 @@ fn ensure_schema(conn: &mut Connection) -> Result<()> {
 
 /// Record the names a manifest gives its repos. A name that another repo had moves to the new
 /// one. The old row stays, so the old repo's past names can still be hidden from callers.
+///
+/// A name moves one way only. Grants follow names, so if an old manifest took one back, callers
+/// granted the repo that has it now would see the other repo instead.
 fn save_repos(conn: &Connection, manifest: &Value) -> Result<()> {
     let Some(repos) = manifest.get("repos") else {
         return Ok(());
     };
     for r in Vec::<RepoRecord>::deserialize(repos)? {
+        let taken: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM repo_aliases
+                            WHERE host = ?1 AND path = ?2 AND repo_key <> ?3 AND active = 1)",
+            params![r.host, r.path, r.repo_key],
+            |row| row.get(0),
+        )?;
+        let had_it: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM repo_aliases
+                            WHERE host = ?1 AND path = ?2 AND repo_key = ?3)",
+            params![r.host, r.path, r.repo_key],
+            |row| row.get(0),
+        )?;
+        let name = RepoName::new(&r.host, &r.path)?;
+        // Without an ID, a name always gives the same key. So another repo that has it has an ID.
+        if taken && r.host_repo_id.is_none() {
+            return Err(LinchpinError::Usage(format!(
+                "{name} was ingested with a host_repo_id. Give it in this manifest too"
+            )));
+        }
+        if taken && had_it {
+            return Err(LinchpinError::Usage(format!(
+                "{name} is the name of another repo now. If this manifest is old, use the \
+                 name the repo has today"
+            )));
+        }
         conn.execute(
             "INSERT INTO repos(repo_key, host, host_repo_id, path) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(repo_key) DO UPDATE SET path = excluded.path",
             params![r.repo_key, r.host, r.host_repo_id, r.path],
         )?;
+        if let Some(old_key) = &r.old_key {
+            // Two manifests may each give the repo its ID at once. Only the first is right about
+            // which repo the old rows belong to.
+            let updated = conn.execute(
+                "UPDATE repos SET new_key = ?1
+                 WHERE repo_key = ?2 AND (new_key IS NULL OR new_key = ?1)",
+                params![r.repo_key, old_key],
+            )?;
+            if updated == 0 {
+                return Err(LinchpinError::Usage(format!(
+                    "another ingest gave {name} a different host_repo_id. Run this one again"
+                )));
+            }
+        }
         conn.execute(
             "UPDATE repo_aliases SET active = 0 WHERE host = ?1 AND path = ?2 AND repo_key <> ?3",
             params![r.host, r.path, r.repo_key],
@@ -607,6 +651,13 @@ impl Store for SQLiteStore {
         let mut out = RepoDirectory::default();
         for (key, host, path, active, current) in rows {
             out.add_alias(&key, RepoName::new(&host, &path)?, active, current);
+        }
+        let mut stmt =
+            conn.prepare_cached("SELECT repo_key, new_key FROM repos WHERE new_key IS NOT NULL")?;
+        let keys = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for row in keys {
+            let (old, new) = row?;
+            out.add_new_key(old, new);
         }
         Ok(out)
     }
