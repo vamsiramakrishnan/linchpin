@@ -361,6 +361,15 @@ async fn whatever_it_cannot_read_is_named() {
         assert_eq!(numbers(&answer["issues"]), [5]);
     }
 
+    // A reply of 16 MiB is read, and one more byte is too many. The text has two quotes around it.
+    for (length, why) in [
+        (16 << 20, "builds: GitHub's answer has an unknown form"),
+        ((16 << 20) + 1, "builds: GitHub's answer is too long"),
+    ] {
+        world.reply_with(200, &status, json!("x".repeat(length - 2)));
+        assert_eq!(problems(&world.ask(ALL).await)[0], why);
+    }
+
     let nobody = GitHub::new(&world.address, Some(" ".to_string())).unwrap();
     world.seen();
     let scope = AuthorizedScope::unrestricted_local();
@@ -504,6 +513,11 @@ async fn a_bad_request_is_refused() {
                 .is_err()
         );
     }
+    let longest = ActivityRequest {
+        about: Some(&long[1..]),
+        ..ALL
+    };
+    world.ask(longest).await;
     assert!(GitHub::new("not an address", None).is_err());
     assert!(GitHub::new("mailto:a@b", None).is_err());
 }
