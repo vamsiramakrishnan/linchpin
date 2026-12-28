@@ -276,7 +276,11 @@ fn sibling_answer(pin: Option<&str>, with_old: bool) -> (Value, Value) {
         &[enc_doc(
             "p/a.go",
             "go",
-            &[enc_occ(&[2, 5, 9], calls, 1), enc_occ(&[4, 0, 4], &used, 0)],
+            &[
+                enc_occ(&[2, 5, 9], calls, 1),
+                enc_occ(&[4, 0, 4], &used, 0),
+                enc_occ(&[5, 0, 3], calls, 0),
+            ],
         )],
     );
     let mut tool = module(dir.path(), "tool", Some("tool"), "ex.org/tool", calls);
@@ -299,6 +303,12 @@ fn sibling_answer(pin: Option<&str>, with_old: bool) -> (Value, Value) {
         .unwrap();
         ingest(&store, &manifest, None).unwrap();
     }
+    // The pin is about `lib`. It says nothing about how `tool` uses its own code.
+    let own = refs(&store, "tool/p/a.go");
+    let absent = |g: &Value| g["detail"].as_str().unwrap().contains("absent");
+    assert!(!own["gaps"].as_array().unwrap().iter().any(absent), "{own}");
+    assert_eq!(own["results"][0]["target"], "tool", "{own}");
+
     let answer = refs(&store, "lib/p/a.go");
     let scope = AuthorizedScope::unrestricted_local();
     let change = linchpin::engine::diff(&store, "v", "v", "t/repo", 5, 50, &scope).unwrap();
