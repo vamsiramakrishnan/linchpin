@@ -50,6 +50,37 @@ fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     m.lock().map_err(|_| storage("fact file lock poisoned"))
 }
 
+/// Let the users who may read the database read `file`, and nobody else.
+fn share_like(database: &Path, file: &File) -> Result<()> {
+    let like = fs::metadata(database)?;
+    #[cfg(not(unix))]
+    let permissions = like.permissions();
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+        // Only root may change the owner. Others may still pick a group they belong to.
+        if fchown(file, Some(like.uid()), Some(like.gid())).is_err() {
+            // If this fails too, the mode below allows for it.
+            let _ = fchown(file, None, Some(like.gid()));
+        }
+        let same_group = file.metadata()?.gid() == like.gid();
+        fs::Permissions::from_mode(shared_mode(like.mode(), same_group))
+    };
+    file.set_permissions(permissions)?;
+    Ok(())
+}
+
+/// The mode for a file that copies a database's access. In another group, a user in either group
+/// could gain access, so group and others get only what the database gives to both.
+#[cfg(unix)]
+fn shared_mode(database: u32, same_group: bool) -> u32 {
+    if same_group {
+        return database & 0o777;
+    }
+    let both = database & (database >> 3) & 0o7;
+    (database & 0o700) + both * 0o11
+}
+
 impl FactFiles {
     /// Files for the database at `path`, or in memory without one.
     pub fn new(database: Option<&Path>) -> Self {
@@ -79,8 +110,7 @@ impl FactFiles {
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         file.write_all(&facts.bytes)?;
         // A temporary file is private, but whoever may read the database needs its facts too.
-        file.as_file()
-            .set_permissions(fs::metadata(database)?.permissions())?;
+        share_like(database, file.as_file())?;
         file.as_file().sync_all()?;
         file.persist(&path).map_err(|e| storage(e.error))?;
         // The rename itself is durable only once the directory is.
@@ -122,6 +152,21 @@ mod tests {
     use crate::facts::FactSource;
     use crate::model::Batch;
     use std::collections::BTreeSet;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_another_group_gives_nobody_more_access_than_the_database() {
+        for (database, same, other) in [
+            (0o100600, 0o600, 0o600),
+            (0o100640, 0o640, 0o600),
+            (0o100644, 0o644, 0o644),
+            (0o100604, 0o604, 0o600),
+            (0o100664, 0o664, 0o644),
+        ] {
+            assert_eq!(shared_mode(database, true), same);
+            assert_eq!(shared_mode(database, false), other);
+        }
+    }
 
     #[test]
     fn the_least_recently_used_files_are_dropped_first() {
