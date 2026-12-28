@@ -544,7 +544,7 @@ pub(crate) fn skips_folder(indexer: &str, name: &str) -> bool {
     SKIP_DIRS.contains(&name)
 }
 
-fn read_go_module_path(src_dir: &Path) -> Option<String> {
+pub(crate) fn read_go_module_path(src_dir: &Path) -> Option<String> {
     let gomod = safe_join(src_dir, "go.mod").ok()?;
     let text = fs::read_to_string(gomod).ok()?;
     for line in text.lines() {

@@ -1,10 +1,50 @@
 # Use Linchpin on your own code
 
-This guide checks two TypeScript repositories: `pricing`, which has a function called `quote()`, and `shop`, which uses it. Replace them with your own.
+- **Go:** one command loads your repositories. Start with [Load Go repositories](#load-go-repositories).
+- **TypeScript:** you make the maps yourself for now. Start with [step 1](#1-make-a-map-of-each-repository).
+
+## Load Go repositories
+
+You need Linchpin (see the [README](../README.md)), Git, Go, and the free tool [scip-go](https://github.com/scip-code/scip-go):
+
+```bash
+go install github.com/scip-code/scip-go/cmd/scip-go@v0.2.10
+```
+
+Then name your repositories. A folder on your machine works too, if it starts with `./` or `/`:
+
+```bash
+export LINCHPIN_DB=~/code/linchpin.sqlite
+linchpin load github.com/acme/pricing github.com/acme/shop
+```
+
+Linchpin fetches them, makes a map of every Go module and works out which version of `pricing` the shop uses. If that is an older release, it loads that release too. You can now ask questions of the view `main`. Go to [step 3](#3-ask-who-uses-a-function), where `--file` is a Go file.
+
+Good to know:
+
+- Private repositories work if `git clone` and `go build` work for you. Don't put a password or token in the address.
+- Run the same command again to pick up new commits. Only what changed is mapped again.
+- It loads committed code. Add `#` and a branch, tag or commit to choose one: `github.com/acme/shop#release-2`.
+- For a long list, put one repository on each line of a file and use `--from repos.txt`.
+- It runs `go list`, which compiles the code, so load only repositories you would build on that machine. A large project can take a minute or more the first time.
+- Fetched code and maps are kept next to the database, in `linchpin.sqlite.work`. You can delete that folder. The next run makes it again.
+
+The output tells you what to look at:
+
+| Part | Meaning |
+| --- | --- |
+| `unknown_versions` | One repository uses another, but no tag or commit matches the version. Answers about that use are marked not complete. |
+| `partly_loaded` | Go found a problem in these files, such as a library it couldn't download. An answer mentions them if they contain the name you ask about. |
+| `unindexed` | These modules have no map. Every answer is marked not complete until they do. The command ends with exit code 3. |
+| `not_loaded` | These repositories have no Go code. |
+
+## Load TypeScript repositories
+
+This part uses two TypeScript repositories: `pricing`, which has a function called `quote()`, and `shop`, which uses it. Replace them with your own.
 
 You need Linchpin (see the [README](../README.md)), Git, Node.js and Python 3.
 
-## 1. Make a map of each repository
+### 1. Make a map of each repository
 
 A free tool called [scip-typescript](https://github.com/sourcegraph/scip-typescript) reads the code and writes down where every name is defined and used. Run it in each repository, after installing that repository's packages:
 
@@ -17,9 +57,7 @@ cd ~/code/shop && scip-typescript index
 
 Each repository now has a file called `index.scip`. Commit your changes first, so that the map and the commit match.
 
-For Go, use [scip-go](https://github.com/sourcegraph/scip-go) instead. We have followed this guide from start to finish with TypeScript only.
-
-## 2. Tell Linchpin what to load
+### 2. Tell Linchpin what to load
 
 Linchpin reads a list of repositories, called a manifest. It records which commit each map was made from and which version of `pricing` the shop uses. This script writes one. Save it as `make_manifest.py` in `~/code`, and edit the top part:
 
@@ -32,7 +70,6 @@ REPOS = {
     "acme/shop": ("shop", ["acme/pricing"]),
 }
 LANGUAGE, TOOL, FILES = "ts", "scip-typescript", ["*.ts", "*.tsx"]
-# For Go: LANGUAGE, TOOL, FILES = "go", "scip-go", ["*.go"]
 
 def git(folder, *args):
     return subprocess.check_output(["git", "-C", folder, *args], text=True)
@@ -97,7 +134,7 @@ linchpin refs --view main --repo acme/pricing \
 - **0:** the list is complete for the repositories you loaded.
 - **3:** something couldn't be checked. `gaps` names it. For example, `PIN_MISMATCH` with `requires acme/pricing@1111…` means the shop uses a version of `pricing` that you haven't loaded.
 
-Linchpin only knows the repositories in your manifest. It can't warn you about one you never listed.
+Linchpin only knows the repositories you loaded. It can't warn you about one you never listed.
 
 ## 4. Stop a build when the list isn't complete
 

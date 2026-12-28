@@ -157,6 +157,8 @@ Repos are named `host/path`, for example `github.com/acme/api` or `gitlab.com/gr
 }
 ```
 
+A target can give its own `host`, so one manifest can hold repositories of several hosts.
+
 `host_repo_id` is the host's own ID for the repo, as a string. With it, a renamed repo keeps its history. Node IDs look like `repo:github.com/acme/web` and `file:github.com/acme/web//src/index.ts`.
 
 ## Several modules in one repository

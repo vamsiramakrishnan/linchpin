@@ -585,6 +585,52 @@ fn push_implements_edges(
     Ok(())
 }
 
+/// The version of each Go module that an index names.
+pub(crate) fn go_module_versions(path: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let index = load_index(path)?;
+    let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let names = index.documents.iter().flat_map(|d| &d.occurrences);
+    for name in names.map(|o| &o.symbol).collect::<BTreeSet<_>>() {
+        let Some(symbol) = crate::model::parse_scip_symbol(name) else {
+            continue;
+        };
+        if symbol.manager == "gomod" {
+            let known = versions.entry(symbol.package_name.to_string()).or_default();
+            known.insert(symbol.version.to_string());
+        }
+    }
+    Ok(versions)
+}
+
+/// `scip-go` leaves out the version of the modules in a `go.work`. They are at the commit that was
+/// mapped, so write `version` in its place.
+pub(crate) fn name_workspace_modules(path: &Path, version: &str) -> Result<()> {
+    let mut index = load_index(path)?;
+    let name = |symbol: &mut String| {
+        let mut parts: Vec<&str> = symbol.splitn(5, ' ').collect();
+        if let ["scip-go", "gomod", _, unversioned @ ".", _] = parts.as_mut_slice() {
+            *unversioned = version;
+            *symbol = parts.join(" ");
+        }
+    };
+    let name_all = |info: &mut SymbolInformation| {
+        name(&mut info.symbol);
+        name(&mut info.enclosing_symbol);
+        let relationships = info.relationships.iter_mut();
+        relationships.for_each(|r| name(&mut r.symbol));
+        let signature = info.signature_documentation.iter_mut();
+        let used = signature.flat_map(|s| &mut s.occurrences);
+        used.for_each(|o| name(&mut o.symbol));
+    };
+    for doc in &mut index.documents {
+        doc.occurrences.iter_mut().for_each(|o| name(&mut o.symbol));
+        doc.symbols.iter_mut().for_each(name_all);
+    }
+    index.external_symbols.iter_mut().for_each(name_all);
+    fs::write(path, index.encode_to_vec())?;
+    Ok(())
+}
+
 /// Decode raw SCIP protobuf bytes once into both the evidence batch and sorted document list.
 /// `root` is the folder in the repo that the index was made in. An index names its files from there.
 pub fn read_scip_bytes_with_docs(

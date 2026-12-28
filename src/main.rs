@@ -9,6 +9,7 @@ use linchpin::auth::{AuthorizedScope, GrantPolicy, MetricsRegistry, WeightedFair
 use linchpin::checks::{load_plan, read_results, run_selected};
 use linchpin::engine::{diff, open_store, open_store_readonly, query, scoped_view, QueryRequest};
 use linchpin::ingestion::ingest;
+use linchpin::load::{load, LoadOptions};
 use linchpin::mcp::run_stdio_mcp;
 use linchpin::model::{env_get, LinchpinError, Operation, Result};
 use linchpin::oracle::{run_oracle, OracleOptions};
@@ -27,6 +28,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
+
+const LOAD_HELP: &str = "\
+Examples:
+  linchpin load github.com/acme/pricing github.com/acme/shop
+  linchpin load ./pricing ./shop#release-2
+  linchpin load --from repos.txt
+
+Private repositories work if `git clone` and `go build` work for you. Run it again to pick up
+new commits. It loads committed code only, and only Go so far.";
 
 #[derive(Parser)]
 #[command(
@@ -131,6 +141,30 @@ enum Commands {
         manifest: PathBuf,
         #[arg(long)]
         base: Option<String>,
+    },
+    /// Fetch repositories, map their Go code and load them, with the older versions they use
+    #[command(after_help = LOAD_HELP)]
+    Load {
+        /// Such as github.com/acme/api, a Git address, or ./folder. Add #name for a branch or tag
+        repos: Vec<String>,
+        /// Read more repositories from a file, one per line. Lines that start with # are skipped
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// The name to ask questions with, as in `query --view main`
+        #[arg(long, default_value = "main")]
+        name: String,
+        /// Where to keep fetched files and maps [default: next to the database]
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
+        /// How many repositories to work on at once. A large one can need 2 GB of memory
+        #[arg(long, default_value_t = 2)]
+        jobs: usize,
+        /// Seconds before one fetch or one map is given up
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+        /// Where scip-go is, if it isn't in the usual places
+        #[arg(long)]
+        scip_go: Option<PathBuf>,
     },
     /// Show an immutable view manifest (or resolve a view pointer)
     View { name: String },
@@ -508,6 +542,32 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
             require_unrestricted(scope)?;
             ingest(open_store()?.as_ref(), &manifest, base.as_deref())?
         }
+        Commands::Load {
+            mut repos,
+            from,
+            name,
+            work_dir,
+            jobs,
+            timeout,
+            scip_go,
+        } => {
+            require_unrestricted(scope)?;
+            if let Some(list) = from {
+                let text = std::fs::read_to_string(&list)?;
+                let lines = text.lines().map(str::trim);
+                let wanted = lines.filter(|l| !l.is_empty() && !l.starts_with('#'));
+                repos.extend(wanted.map(String::from));
+            }
+            let options = LoadOptions {
+                name,
+                repos,
+                work_dir: work_dir.unwrap_or_else(default_work_dir),
+                jobs,
+                timeout_secs: timeout,
+                scip_go,
+            };
+            load(open_store()?.as_ref(), &options)?
+        }
         Commands::View { name } => scoped_view(open_store()?.as_ref(), &name, scope)?,
         Commands::Pointer { action } => {
             require_unrestricted(scope)?;
@@ -798,6 +858,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
         | Commands::Query { .. }
         | Commands::Diff { .. }
         | Commands::Ingest { .. }
+        | Commands::Load { .. }
         | Commands::View { .. }
         | Commands::Pointer { .. } => run_query_cmd(cmd, &scope).await?,
         Commands::Capsule { .. }
@@ -820,6 +881,12 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
     };
     let code = exit_status(&value, strict, kind);
     Ok((value, code))
+}
+
+/// The folder that `load` works in: next to the database, like its fact files.
+fn default_work_dir() -> PathBuf {
+    let db = env_get("DB").unwrap_or_else(|| "linchpin.sqlite".to_string());
+    PathBuf::from(format!("{}.work", db.trim_start_matches("file:")))
 }
 
 fn exit_status(val: &Value, strict: bool, kind: ExitKind) -> u8 {
