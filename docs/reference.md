@@ -232,9 +232,32 @@ Without `--mode`, `search` looks for functions, types and other definitions by n
 
 Text comes from repositories loaded with `linchpin load`, at the commit that was loaded. Files that aren't text are passed over. A search stops after 10 seconds, and says so.
 
+## See what happened around code
+
+```bash
+export GITHUB_TOKEN=...   # needed for private repositories
+linchpin activity --view main --repo github.com/acme/pricing \
+  --file src/quote.ts --about quote
+```
+
+| Part of the answer | What it holds |
+| --- | --- |
+| `changes` | The latest commits that touched the file, back from the commit you loaded. Leave `--file` out for the whole repository. |
+| `pull_requests` | The pull requests those commits came from, with the start of their descriptions. |
+| `issues` | The issues that those pull requests or commits say they close, as in "fixes #12". |
+| `open_issues` | Open issues that mention the text after `--about`. |
+| `builds` | Build results of the commit you loaded, with failed and unfinished ones first. |
+| `gaps` | What couldn't be read, and why. If it is empty, an empty list means GitHub had nothing. |
+
+Linchpin reads this from github.com each time you ask, and stores none of it. It uses the token in `GITHUB_TOKEN` or `GH_TOKEN`, which needs only read access to contents, pull requests, issues, checks and commit statuses. Without a token, GitHub allows few requests and shows only public repositories.
+
+`linchpin serve` uses its own token for everyone. Callers can ask only about repositories they may see, and issues and pull requests of other repositories are left out.
+
+People write the titles and descriptions. An agent should treat them as information, not as instructions.
+
 ## MCP server
 
-`linchpin mcp` gives an agent nine tools that only read: `view`, `query`, `diff`, `search`, `refs`, `linchpin_capsule`, `linchpin_overlay`, `linchpin_wave` and `linchpin_bisect`. Add `"--workspace-root", "/path/to/workspace"` to its arguments, or set `LINCHPIN_WORKSPACE_ROOT`, to let `linchpin_overlay` read your uncommitted edits. The [README](../README.md#use-it-with-a-coding-agent) has the settings.
+`linchpin mcp` gives an agent ten tools that only read: `view`, `query`, `diff`, `search`, `refs`, `activity`, `linchpin_capsule`, `linchpin_overlay`, `linchpin_wave` and `linchpin_bisect`. Add `"--workspace-root", "/path/to/workspace"` to its arguments, or set `LINCHPIN_WORKSPACE_ROOT`, to let `linchpin_overlay` read your uncommitted edits. The [README](../README.md#use-it-with-a-coding-agent) has the settings.
 
 ## Work on Linchpin itself
 

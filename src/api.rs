@@ -1,6 +1,7 @@
 //! Stateless HTTP/1.1 + HTTP/2 read service (`axum`) with pre-routing zero-oracle authorization,
 //! epoch-bound signed cursors, weighted fair-queue bulkheads (429), strict gap errors (409), and metrics.
 
+use crate::activity::{run_activity, ActivityRequest, GitHub};
 use crate::auth::{
     sign_cursor, sign_refs_cursor, verify_cursor, verify_refs_cursor, AuthorizedScope, GrantPolicy,
     MetricsRegistry, Principal, WeightedFairQueue,
@@ -180,7 +181,7 @@ async fn guard_middleware(
         .filter(|s| {
             matches!(
                 *s,
-                "views" | "query" | "diff" | "search" | "refs" | "capsule"
+                "views" | "query" | "diff" | "search" | "refs" | "capsule" | "activity"
             )
         })
         .unwrap_or("other");
@@ -503,6 +504,37 @@ async fn post_search(
 }
 
 #[derive(Deserialize)]
+struct ActivityBody {
+    view: String,
+    repo: String,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    about: Option<String>,
+    #[serde(default = "def_n::<10>")]
+    limit: usize,
+}
+
+async fn post_activity(
+    State(state): State<AppState>,
+    Extension(caller): Extension<CallerContext>,
+    Json(body): Json<ActivityBody>,
+) -> Response {
+    let request = ActivityRequest {
+        view: &body.view,
+        repo: &body.repo,
+        file: body.file.as_deref(),
+        about: body.about.as_deref(),
+        limit: body.limit,
+    };
+    let res = match GitHub::from_env() {
+        Ok(github) => run_activity(state.store.as_ref(), &github, &request, &caller.scope).await,
+        Err(e) => Err(e),
+    };
+    strict_json_resp(res, false)
+}
+
+#[derive(Deserialize)]
 struct RefsBody {
     view: String,
     repo: String,
@@ -640,6 +672,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/v1/diff", post(post_diff))
         .route("/v1/search", post(post_search))
         .route("/v1/refs", post(post_refs))
+        .route("/v1/activity", post(post_activity))
         .route("/v1/capsule", post(post_capsule))
         .layer(middleware::from_fn_with_state(
             state.clone(),

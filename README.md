@@ -72,6 +72,7 @@ You need Go and `scip-go` for this. The [guide](docs/getting-started.md) shows t
 | Search the text of every file, in all repositories | `search --mode text` |
 | See who uses a function, type or field | `refs` |
 | Follow packages, security notices and services | `query` |
+| See the pull requests, issues and builds behind a file on GitHub | `activity` |
 | Collect what to read before changing a function | `capsule` |
 | See what a change affects in other repositories | `diff` |
 | Learn what to merge first when a change spans repositories | `wave` |
@@ -118,7 +119,7 @@ Each question started a new Linchpin process on a 4-core cloud machine. Most of 
 ## What it doesn't do yet
 
 - It shows what a change affects, but it can't yet tell you which of those projects will stop working. [We tried it](docs/agent-trial.md#a-harder-question-what-breaks).
-- It doesn't read issues, build results or chat.
+- It reads issues, pull requests and build results from github.com only. It doesn't read other trackers or chat.
 - It doesn't watch your repositories. Run `load` again to pick up new commits.
 - `load` handles Go only. For TypeScript, you make the maps yourself.
 - It has been tested on large projects only in Go and TypeScript. The package, security and service answers have only been tried on small examples.

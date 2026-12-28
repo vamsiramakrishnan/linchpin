@@ -4,6 +4,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use clap::{Parser, Subcommand};
+use linchpin::activity::{run_activity, ActivityRequest, GitHub};
 use linchpin::api::{create_router, AppState};
 use linchpin::auth::{AuthorizedScope, GrantPolicy, MetricsRegistry, WeightedFairQueue};
 use linchpin::checks::{load_plan, read_results, run_selected};
@@ -86,6 +87,24 @@ enum Commands {
         limit: usize,
         #[arg(long)]
         require_complete: bool,
+    },
+    /// Read from GitHub what happened around code: changes, pull requests, issues and builds
+    #[command(
+        after_help = "Set GITHUB_TOKEN to read private repositories. Everything is read live, and `gaps` names what could not be read."
+    )]
+    Activity {
+        #[arg(long)]
+        view: String,
+        #[arg(long)]
+        repo: String,
+        /// Only changes to this file or folder
+        #[arg(long)]
+        file: Option<String>,
+        /// Also find open issues that mention this, such as the name of a function
+        #[arg(long)]
+        about: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
     },
     /// Resolve an exact 1-based source position and show pin-verified references
     Refs {
@@ -331,7 +350,7 @@ enum Commands {
         #[arg(long, default_value_t = 8765)]
         port: u16,
     },
-    /// Start the persistent warm stdio MCP server (9 read-only tools)
+    /// Start the persistent warm stdio MCP server (10 read-only tools)
     Mcp {
         #[arg(long)]
         workspace_root: Option<PathBuf>,
@@ -464,6 +483,23 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
                 limit,
             };
             search(store.as_ref(), &request, scope)?
+        }
+        Commands::Activity {
+            view,
+            repo,
+            file,
+            about,
+            limit,
+        } => {
+            let store = open_store()?;
+            let request = ActivityRequest {
+                view: &view,
+                repo: &repo,
+                file: file.as_deref(),
+                about: about.as_deref(),
+                limit,
+            };
+            run_activity(store.as_ref(), &GitHub::from_env()?, &request, scope).await?
         }
         Commands::Refs {
             view,
@@ -861,6 +897,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
     let scope = resolve_cli_scope()?;
     let (value, strict, kind) = match &cmd {
         Commands::Search { .. }
+        | Commands::Activity { .. }
         | Commands::Refs { .. }
         | Commands::Query { .. }
         | Commands::Diff { .. }
