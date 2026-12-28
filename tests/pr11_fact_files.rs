@@ -629,3 +629,44 @@ fn every_version_of_a_symbol_shares_one_directory_entry() {
     assert_eq!(directory_key("file:acme/api//src/a.ts"), "repo:acme/api");
     assert_eq!(directory_key("pkg:npm/a@1"), "pkg:npm/a@1");
 }
+
+#[cfg(unix)]
+#[test]
+fn whoever_can_read_the_database_can_read_its_facts() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo.json");
+    for mode in [0o600, 0o640, 0o644] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let store = SQLiteStore::open(path.to_str().unwrap()).unwrap();
+        fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+        ingest(&store, &demo, None).unwrap();
+        let files = fs::read_dir(dir.path().join("db.sqlite.blobs/sha256")).unwrap();
+        let modes: BTreeSet<u32> = files
+            .map(|f| f.unwrap().metadata().unwrap().permissions().mode() & 0o777)
+            .collect();
+        assert_eq!(modes, BTreeSet::from([mode]));
+    }
+}
+
+/// Only root can give a file to another user, so this checks nothing when run as anyone else.
+#[cfg(unix)]
+#[test]
+fn facts_belong_to_whoever_owns_the_database() {
+    use std::os::unix::fs::{chown, MetadataExt};
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let store = SQLiteStore::open(path.to_str().unwrap()).unwrap();
+    if chown(&path, Some(1234), Some(5678)).is_err() {
+        return;
+    }
+    ingest(&store, &demo, None).unwrap();
+    let files = std::fs::read_dir(dir.path().join("db.sqlite.blobs/sha256")).unwrap();
+    let owners: BTreeSet<(u32, u32)> = files
+        .map(|f| f.unwrap().metadata().unwrap())
+        .map(|m| (m.uid(), m.gid()))
+        .collect();
+    assert_eq!(owners, BTreeSet::from([(1234, 5678)]));
+}
