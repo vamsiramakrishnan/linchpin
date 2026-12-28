@@ -813,13 +813,23 @@ fn a_manifest_answers_the_same_with_and_without_a_database() {
     ingest(&f.store, &path, None).unwrap();
     let files = ArtifactStore::open(&path).unwrap();
     for scope in [everyone(), grant(&["github.com/acme/api"])] {
+        let mut decoded = BTreeSet::new();
         for node in ["repo:github.com/acme/api", QUOTE] {
             for op in [Operation::Reverse, Operation::Blast] {
                 let a = ask(&f.store, "v", op, node, &scope).unwrap();
                 let mut b = ask(&files, "v", op, node, &scope).unwrap();
-                b.as_object_mut().unwrap().remove("execution");
+                let execution = b.as_object_mut().unwrap().remove("execution").unwrap();
+                decoded.insert(execution["decoded_targets"].to_string());
                 assert_eq!(a, b);
             }
         }
+        // Not even the key of a hidden repo, because it can be worked out from a guessed name.
+        let web = files.repos().unwrap().key("github.com/acme/deep/er/web");
+        let named = |s: &String| s.contains("acme/deep/er/web") || s.contains(&web);
+        assert_eq!(
+            decoded.iter().any(named),
+            scope.is_unrestricted(),
+            "{decoded:?}"
+        );
     }
 }
