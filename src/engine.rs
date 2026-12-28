@@ -1160,7 +1160,17 @@ impl<'a> Investigation<'a> {
         count: Option<usize>,
     ) -> Result<Vec<(String, Edge)>> {
         self.compiled_package_gaps(&BTreeSet::from([symbol.to_string()]))?;
+        self.skipped_file_gaps(symbol)?;
         self.linked_symbol_refs(symbol, count)
+    }
+
+    /// Checks that are too slow for every symbol of a deep answer, so they run only for the symbols
+    /// that the caller asked about.
+    pub(crate) fn asked_symbol_gaps(&mut self, symbol: &str) -> Result<()> {
+        self.ts_structural_gaps(symbol)?;
+        let (implementers, interfaces) = self.related_implements(symbol)?;
+        let linked = implementers.iter().chain(&interfaces);
+        self.missing_impl_gaps(symbol, &linked.map(|s| symbol_join_key(s)).collect())
     }
 
     fn linked_symbol_refs(
@@ -3070,7 +3080,14 @@ impl<'a> Investigation<'a> {
         }
         if opts.reverse && opts.kinds.is_none_or(|ks| ks.contains(&"references")) {
             let symbols = found.keys().filter(|n| n.starts_with("scip:"));
-            self.compiled_package_gaps(&symbols.cloned().collect())?;
+            let symbols: BTreeSet<String> = symbols.cloned().collect();
+            self.compiled_package_gaps(&symbols)?;
+            for sym in &symbols {
+                self.skipped_file_gaps(sym)?;
+            }
+            for sym in symbols.iter().filter(|s| roots.contains(s)) {
+                self.asked_symbol_gaps(sym)?;
+            }
         }
         let mut path: Option<Vec<String>> = None;
         if let Some(dest) = opts.to {
