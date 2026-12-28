@@ -3,7 +3,7 @@ name = "linchpin"
 version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Linchpin 0.6.0 (Rust): Cross-Repository Symbol, Build-Pin & Delivery Verification"
+description = "Code context for coding agents: find code, its users, packages and services across repositories"
 
 [[bin]]
 name = "linchpin"

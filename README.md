@@ -1,17 +1,31 @@
 # Linchpin
 
-Linchpin finds out who uses your code before you change it, across all the repositories you give it. If there is a repository or a file it couldn't check, it tells you which one.
+Linchpin gives coding agents one place to ask about the code in all your repositories: where something is, who uses it, which packages depend on it and which services call it. If it couldn't check something, it tells you what.
 
-It is a free, open-source command-line tool that you run yourself.
+It is a free, open-source command-line tool that you run on your own machines. People and builds can ask it the same questions.
 
 ## Why use it
 
-Say you own a function called `quote()` and three other repositories use it. You want to add a parameter. A text search finds every line that says "quote", including functions that only share the name. It also can't tell you that one repository still uses last year's version.
+A coding agent sees the repository it is working in. In a company, the code it needs to know about is often somewhere else: a library three teams share, a service that calls yours, a project still on last year's version.
 
-Linchpin lists the exact places that use your function. Then it ends in one of two ways:
+You load what you know about your code into Linchpin once, and every agent can ask about it:
 
-- **Complete (exit code 0).** Everything it was given has been checked.
-- **Not complete (exit code 3).** Something couldn't be checked, and Linchpin names it. Your build can stop here.
+| Question | Answered from |
+| --- | --- |
+| Where is this function, type or field? | Maps of your code, made by free tools such as `scip-typescript` and `scip-go` |
+| Who uses it, and in which version? | The same maps, and the version each repository uses |
+| What does my change affect in other repositories? | Two versions of the maps |
+| Which packages depend on this one? | npm and SBOM files |
+| Does this security notice affect us? | OSV scan results |
+| Which services call this one? | API descriptions and OpenTelemetry traces |
+| What should I read before I change this? | All of it, cut to the length you choose |
+
+Every answer ends in one of two ways:
+
+- **Complete.** Everything it was given has been checked.
+- **Not complete.** Something couldn't be checked, and Linchpin names it. With `--require-complete`, the command ends with exit code 3, so your build can stop there.
+
+You can also limit which repositories a person or an agent may see. Linchpin doesn't show or name the others.
 
 ## Try the demo
 
@@ -30,14 +44,25 @@ export LINCHPIN_DB=/tmp/linchpin.sqlite
 
 The last command asks who uses the function on line 4 of `checkout.ts`. You should see five places: four in `checkout.ts` and one in `preview.ts`. The answer says `"coverage":"indexed_scope"`, which means the list is complete.
 
+The demo also has packages, a made-up security notice and two running services. This asks how the notice reaches the shop:
+
+```bash
+./target/release/linchpin query --view demo path service:demo/store/shop \
+  --to advisory:OSV-TEST-1 --require-complete
+```
+
+`path` in the answer goes from the shop service to the `shop` package, to the `pricing` package, to the notice.
+
 Next: [use it on your own code](docs/getting-started.md).
 
 ## What you can do with it
 
 | You want to | Command |
 | --- | --- |
-| See who uses a function, type or field | `refs` |
 | Find a function by name | `search` |
+| See who uses a function, type or field | `refs` |
+| Follow packages, security notices and services | `query` |
+| Collect what to read before changing a function | `capsule` |
 | See what a change affects in other repositories | `diff` |
 | Learn what to merge first when a change spans repositories | `wave` |
 | Find tests that still pass when your changed lines are broken | `oracle` |
@@ -65,7 +90,7 @@ Linchpin works with agents that support MCP, such as Claude Code, Cursor and Ant
 
 The agent can ask questions, but it can't change anything through Linchpin.
 
-Does it help? We gave an agent 20 questions, with and without Linchpin. It found every place in 19 of 20 with it and 18 of 20 without, which is too close to call. The agent had all the code on its machine and could search it. We haven't yet tested an agent that has only one of the repositories. [Read the trials](docs/agent-trial.md).
+Does it help? We have tried one kind of question so far, "who uses this?" We gave an agent 20 of them, with and without Linchpin. It found every place in 19 of 20 with it and 18 of 20 without, which is too close to call. The agent had all the code on its machine and could search it. We haven't yet tested an agent that has only one of the repositories. [Read the trials](docs/agent-trial.md).
 
 ## How accurate is it?
 
@@ -83,8 +108,9 @@ Each question started a new Linchpin process on a 4-core cloud machine. Most of 
 ## What it doesn't do yet
 
 - It shows what a change affects, but it can't yet tell you which of those projects will stop working. [We tried it](docs/agent-trial.md#a-harder-question-what-breaks).
+- It doesn't read issues, build results or chat.
 - It doesn't watch your repositories. You prepare the data and load it yourself.
-- It has been tested on large projects only in Go and TypeScript.
+- It has been tested on large projects only in Go and TypeScript. The package, security and service answers have only been tried on small examples.
 - It keeps its data in one SQLite database on one machine.
 - It has no web page to search from, and no ready-made program to download.
 

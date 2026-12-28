@@ -324,3 +324,33 @@ ul,ol{list-style:none}
 .told{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,1fr);gap:calc(var(--u)*14)}
 .told b,.told strong{display:block}.told strong{margin-top:.3em}.told p{margin:.2em 0 0}
 @media (max-width:1080px),(max-aspect-ratio:1/1){.told{grid-template-columns:1fr 1fr;padding:0 calc(var(--u)*17)}}
+/* ---------- questions, and what the demo answers */
+.asks{padding:calc(var(--w)*110) calc(var(--w)*90) calc(var(--w)*40);overflow-x:clip}
+.asks h2{font-size:calc(var(--w)*80)}
+.asks .lead{margin-top:calc(var(--w)*22);width:calc(var(--w)*700);max-width:100%;font-size:max(17px,calc(var(--w)*24))}
+.asks ul{list-style:none;margin:calc(var(--w)*84) 0 calc(var(--w)*64);padding:0}
+.asks li{display:grid;grid-template-columns:1fr calc(var(--w)*600);gap:calc(var(--w)*60);align-items:center}
+.asks li+li{margin-top:calc(var(--w)*58)}
+.asks h3{font-size:calc(var(--w)*47);line-height:1.06}
+.asks .q p{margin-top:.5em;font-size:max(17px,calc(var(--w)*22));line-height:1.3}
+.asks .a{position:relative;isolation:isolate}
+.asks .a p{position:relative;padding:calc(var(--w)*30) calc(var(--w)*34);color:var(--sky);font-weight:700;font-size:max(17px,calc(var(--w)*25));line-height:1.32}
+.asks .a p::before,.asks .a p::after{content:"";position:absolute;inset:0;z-index:-1;background:var(--k);clip-path:polygon(0 3%,38% 0,71% 2%,100% 0,99.4% 52%,100% 97%,60% 100%,24% 98%,.6% 100%,0 44%)}
+.asks .a p::before{z-index:-2;background:var(--o);transform:translate(8px,8px)}
+.asks li:nth-child(even) .a p::before,.asks li:nth-child(even) .a p::after{clip-path:polygon(.6% 0,44% 2%,100% 1%,99.4% 38%,100% 100%,57% 98%,22% 100%,0 97%,.6% 60%)}
+.asks svg{position:absolute;z-index:-3;bottom:calc(100% - var(--w)*14);right:calc(var(--w)*44);width:calc(var(--w)*92);overflow:visible}
+.asks li:nth-child(even) svg{right:auto;left:calc(var(--w)*44)}
+@media (min-width:1081px) and (min-aspect-ratio:1/1){.asks{padding-right:max(calc(var(--w)*90),132px)}}
+@media (max-width:1080px),(max-aspect-ratio:1/1){
+.asks{padding:calc(var(--w)*62) calc(var(--w)*18) calc(var(--w)*20)}
+.asks h2{font-size:calc(var(--w)*43)}
+.asks .lead{width:auto;max-width:34em;font-size:max(17px,calc(var(--w)*17));margin-top:calc(var(--w)*14)}
+.asks ul{margin:calc(var(--w)*34) 0}
+.asks li{display:block}.asks li+li{margin-top:calc(var(--w)*40)}
+.asks h3{font-size:calc(var(--w)*27);padding-right:calc(var(--w)*20)}
+.asks .q p{font-size:max(17px,calc(var(--w)*17))}
+.asks .a{margin-top:calc(var(--w)*40)}
+.asks .a p{padding:calc(var(--w)*16) calc(var(--w)*18);font-size:max(17px,calc(var(--w)*17.5))}
+.asks svg{width:calc(var(--w)*50);bottom:calc(100% - var(--w)*7);right:calc(var(--w)*20)}
+.asks li:nth-child(even) svg{left:calc(var(--w)*20)}
+}

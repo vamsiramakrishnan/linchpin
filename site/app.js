@@ -395,6 +395,16 @@ all('.two>div').forEach(function(col,ci){mod(col,function(){
    return go},
   quiet:function(){T(zc[0],'translate(8 7)');T(zc[1],'');T(zc[2],'translate(-1.5 -1)');cut.forEach(function(u){T(u.e,'');u.t=9});p.x=p.v=p.t=0;down=sent=true}};return me})});
 
+/* ---------- the answers slide in, and a small crab looks over each one */
+all('.asks li').forEach(function(li,i){mod(li,function(){var a=li.querySelector('.a'),kid=a.querySelector('use'),s=i%2?-1:1,x=spr(150,17,1),y=spr(190,9,1),r=spr(150,8),up=false;
+ function duck(e){if(calm()||paused&&e.type==='pointerenter'||!up)return;y.v+=9;r.v+=s*150;wake()}
+ a.addEventListener('pointerenter',function(e){if(e.pointerType==='mouse')duck(e)});a.addEventListener('click',duck);
+ var me={meas:function(){me.k=box(a)},step:function(dt){var see=sy+vh*.9>me.k.t+me.k.h*.3;
+   if(see!==up){up=see;x.t=up?0:1;if(up)r.v+=s*120}
+   y.t=up&&x.x<.12?0:1;var go=sstep(x,dt);if(sstep(y,dt))go=true;if(sstep(r,dt))go=true;
+   a.style.translate=x.x?N(x.x*vw*(mq.matches?1.05:.58))+'px 0':'';T(kid,y.x||r.x?'translate(0 '+N(Math.max(-.18,y.x)*104)+') rotate('+N(r.x)+')':'');return go},
+  quiet:function(){a.style.translate='';T(kid,'');x.x=x.t=x.v=y.x=y.t=y.v=r.x=r.v=r.t=0;up=true}};return me})});
+
 /* ---------- each ability is a leg, and the legs walk as you go down */
 var walk=[];
 all('.legs li').forEach(function(li,i){mod(li,function(){var svg=li.querySelector('svg'),toe=li.querySelector('.toe'),s=i%2?1:-1,x=spr(190,19,1),y=spr(230,17),r=spr(170,9.5),down=false;
