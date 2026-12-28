@@ -31,7 +31,7 @@ New here? Start with the [README](../README.md) and [Use Linchpin on your own co
 | `UNVERIFIED_BINDING` | The manifest doesn't say which version is used. | Add it to `pins`. |
 | `UNMATCHED_PACKAGE_REFERENCE` | Someone uses a name from a compiled file of this npm package, such as `dist/index.d.ts`. It is probably the name you asked about, but the maps don't prove it. | Look at the named file. |
 | `SKIPPED_FILE_MATCH` | A file that wasn't read, such as a Windows-only one, mentions the name. | Look at the named file. |
-| `MISSING_IMPLEMENTATION_LINK` | A type may follow the interface, but the map doesn't say so. | Look at the named types. |
+| `MISSING_IMPLEMENTATION_LINK` | A type may follow the interface, but the map doesn't say so. Checked for the name you ask about, not for every name a deep `query` reaches. | Look at the named types. |
 
 [DESIGN.md](DESIGN.md) lists all of them.
 

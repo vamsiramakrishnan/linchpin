@@ -367,6 +367,7 @@ pub fn capsule(
                     repos.push(def_repo.clone());
                 }
                 if wanted.contains("callers") || wanted.contains("pins") {
+                    work.asked_symbol_gaps(sym)?;
                     let raw_refs = work.take_symbol_refs(sym, None)?;
                     let mut refs = work.checked(raw_refs)?;
                     refs.sort_by(|a, b| {
