@@ -417,3 +417,88 @@ fn pr5_ts_skipped_files_catch_default_import_and_respect_b5() {
         "B5 leaked denied repo skipped file: {res}"
     );
 }
+
+/// Coverage of the uses of `name`, a SCIP descriptor in the package `defined`, and whether a gap
+/// names `<other>.<ext>`: a file in the same repository that is not in the index.
+fn coverage_next_to(indexer: &str, name: &str, other: &str, bytes: &[u8]) -> (String, bool) {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let (ext, manager) = match indexer {
+        "scip-go" => ("go", "gomod"),
+        "scip-typescript" => ("ts", "npm"),
+        "scip-python" => ("py", "python"),
+        _ => ("rs", "cargo"),
+    };
+    let file = format!("defined/a.{ext}");
+    let sha = write_file(&root.join("src"), &file, "name\n");
+    let other = format!("{other}.{ext}");
+    write_file(&root.join("src"), &other, "");
+    fs::write(root.join("src").join(&other), bytes).unwrap();
+    let symbol = format!("{indexer} {manager} example.org/app v1 `example.org/app/defined`/{name}");
+    let occurrence = enc_occ(&[0, 0, 0, 4], &symbol, 1);
+    let index = enc_index(indexer, "1", &[enc_doc(&file, ext, &[occurrence])]);
+    fs::write(root.join("index.scip"), &index).unwrap();
+    let manifest = json!({
+        "version": 1, "view": "v1",
+        "targets": [{
+            "repo": "example/app", "target": "t", "commit": C1, "indexer": indexer,
+            "status": "indexed", "verified": true, "scip": "index.scip",
+            "sha256": sha256_hex(&index), "sources": "src", "checksums": {(file.clone()): sha},
+        }],
+    });
+    fs::write(root.join("manifest.json"), manifest.to_string()).unwrap();
+    let store = SQLiteStore::open_memory().unwrap();
+    ingest(&store, &root.join("manifest.json"), None).unwrap();
+    let skipped = &store.view("v1").unwrap()["targets"][0]["skipped_files"];
+    assert_eq!(skipped[0]["path"], json!(other), "{skipped}");
+    assert_eq!(skipped[0]["reason"], "unindexed_source", "{skipped}");
+    let request = RefsRequest {
+        view: "v1",
+        repo: "example/app",
+        file: &file,
+        line: 1,
+        column: 1,
+        encoding: Some("utf-8"),
+        limit: 50,
+        cursor: None,
+    };
+    let answer = run_refs(&store, &request, &AuthorizedScope::unrestricted_local()).unwrap();
+    let named = answer["gaps"].to_string().contains(&other);
+    (answer["coverage"].as_str().unwrap().to_string(), named)
+}
+
+#[test]
+fn a_file_that_could_not_be_read_may_use_any_name() {
+    let too_large = vec![b' '; 2 * 1024 * 1024 + 1];
+    let largest = &too_large[1..];
+    let not_text = b"\xff\xfe".to_vec();
+    let partial = ("partial".to_string(), true);
+    let complete = ("indexed_scope".to_string(), false);
+    for indexer in ["scip-go", "scip-typescript", "scip-python", "rust-analyzer"] {
+        let coverage = |bytes: &[u8]| coverage_next_to(indexer, "Quote().", "far/big", bytes);
+        assert_eq!(coverage(&too_large), partial, "{indexer}, too large");
+        assert_eq!(coverage(&not_text), partial, "{indexer}, not text");
+        // A file that was read and mentions nothing changes nothing.
+        assert_eq!(coverage(largest), complete, "{indexer}, largest");
+    }
+    // Any Go package can import this one, but only its own files can use its private names.
+    let go = |name: &str, other: &str| coverage_next_to("scip-go", name, other, &too_large);
+    assert_eq!(go("", "far/big"), partial);
+    assert_eq!(go("quote().", "defined/big"), partial);
+    assert_eq!(go("quote().", "far/big"), complete);
+}
+
+#[test]
+fn a_go_file_with_a_syntax_error_may_use_more_than_it_seems_to() {
+    let partial = ("partial".to_string(), true);
+    let complete = ("indexed_scope".to_string(), false);
+    let go = |name: &str, other: &str, import: &str| {
+        let broken = format!("package p\n\n{import}\n\nfunc {{\n");
+        coverage_next_to("scip-go", name, other, broken.as_bytes())
+    };
+    assert_eq!(go("Price#Quote().", "far/broken", ""), partial);
+    assert_eq!(go("Quote().", "defined/broken", ""), partial);
+    let import = "import \"example.org/app/defined\"";
+    assert_eq!(go("Quote().", "far/broken", import), partial);
+    assert_eq!(go("Quote().", "far/broken", ""), complete);
+}

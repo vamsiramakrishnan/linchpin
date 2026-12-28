@@ -923,6 +923,17 @@ fn walk_generic_idents(node: Node<'_>, src: &str, idents: &mut BTreeSet<String>)
     }
 }
 
+/// The language that an indexer reads, as skipped files name it.
+pub(crate) fn indexed_language(indexer: &str) -> Option<&'static str> {
+    match indexer {
+        "scip-go" => Some("go"),
+        "scip-typescript" => Some("typescript"),
+        "scip-python" => Some("python"),
+        "rust-analyzer" => Some("rust"),
+        _ => None,
+    }
+}
+
 /// Summarize an unindexed source file using Tree-sitter so query clearance can decide
 /// whether it can refer to a queried symbol without missing `build_tag` or default imports.
 pub fn summarize_skipped_file(rel_path: &str, source: &str) -> crate::model::SkippedFileRecord {
