@@ -379,3 +379,23 @@ fn an_unread_go_file_may_name_something_in_typescript() {
     assert_eq!(answer["symbols"][0]["definition"]["file"], "web/src/box.ts");
     assert_eq!(answer["gaps"][0]["code"], "SKIPPED_FILE_MATCH", "{answer}");
 }
+
+/// Go compiles a folder named `build` like any other. It passes over `vendor`, `testdata`, and
+/// names that start with `.` or `_`.
+#[test]
+fn unread_go_files_are_found_where_go_would_look() {
+    let dir = TempDir::new().unwrap();
+    let sub = module(dir.path(), "sub", None, "ex.org/sub", SUB);
+    let text =
+        "//go:build windows\n\npackage x\n\nimport \"ex.org/sub/p\"\n\nfunc w() { p.Calc() }\n";
+    let folders = ["build", "dist", "target", "vendor", "testdata", "_x", ".x"];
+    for folder in folders {
+        write_file(&dir.path().join("src"), &format!("{folder}/w.go"), text);
+    }
+    let (store, _) = publish(dir.path(), &[sub]);
+    let answer = refs(&store, "p/a.go");
+    let gaps = answer["gaps"].as_array().unwrap().iter();
+    let files: Vec<&str> = gaps.map(|g| g["target"].as_str().unwrap()).collect();
+    let expected = ["build", "dist", "target"].map(|f| format!("file:t/repo//{f}/w.go"));
+    assert_eq!(files, expected);
+}

@@ -526,6 +526,15 @@ const SKIP_DIRS: &[&str] = &[
     "target",
 ];
 
+/// Whether an indexer passes over folders with this name.
+pub(crate) fn skips_folder(indexer: &str, name: &str) -> bool {
+    if indexer == "scip-go" {
+        return name.starts_with(['.', '_'])
+            || ["vendor", "testdata", "node_modules"].contains(&name);
+    }
+    SKIP_DIRS.contains(&name)
+}
+
 fn read_go_module_path(src_dir: &Path) -> Option<String> {
     let gomod = safe_join(src_dir, "go.mod").ok()?;
     let text = fs::read_to_string(gomod).ok()?;
@@ -613,7 +622,7 @@ fn collect_skipped_files(
                 format!("{rel_dir}/{name}")
             };
             if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name) {
+                if !skips_folder(indexer, name) {
                     stack.push(rel);
                 }
                 continue;
