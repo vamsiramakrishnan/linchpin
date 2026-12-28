@@ -517,10 +517,10 @@ fn reason(text: &str) -> String {
 }
 
 fn clear(dir: &Path) -> std::result::Result<(), String> {
-    match fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-        _ => Ok(()),
+    if dir.exists() {
+        fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    Ok(())
 }
 
 /// The Go files of every package that `report` names, and the first reason given.
