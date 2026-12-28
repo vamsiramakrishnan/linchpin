@@ -259,7 +259,7 @@ impl SQLiteStore {
             });
         let mut first = manager.connect()?;
         if is_ro {
-            is_new_database(&first)?;
+            is_new_database(&*first.transaction()?)?;
         } else {
             ensure_schema(&mut first)?;
         }
@@ -350,7 +350,9 @@ fn is_new_database(conn: &Connection) -> Result<bool> {
 }
 
 fn ensure_schema(conn: &mut Connection) -> Result<()> {
-    if !is_new_database(conn)? {
+    // Read in a transaction, or a table that another process creates meanwhile could make a good
+    // database look like one with an unknown format.
+    if !is_new_database(&*conn.transaction()?)? {
         return Ok(());
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
