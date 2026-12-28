@@ -63,7 +63,7 @@
             <rect x="14" y="8" width="4" height="4" fill="#0d4a2a"/>
             <rect x="19" y="8" width="3" height="4" fill="#9e160f"/>
           </svg>
-          <span>LINCHPIN <span class="brand-ver">v0.5.0</span></span>
+          <span>LINCHPIN <span class="brand-ver">v0.6.0</span></span>
         </a>
         <nav class="top-nav" aria-label="Primary">
           <ul>
@@ -99,7 +99,7 @@
               <div class="hero-actions">
                 <a class="btn btn--primary" href="#quickstart">Get started</a>
                 <a class="btn btn--secondary" href="https://github.com/vamsiramakrishnan/linchpin">View on GitHub</a>
-                <span class="release-note">v0.5.0 · Apache-2.0</span>
+                <span class="release-note">v0.6.0 · Apache-2.0</span>
               </div>
             </div>
 
@@ -189,7 +189,7 @@
 
           <div tabindex="0" role="region" aria-labelledby="proof-cap" class="table-wrapper">
             <table>
-              <caption id="proof-cap">Single-repo language-server checks on Linchpin v0.5.0 (200 random symbols each).</caption>
+              <caption id="proof-cap">Single-repo language-server checks on Linchpin v0.6.0 (200 random symbols each).</caption>
               <thead>
                 <tr>
                   <th scope="col">Codebase</th>
@@ -205,21 +205,22 @@
                   <td data-label="Compared against">gopls (200 symbols)</td>
                   <td data-label="Missed callers" class="num-zero">0 / 200</td>
                   <td data-label="Flagged incomplete">14.5% (29 / 200)</td>
-                  <td data-label="Query speed">34 ms median</td>
+                  <td data-label="Query speed">48 ms median (40–320)</td>
                 </tr>
                 <tr>
                   <th scope="row">TypeORM (TypeScript)</th>
                   <td data-label="Compared against">tsserver (200 symbols)</td>
                   <td data-label="Missed callers" class="num-zero">0 / 200</td>
                   <td data-label="Flagged incomplete">16.0% (32 / 200)</td>
-                  <td data-label="Query speed">64 ms median</td>
+                  <td data-label="Query speed">46 ms median (39–514)</td>
                 </tr>
               </tbody>
             </table>
           </div>
 
           <p class="proof-callout">Earlier builds missed 46 callers in that TypeORM sample before constructor, overload, and interface-extends fixes landed. The ~1 in 6 incomplete flags come from missing cross-package links, dynamic object literals, or platform-skipped files. Cross-repo commit-pin checks are verified separately by integration tests.</p>
-          <p class="proof-callout">Large symbols return in full: TypeORM’s <code>DataSource</code> paginates all <strong>2,213 references</strong> across 12 pages at <strong>100 ms median per page</strong> (cold CLI + SQLite open) with zero dropped callers.</p>
+          <p class="proof-callout">Large symbols return in full: TypeORM’s <code>DataSource</code> paginates all <strong>2,213 references</strong> across 12 pages at <strong>58 ms median per page</strong> (54–81 ms over 5 passes, 60 pages) with zero dropped callers.</p>
+          <p class="proof-callout">Query speed is the median and range over 200 queries, one per symbol, on a 4-core cloud machine. Every query and page is a new process, and most of its time goes to opening the fact file. A running server opens that file once.</p>
         </section>
 
         <section id="quickstart" class="fold-section fold-section--bar" aria-labelledby="qs-heading">
@@ -305,10 +306,10 @@ curl -sS -X POST http://127.0.0.1:8765/v1/refs \
       </main>
 
       <footer class="form-footer">
-        <span>Linchpin v0.5.0 · Apache-2.0</span>
+        <span>Linchpin v0.6.0 · Apache-2.0</span>
         <ul>
           <li><a href="https://github.com/vamsiramakrishnan/linchpin">GitHub</a></li>
-          <li><a href="https://github.com/vamsiramakrishnan/linchpin/releases/tag/v0.5.0">Release v0.5.0</a></li>
+          <li><a href="https://github.com/vamsiramakrishnan/linchpin/releases/tag/v0.6.0">Release v0.6.0</a></li>
           <li><a href="https://github.com/vamsiramakrishnan/linchpin/blob/main/docs/DESIGN.md">Design Doc</a></li>
         </ul>
       </footer>
