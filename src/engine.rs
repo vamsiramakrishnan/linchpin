@@ -269,7 +269,7 @@ fn detail_tokens_allowed(
 /// Replaces a detail that names something hidden.
 const HIDDEN_DETAIL: &str = "mentions something outside your grants";
 
-/// The gaps stored with one row of a view, as the caller may see them.
+/// The gaps stored with a row that the caller may see, as the caller may see them.
 ///
 /// A gap about something hidden is dropped, so that it looks as if it did not exist. A gap in one
 /// of the caller's own repos always stays, because without it an incomplete answer would look
@@ -281,7 +281,7 @@ fn visible_gaps<'a>(
     denied_repos: &'a BTreeSet<String>,
 ) -> impl Iterator<Item = Gap> + 'a {
     let repo = row.get("repo").and_then(Value::as_str).unwrap_or("");
-    let own = !is_evidence_row(row) && scope.allows_repo(repo);
+    let own = !is_evidence_row(row);
     let gaps = row.get("gaps").and_then(Value::as_array);
     gaps.into_iter().flatten().filter_map(move |g| {
         let mut gap = serde_json::from_value::<Gap>(g.clone()).ok()?;
