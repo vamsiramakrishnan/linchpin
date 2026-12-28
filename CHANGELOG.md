@@ -6,12 +6,16 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 ## [0.6.0] - 2026-12-28
 
 - **Breaking:** repos are now identified by host and full path, at any depth, such as `gitlab.com/group/sub/api`. File IDs use `//` after the repo: `file:demo/shop//checkout.ts`. Databases from 0.5.0 and earlier are refused with a message to ingest again.
-- Added version 2 manifests with `host` and `host_repo_id`. A repo with an ID keeps its history when it is renamed. Version 1 manifests still work and describe local repos.
+- Added version 2 manifests with `host` and `host_repo_id`. A repo with an ID keeps its history when it is renamed. When a repo first gets an ID, a view built with `--base` moves its old rows and pins to the new key. A manifest that leaves the ID out again, or gives a name back to a repo that lost it, is refused. Version 1 manifests still work and describe local repos.
 - **Breaking:** a name whose first segment contains a dot is now read as a host. A version 1 repo such as `example.org/pricing` is addressed as `local/example.org/pricing`.
 - A grant on `acme/api` does not cover `acme/api/secret`, and gaps never mention a hidden repo by a current or former name.
 - **Breaking:** facts are now stored in one immutable `.lpf` file per indexed target, in `<database>.blobs` next to the database. Move or copy the two together. A missing or damaged fact file fails the query. The `facts` table and the Roaring postings are gone, and a TypeORM ingest takes 4 MB on disk instead of 405 MB.
 - One-off lookups that return few rows are slower, because each new process opens the fact file first: 14 rows in TypeORM went from 17 ms to 38 ms. Large ones are faster, and a running MCP or HTTP server opens the file once.
 - Fixed symbol metadata that changed between `scip-go` runs on one commit. Declarations that share a symbol, such as Go blank identifiers, now merge the same way in any order, so `diff` can no longer report a `signature_changed` caused only by that order.
+- Fixed gaps that callers with limited grants never saw, among them skipped TypeScript files. A gap about code the caller may see now always stays. If its detail mentions a hidden repo, the detail is withheld.
+- Fixed `decoded_targets`, which listed repos the caller may not see.
+- Fact files get the owner, group and permissions of the database, so whoever can read one can read both.
+- Fixed an occasional "database has format" error when several processes opened a new database at once.
 
 ## [0.5.0] - 2026-12-27
 
