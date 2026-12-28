@@ -169,6 +169,8 @@ Give each Go module or TypeScript project its own target. If one lives in a fold
 
 A map names its files from the folder it was made in, and `root` puts the rest of the path back. `sources` and `checksums` still start at the top of the repository.
 
+Linchpin assumes that the modules of one repository use each other as they are now. If one uses an older release of another, pin the repository in its own target: `"pins": {"github.com/acme/tools": "<commit of that release>"}`.
+
 ## Packages, security notices and services
 
 A manifest can also name files about your packages and running services. `examples/demo.json` uses all of these except `bazel`. Paths are relative to the manifest.

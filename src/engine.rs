@@ -406,7 +406,7 @@ pub struct Investigation<'a> {
     pub(crate) kept_rows: Vec<Value>,
     historical_cache: BTreeMap<(String, String), Vec<Value>>,
     pub upgrade_consumers: BTreeMap<(String, String), String>,
-    checked_pin_pairs: BTreeSet<(String, String)>,
+    checked_pins: BTreeSet<(String, String, String)>,
 }
 
 pub(crate) fn go_pkg_of(join_key_or_sym: &str) -> String {
@@ -1031,7 +1031,7 @@ impl<'a> Investigation<'a> {
             kept_rows: kept,
             historical_cache: BTreeMap::new(),
             upgrade_consumers: BTreeMap::new(),
-            checked_pin_pairs: BTreeSet::new(),
+            checked_pins: BTreeSet::new(),
         })
     }
 
@@ -1243,13 +1243,25 @@ impl<'a> Investigation<'a> {
         None
     }
 
+    /// The pin that says which commit of `provider` the code in `source` uses. A target always uses
+    /// its own code. Another target of the same repo may be a module that is used by release.
+    fn pin_between(source: &Value, provider: &Value) -> Option<(String, String)> {
+        let repo = provider.get("repo").and_then(Value::as_str)?;
+        let same_target =
+            source["repo"] == provider["repo"] && source["target"] == provider["target"];
+        if same_target {
+            return None;
+        }
+        Self::find_pin_key_for_provider(source, repo)
+    }
+
     pub(crate) fn check_pin_binding(
         &mut self,
         src_repo: &str,
         prov_key: &str,
         raw_val: Option<&str>,
     ) -> Result<PinBindingStatus> {
-        if src_repo == prov_key {
+        if src_repo == prov_key && raw_val.is_none() {
             return Ok(PinBindingStatus::Immediate);
         }
         if !self.scope.allows_repo(prov_key) {
@@ -1364,10 +1376,11 @@ impl<'a> Investigation<'a> {
                 if !reached_repos.contains(eff_prov) && !reached_repos.contains(src_repo) {
                     continue;
                 }
-                if !self
-                    .checked_pin_pairs
-                    .insert((src_repo.to_string(), prov_key.clone()))
-                {
+                if !self.checked_pins.insert((
+                    src_repo.to_string(),
+                    prov_key.clone(),
+                    raw.to_string(),
+                )) {
                     continue;
                 }
                 to_check.push((src_repo.to_string(), prov_key.clone(), raw.to_string()));
@@ -1455,14 +1468,10 @@ impl<'a> Investigation<'a> {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let pe = if sr != pr {
-                        Self::find_pin_key_for_provider(source, &pr)
-                    } else {
-                        None
-                    };
+                    let pe = Self::pin_between(source, provider);
                     (sr, pr, pc, pe)
                 };
-                if src_repo != prov_repo {
+                if src_repo != prov_repo || pin_entry.is_some() {
                     let (pk, pv) = match pin_entry.as_ref() {
                         Some((k, v)) => (k.as_str(), Some(v.as_str())),
                         None => (prov_repo.as_str(), None),
@@ -1527,11 +1536,7 @@ impl<'a> Investigation<'a> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let pe = if sr != pr {
-                Self::find_pin_key_for_provider(source, &pr)
-            } else {
-                None
-            };
+            let pe = Self::pin_between(source, provider);
             (sr, pr, pc, pe)
         };
         if let (Some(ref_parsed), Some(def_parsed), Some(pkg_key)) = (
@@ -1566,7 +1571,7 @@ impl<'a> Investigation<'a> {
                 }
             }
         }
-        if src_repo != prov_repo {
+        if src_repo != prov_repo || pin_entry.is_some() {
             let (pk, pv) = match pin_entry.as_ref() {
                 Some((k, v)) => (k.as_str(), Some(v.as_str())),
                 None => (prov_repo.as_str(), None),

@@ -202,3 +202,107 @@ fn a_root_outside_the_repo_is_refused() {
         assert!(ingest(&store, &dir.path().join("m.json"), None).is_err());
     }
 }
+
+const OLD: &str = "2222222222222222222222222222222222222222";
+
+/// `tool` is a module next to `lib`, but it uses a release of `lib` made at `pin`.
+fn sibling_answer(pin: Option<&str>, with_old: bool) -> (Value, Value) {
+    let dir = TempDir::new().unwrap();
+    let mut lib = module(dir.path(), "lib", Some("lib"), "ex.org/lib", LIB);
+    let calls = "scip-go gomod ex.org/tool v1 `ex.org/tool/p`/Run().";
+    let used = LIB.replace(" v1 ", " v0.9 ");
+    let scip = enc_index(
+        "scip-go",
+        "1",
+        &[enc_doc(
+            "p/a.go",
+            "go",
+            &[enc_occ(&[2, 5, 9], calls, 1), enc_occ(&[4, 0, 4], &used, 0)],
+        )],
+    );
+    let mut tool = module(dir.path(), "tool", Some("tool"), "ex.org/tool", calls);
+    fs::write(dir.path().join("tool.scip"), &scip).unwrap();
+    tool["sha256"] = json!(sha256_hex(&scip));
+    if let Some(pin) = pin {
+        tool["pins"] = json!({"t/repo": pin});
+    }
+    let store = SQLiteStore::open_memory().unwrap();
+    let manifest = dir.path().join("m.json");
+    let doc = json!({"view": "v", "targets": [lib.clone(), tool]});
+    fs::write(&manifest, doc.to_string()).unwrap();
+    ingest(&store, &manifest, None).unwrap();
+    if with_old {
+        lib["commit"] = json!(OLD);
+        fs::write(
+            &manifest,
+            json!({"view": "old", "targets": [lib]}).to_string(),
+        )
+        .unwrap();
+        ingest(&store, &manifest, None).unwrap();
+    }
+    let answer = refs(&store, "lib/p/a.go");
+    let scope = AuthorizedScope::unrestricted_local();
+    let change = linchpin::engine::diff(&store, "v", "v", "t/repo", 5, 50, &scope).unwrap();
+    (answer, change)
+}
+
+const LIB: &str = "scip-go gomod ex.org/lib v1 `ex.org/lib/p`/Calc().";
+
+#[test]
+fn a_module_may_use_an_older_release_of_the_one_next_to_it() {
+    // Without a pin, modules of one repo use each other as they are now.
+    let (answer, change) = sibling_answer(None, false);
+    assert_eq!(answer["coverage"], "indexed_scope", "{answer}");
+    assert_eq!(change["compatibility"]["may_break"], json!([]), "{change}");
+
+    let (answer, change) = sibling_answer(Some(OLD), true);
+    assert_eq!(answer["coverage"], "indexed_scope", "{answer}");
+    assert_eq!(
+        change["compatibility"]["may_break"][0]["target"], "tool",
+        "{change}"
+    );
+
+    // The older release isn't loaded, or nobody knows which commit it is.
+    let (answer, _) = sibling_answer(Some(OLD), false);
+    assert_eq!(answer["coverage"], "partial", "{answer}");
+    assert_eq!(answer["gaps"][0]["code"], "PIN_MISMATCH", "{answer}");
+    let (answer, _) = sibling_answer(Some("range:v0.9"), false);
+    assert_eq!(answer["coverage"], "partial", "{answer}");
+    assert_eq!(answer["gaps"][0]["code"], "UNPINNED_RANGE", "{answer}");
+}
+
+#[test]
+fn an_unread_go_file_says_nothing_about_a_typescript_name() {
+    let dir = TempDir::new().unwrap();
+    let go = module(dir.path(), "go", Some("libs/sub"), "ex.org/sub", SUB);
+    let windows = "//go:build windows\n\npackage p\n\nfunc w(b Box) { b.Calc() }\n";
+    write_file(&dir.path().join("src"), "libs/sub/p/w.go", windows);
+
+    let name = "scip-typescript npm web 1.0.0 src/`box.ts`/Box#Calc().";
+    let doc = enc_doc("src/box.ts", "typescript", &[enc_occ(&[2, 2, 6], name, 1)]);
+    let scip = enc_index("scip-typescript", "1", &[doc]);
+    fs::write(dir.path().join("web.scip"), &scip).unwrap();
+    let text = "export class Box {\n\n  Calc() {}\n}\n";
+    write_file(&dir.path().join("src"), "web/src/box.ts", text);
+    let web = json!({
+        "repo": "t/repo", "target": "web", "commit": COMMIT, "indexer": "scip-typescript",
+        "status": "indexed", "verified": true, "scip": "web.scip", "root": "web",
+        "sha256": sha256_hex(&scip), "sources": "src",
+    });
+    let (store, report) = publish(dir.path(), &[go, web]);
+    assert_eq!(report["unindexed"], json!([]), "{report}");
+
+    let request = RefsRequest {
+        view: "v",
+        repo: "t/repo",
+        file: "web/src/box.ts",
+        line: 3,
+        column: 3,
+        encoding: None,
+        limit: 50,
+        cursor: None,
+    };
+    let answer = run_refs(&store, &request, &AuthorizedScope::unrestricted_local()).unwrap();
+    assert_eq!(answer["symbols"][0]["definition"]["file"], "web/src/box.ts");
+    assert_eq!(answer["coverage"], "indexed_scope", "{answer}");
+}
