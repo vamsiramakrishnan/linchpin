@@ -5,7 +5,7 @@ use crate::auth::{
     sign_cursor, sign_refs_cursor, verify_cursor, verify_refs_cursor, AuthorizedScope, GrantPolicy,
     MetricsRegistry, Principal, WeightedFairQueue,
 };
-use crate::engine::{diff, filter_view_for_scope, query, QueryRequest};
+use crate::engine::{diff, query, scoped_view, QueryRequest};
 use crate::model::{digest, LinchpinError, Operation};
 use crate::search::{run_refs, run_search, run_zoekt_search, RefsRequest};
 use crate::store::Store;
@@ -283,12 +283,8 @@ async fn get_view(
     Extension(caller): Extension<CallerContext>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    match state.store.view(&name) {
-        Ok(data) => (
-            StatusCode::OK,
-            Json(filter_view_for_scope(data, &caller.scope)),
-        )
-            .into_response(),
+    match scoped_view(state.store.as_ref(), &name, &caller.scope) {
+        Ok(data) => (StatusCode::OK, Json(data)).into_response(),
         Err(err) => error_response(err),
     }
 }

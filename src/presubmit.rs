@@ -4,6 +4,7 @@ use crate::auth::AuthorizedScope;
 use crate::checks::{load_plan_bytes, run_selected_in, runs_dir, CheckSpec};
 use crate::engine::diff;
 use crate::model::{sha256_hex, LinchpinError, Result};
+use crate::repos::canonical_name;
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -118,10 +119,16 @@ pub fn select(
         }
     }
     for repo in repos_seen {
-        if let Some(mapped) = policy.repos.get(&repo) {
-            include(mapped, &repo);
-        } else {
+        let mut mapped = policy
+            .repos
+            .iter()
+            .filter(|(name, _)| canonical_name(name) == canonical_name(&repo))
+            .peekable();
+        if mapped.peek().is_none() {
             fallback_reasons.push(format!("unmapped:{repo}"));
+        }
+        for (_, checks) in mapped {
+            include(checks, &repo);
         }
     }
     if diff_result.get("coverage").and_then(Value::as_str) != Some("indexed_scope") {

@@ -236,15 +236,15 @@ fn pr5_go_skipped_files_exclude_nested_gomod_and_enforce_clearance() {
         .map(|g| g["target"].as_str().unwrap().to_string())
         .collect();
     assert!(
-        gap_targets.contains("file:example/app/chunks/head_windows.go"),
+        gap_targets.contains("file:example/app//chunks/head_windows.go"),
         "missing head_windows.go gap: {max_res}"
     );
     assert!(
-        gap_targets.contains("file:example/app/gen/gen.go"),
+        gap_targets.contains("file:example/app//gen/gen.go"),
         "missing gen.go gap (imports chunks + go:generate): {max_res}"
     );
     assert!(
-        !gap_targets.contains("file:example/app/other/unrelated_windows.go"),
+        !gap_targets.contains("file:example/app//other/unrelated_windows.go"),
         "unrelated_windows.go should be cleared: {max_res}"
     );
 

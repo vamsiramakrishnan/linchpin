@@ -30,7 +30,7 @@ fuzz_target!(|data: &[u8]| {
             for node in [&e.src, &e.dst] {
                 if node.starts_with("file:") {
                     assert!(
-                        node.starts_with("file:demo/fuzz/"),
+                        node.starts_with("file:demo/fuzz//"),
                         "file node escaped repo prefix: {node:?}"
                     );
                     assert!(

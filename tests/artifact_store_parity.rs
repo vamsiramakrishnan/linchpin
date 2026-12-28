@@ -171,13 +171,13 @@ fn artifact_store_answers_every_query_like_sqlite() {
     batches.sort();
     assert_eq!(batches.len(), 3);
 
-    let files: Vec<String> = [
-        "file:example/lib/lib.go",
-        "file:example/app/app.go",
-        "file:example/tool/tool.go",
+    let repos = sql.repos().unwrap();
+    let files = [
+        "file:example/lib//lib.go",
+        "file:example/app//app.go",
+        "file:example/tool//tool.go",
     ]
-    .map(String::from)
-    .to_vec();
+    .map(|name| repos.node(name));
     let metas: Vec<SymbolMeta> = sql
         .symbol_meta_by_files(&batches, &files)
         .unwrap()
@@ -240,6 +240,7 @@ fn artifact_store_answers_every_query_like_sqlite() {
         ("example/lib", LIB_COMMIT, Some("lib")),
         ("example/lib", APP_COMMIT, None),
     ] {
+        let repo = &repos.key(repo);
         let expected = sql.find_indexed_targets_for_commit(repo, commit).unwrap();
         let names: Vec<&str> = expected
             .iter()

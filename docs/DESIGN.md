@@ -396,24 +396,23 @@ Decoding a whole file takes longer than the 50 ms limit PR 12 sets for `refs`, s
 *(Postgres uses `TIMESTAMPTZ`, `BIGSERIAL`, `BYTEA`/`TEXT`; SQLite uses ISO-8601 RFC 3339 `TEXT` and `INTEGER PRIMARY KEY AUTOINCREMENT`.)*
 
 ```sql
--- Canonical repos (opaque immutable repo_key derived from (host, host_repo_id) or generated ID) & path aliases
+-- Repos, under an opaque key that never changes, and every name each one has had
 CREATE TABLE repos (
-  repo_key     TEXT PRIMARY KEY,
+  repo_key     TEXT PRIMARY KEY,   -- rk_ + 32 hex digits
   host         TEXT NOT NULL,
-  host_repo_id TEXT NOT NULL,
-  current_path TEXT NOT NULL,
-  archived     BOOLEAN NOT NULL DEFAULT FALSE,
+  host_repo_id TEXT,               -- NULL when the manifest gives none
+  path         TEXT NOT NULL,      -- the current path
   UNIQUE (host, host_repo_id)
 );
 
 CREATE TABLE repo_aliases (
-  host       TEXT NOT NULL,
-  path       TEXT NOT NULL,
-  repo_key   TEXT NOT NULL REFERENCES repos(repo_key),
-  active     BOOLEAN NOT NULL DEFAULT TRUE,
-  retired_at TEXT,
-  PRIMARY KEY (host, path)
+  host     TEXT NOT NULL,
+  path     TEXT NOT NULL,
+  repo_key TEXT NOT NULL REFERENCES repos(repo_key),
+  active   BOOLEAN NOT NULL,       -- false once another repo takes the name
+  PRIMARY KEY (host, path, repo_key)
 );
+CREATE UNIQUE INDEX one_holder ON repo_aliases (host, path) WHERE active;
 
 -- Content-addressed blobs & two-phase GC state machine
 CREATE TABLE fact_blobs (
@@ -540,22 +539,27 @@ Across Postgres and S3/GCS (no 2PC):
 
 ### Repo identity (`PR 10`)
 
-Per **C-1**, `repo_key` is an **opaque immutable ID** (e.g., `rk_<hex>` derived deterministically from `(host, host_repo_id)`, or a generated opaque ID for repos without a host ID). External interfaces accept and print `host/path` at arbitrary depth (e.g., `gitlab.com/group/sub/api`), resolving `host/path` → `repo_key` via `repo_aliases` on ingress. Fact files store paths relative to the repo, so a rename rewrites nothing.
-
-Internal file IDs use `//` between `repo_key` and path (eliminating `host:port` `:` collisions and prefix collisions):
+Implemented in `src/repos.rs`. A repo is stored under an opaque `repo_key` (**C-1**) and is read and printed as `host/path`, at any depth. Names become keys when a request arrives, and keys become names just before the answer leaves. Fact files store paths relative to the repo, so a rename rewrites nothing.
 
 ```text
 repo:rk_9f8a...
 file:rk_9f8a...//src/quote.ts
 ```
 
-Today `node_allowed` (`src/engine.rs:174-180`) prefix-matches `file:<repo>/`, which would let a grant on `acme/api` match `acme/api/secret`. All producers/validators/schemas/tests must move to `//`:
-- `NodeId::File` (`src/model.rs:88,104`), `file_id` (`src/model.rs:315-317`), `validate_edge_signature` (`src/model.rs:345-378`): split strictly on a **single `//`** (rejecting `0` or `>1` occurrences, both raw and after `decode_fixed` for `%2F%2F`), then validate both sides with `relative()` (rejecting empty segments, `.`, `..`, leading `/`, `\`, and `\0`).
-- `detail_tokens_allowed` (`src/engine.rs:209-217`), `find_file_owner` (`src/primitives.rs:73`), `src/store.rs:840`, `schema/node.schema.json:19`, `schema/edge.schema.json:71,90,105`, and 48 `file:demo/` test assertions.
-- Path renames keep `repo_key` and add a `repo_aliases` row; `AuthorizedScope` (`src/auth.rs:49-54`) authorizes by canonical `repo_key` (resolving aliases at ingress), and `gap_allowed`/`detail_tokens_allowed` scrub **every current and historical alias** of every denied repo.
-- Path takeovers (different `(host, host_repo_id)` claiming an old path) mint a distinct `repo_key` and retire the old alias without reusing history.
+- **Key:** a hash of `(host, host_repo_id)`, or of `(host, path)` when the manifest gives no ID. Without an ID, a renamed repo is a new repo.
+- **File IDs** split at exactly one `//`, checked as written and again once every escape is decoded, and both sides must be valid relative paths. A grant on `acme/api` therefore never matches `acme/api/secret`.
+- **Reading a name:** if the first segment is `local` or contains `.` or `:`, it is a host. Otherwise the repo is local, so `demo/shop` means `local/demo/shop`. This rule never looks at what is stored, so a name cannot change meaning when another repo is ingested.
+- **Printing a name:** the shortest form that reads back as the same repo: `demo/shop`, `github.com/acme/api`, `local/example.org/pricing`.
+- **Rename:** the key stays, and both names work until another repo takes the old one.
+- **Takeover:** a repo with a different key that arrives under a used name gets the name. The old alias stays with `active = false`, so it can still be scrubbed. If the old repo has no other name, it is printed as its key.
+- **Grants** (`AuthorizedScope::resolve`) cover the repo that has the granted name now. A grant can also name a `repo_key`. When names are taken over, the most recently ingested manifest decides, so do not ingest old manifests again after a takeover.
+- **Scrubbing:** a gap is hidden if it mentions a denied repo by key or by any name it has had, with or without the host. A longer name that belongs to an allowed repo does not count as a mention.
+- **Pins** are stored by key when the repo is known at ingest. Otherwise they keep the full name and are resolved on each read.
+- **Older databases** are refused (`PRAGMA user_version`), because their IDs would silently miss facts. There is no migration: linchpin has no users yet, so ingest the manifests again.
 
 #### Manifest v2 schema (v1 keeps working with `host = "local"`)
+
+PR 10 reads `version`, `host`, `host_repo_id` and pins that start with a host. The other new fields below come with later PRs.
 
 Note: `host_repo_id` **must be a JSON string** (not integer) because `serde_jcs` (RFC 8785) rounds integers outside `±(2^53 - 1)` ([docs/contracts-b1-b8.md](contracts-b1-b8.md)). Existing v1 Go fixtures (`examples/go/manifest.json`, `"repo": "example.org/pricing"`) map to `local/example.org/pricing`.
 
@@ -800,7 +804,7 @@ Later releases: **R2** (7-crate split, scheduler, workers, recipes, agent build 
 
 ### Resolved EGM decisions (`C-1`–`C-12`)
 
-- [x] **C-1 (`F5`):** Opaque immutable `repo_key` derived from `(host, host_repo_id)` (or generated ID when host ID absent); accept/print `host/path` resolved on ingress; fact files store repo-relative paths; internal `file:<repo_key>//<rel_path>`.
+- [x] **C-1 (`F5`):** Opaque immutable `repo_key` derived from `(host, host_repo_id)` (or from `(host, path)` when the host ID is absent); accept/print `host/path` resolved on ingress; fact files store repo-relative paths; internal `file:<repo_key>//<rel_path>`.
 - [x] **C-2 (`F3`):** Keep `indexed_scope`/`partial`; add `scope_restricted: true` for limited callers regardless of query results; strict exits `0` with flag set; release approval rejects `scope_restricted: true`; `UNVERIFIED_BINDING` for unauthorized pins only when reached, never naming the library.
 - [x] **C-3 (`F11`):** Keep raw versioned symbols in storage and output; add versionless join key `(scheme, manager, package_name, descriptor)`; disambiguate multi-version consumers by version string, else emit `AMBIGUOUS_VERSION`.
 - [x] **C-4 (`F14`):** `workspace:*`, local same-repo `replace`, and branch-following deps → `immediate_impact` at PR commit; external `replace` pins target; version range w/o lockfile → gap, exit `3`; failed consumer check → exit `1`; unrunnable check → exit `3`.

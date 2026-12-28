@@ -303,8 +303,8 @@ fn pr6_examples_body_only_change_is_behavioral_not_build_impact() {
 #[test]
 fn pr6_interface_member_addition_and_ts_sibling_member_hit_build_impact() {
     let store = SQLiteStore::open_memory().unwrap();
-    let f_api = "file:example/api/api.ts";
-    let f_web = "file:example/web/web.ts";
+    let f_api = "file:example/api//api.ts";
+    let f_web = "file:example/web//web.ts";
     let iface = "scip:scip-typescript npm @example/api 1.0.0 `api.ts`/Options#";
     let iface_jk = "scip-join:scip-typescript npm @example/api `api.ts`/Options#";
     let m_a = "scip:scip-typescript npm @example/api 1.0.0 `api.ts`/Options#a.";
@@ -469,8 +469,8 @@ fn pr6_interface_member_addition_and_ts_sibling_member_hit_build_impact() {
 #[test]
 fn pr6_c7_truncated_sig_and_access_modifier_narrowing_promote_to_build_impact() {
     let store = SQLiteStore::open_memory().unwrap();
-    let f_api = "file:example/api/api.ts";
-    let f_web = "file:example/web/web.ts";
+    let f_api = "file:example/api//api.ts";
+    let f_web = "file:example/web//web.ts";
     let trunc_fn = "scip:scip-typescript npm @example/api 1.0.0 `api.ts`/infer().";
     let trunc_jk = "scip-join:scip-typescript npm @example/api `api.ts`/infer().";
     let mod_fn = "scip:scip-typescript npm @example/api 1.0.0 `api.ts`/Cls#foo().";

@@ -15,6 +15,7 @@ pub mod presubmit;
 pub mod primitives;
 pub mod ratchet;
 pub mod release;
+pub mod repos;
 pub mod runtime;
 pub mod scip;
 pub mod search;

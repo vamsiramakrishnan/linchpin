@@ -2,10 +2,8 @@
 //! cryptographic rollout digest continuity gate (B8).
 
 use crate::auth::AuthorizedScope;
-use crate::engine::filter_view_for_scope;
-use crate::model::{
-    canonical, digest, env_get, repo_id, sha256_hex, ConfinedDir, LinchpinError, Result,
-};
+use crate::engine::{require_repo, scoped_rows};
+use crate::model::{canonical, digest, env_get, sha256_hex, ConfinedDir, LinchpinError, Result};
 use crate::presubmit::{run_presubmit, run_presubmit_from_bytes, PresubmitRequest};
 use crate::store::Store;
 use hmac::{Hmac, Mac};
@@ -339,38 +337,23 @@ fn compute_candidate_digest_scoped(
     plan_sha256: &str,
     scope: &AuthorizedScope,
 ) -> Result<(String, Option<String>)> {
-    if !scope.allows_repo(repo) {
-        return Err(LinchpinError::Forbidden(format!(
-            "repository {repo:?} outside caller authorization scope"
-        )));
-    }
-    let rid = repo_id(repo)?;
-    let manifest = filter_view_for_scope(store.view(head_view)?, scope);
-    let mut targets = Vec::new();
-    let mut head_commit = None;
-    for t in manifest
-        .get("targets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if t.get("repo").and_then(Value::as_str) == Some(repo)
-            || repo_id(t.get("repo").and_then(Value::as_str).unwrap_or(""))
-                .ok()
-                .as_deref()
-                == Some(rid.as_str())
-        {
-            if head_commit.is_none() {
-                head_commit = t.get("commit").and_then(Value::as_str).map(String::from);
-            }
-            targets.push(json!({
+    // Keys, not names, so that a receipt still replays after a repo is renamed.
+    let (repo, rows) = scoped_rows(store, head_view, repo, scope)?;
+    let head_commit = rows
+        .first()
+        .and_then(|t| t["commit"].as_str())
+        .map(String::from);
+    let targets: Vec<Value> = rows
+        .iter()
+        .map(|t| {
+            json!({
                 "target": t["target"],
                 "batch": t["batch"],
                 "files": t["files"],
                 "status": t["status"],
-            }));
-        }
-    }
+            })
+        })
+        .collect();
     let d = format!(
         "sha256:{}",
         digest(&json!([
@@ -430,12 +413,7 @@ pub fn verify_pr(
     scope: &AuthorizedScope,
 ) -> Result<Value> {
     let key = require_key(opts.secret, opts.allow_unsigned)?;
-    if !scope.allows_repo(opts.repo) {
-        return Err(LinchpinError::Forbidden(format!(
-            "repository {:?} outside caller authorization scope",
-            opts.repo
-        )));
-    }
+    require_repo(&store.repos()?, opts.repo, scope)?;
     let pre = run_presubmit(
         store,
         &PresubmitRequest {
@@ -611,12 +589,7 @@ pub fn replay(
             "receipt_id inside envelope does not match requested receipt",
         ));
     }
-    if !scope.allows_repo(&recorded.repo) {
-        return Err(LinchpinError::Forbidden(format!(
-            "repository {:?} outside caller authorization scope",
-            recorded.repo
-        )));
-    }
+    require_repo(&store.repos()?, &recorded.repo, scope)?;
     let (rec_run, rec_cov, rec_fb) = validate_axes_consistency(&recorded)?;
     let cwd = std::env::current_dir()?;
     let root_dir = ConfinedDir::open(opts.workspace_root.unwrap_or(&cwd))?;

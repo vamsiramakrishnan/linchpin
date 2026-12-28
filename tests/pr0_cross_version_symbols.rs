@@ -62,8 +62,8 @@ fn publish_view(
     shop_refs: &[&str],
     shop_pin: &str,
 ) {
-    let p_file = "file:example.org/pricing/price.go";
-    let s_file = "file:example.org/shop/checkout.go";
+    let p_file = "file:example.org/pricing//price.go";
+    let s_file = "file:example.org/shop//checkout.go";
     let p_batch = Batch {
         edges: vec![
             def_edge(pricing_sym, p_file),
@@ -192,7 +192,7 @@ fn pr0_cross_version_refs_diff_rdeps_capsule_preserve_raw_symbols() {
     assert_eq!(edges[0]["proof"]["symbol"], SYM_V1);
 
     // 3. diff finds shop when price.go changes
-    let p_file = "file:example.org/pricing/price.go";
+    let p_file = "file:example.org/pricing//price.go";
     let head_manifest = json!({
         "version": 1,
         "view": "v2",
@@ -212,7 +212,7 @@ fn pr0_cross_version_refs_diff_rdeps_capsule_preserve_raw_symbols() {
                 "commit": S1,
                 "status": "indexed",
                 "batch": "v1-s",
-                "files": { "file:example.org/shop/checkout.go": "b".repeat(64) },
+                "files": { "file:example.org/shop//checkout.go": "b".repeat(64) },
                 "pins": { "example.org/pricing": C1 },
                 "gaps": [],
             }

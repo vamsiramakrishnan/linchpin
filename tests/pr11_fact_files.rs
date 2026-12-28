@@ -29,6 +29,9 @@ impl Store for Capture {
     fn view(&self, name: &str) -> Result<Value> {
         self.inner.view(name)
     }
+    fn repos(&self) -> Result<linchpin::repos::RepoDirectory> {
+        self.inner.repos()
+    }
     fn list_views(&self) -> Result<Vec<String>> {
         self.inner.list_views()
     }
@@ -203,48 +206,48 @@ fn mixed_batch() -> (Value, Batch) {
         Edge::new(
             &class,
             "defined_in",
-            "file:o/r/a.ts",
+            "file:o/r//a.ts",
             occ("a.ts", 1, 1, "TypeScript"),
         ),
         Edge::new(
             &method,
             "defined_in",
-            "file:o/r/a.ts",
+            "file:o/r//a.ts",
             occ("a.ts", 2, 1, "TypeScript"),
         ),
         Edge::new(
-            "file:o/r/b.ts",
+            "file:o/r//b.ts",
             "references",
             &class,
             occ("b.ts", 3, 8, "TypeScript"),
         ),
         // Another version of the same symbol: `lookup` must return both.
         Edge::new(
-            "file:o/r/b.ts",
+            "file:o/r//b.ts",
             "references",
             sym("2.0", "`a.ts`/C#"),
             occ("b.ts", 4, 0, "TypeScript"),
         ),
         // A forward definition counts as a reference.
         Edge::new(
-            "file:o/r/b.ts",
+            "file:o/r//b.ts",
             "references",
             &class,
             occ("b.ts", 5, 0x41, "TypeScript"),
         ),
         Edge::new(
-            "file:o/r/b.ts",
+            "file:o/r//b.ts",
             "references",
             &class,
             occ("b.ts", 6, 0, "Vue"),
         ),
-        Edge::new("file:o/r/b.ts", "references", &class, odd_version),
-        Edge::new("file:o/r/b.ts", "references", &class, extra_field),
-        Edge::new("file:o/r/b.ts", "references", &class, odd_indexer),
-        Edge::new("file:o/r/b.ts", "references", &class, short_range),
+        Edge::new("file:o/r//b.ts", "references", &class, odd_version),
+        Edge::new("file:o/r//b.ts", "references", &class, extra_field),
+        Edge::new("file:o/r//b.ts", "references", &class, odd_indexer),
+        Edge::new("file:o/r//b.ts", "references", &class, short_range),
         // Proof and edge disagree about the file.
         Edge::new(
-            "file:o/r/a.ts",
+            "file:o/r//a.ts",
             "references",
             &class,
             occ("b.ts", 9, 0, "TypeScript"),
@@ -277,25 +280,25 @@ fn mixed_batch() -> (Value, Batch) {
         Edge::new(
             "repo:o/r",
             "includes",
-            "file:o/r/a.ts",
+            "file:o/r//a.ts",
             json!({"path": "b.ts"}),
         ),
         Edge::new(
             "repo:o/other",
             "includes",
-            "file:o/r/a.ts",
+            "file:o/r//a.ts",
             json!({"path": "a.ts"}),
         ),
         Edge::new(
             "repo:o/r",
             "includes",
-            "file:o/r/a.ts",
+            "file:o/r//a.ts",
             json!({"path": "a.ts"}),
         ),
         Edge::new(
             "repo:o/r",
             "includes",
-            "file:o/r/b.ts",
+            "file:o/r//b.ts",
             json!({"path": "b.ts"}),
         ),
         Edge::new(
@@ -318,12 +321,12 @@ fn mixed_batch() -> (Value, Batch) {
     };
     let batch = Batch {
         edges,
-        symbol_meta: vec![meta(&class, "", "file:o/r/a.ts"), meta(&method, "run", "")],
+        symbol_meta: vec![meta(&class, "", "file:o/r//a.ts"), meta(&method, "run", "")],
         ..Default::default()
     };
     let row = json!({
         "repo": "o/r", "target": "ts", "commit": "a".repeat(40), "artifact": "b".repeat(64),
-        "files": {"file:o/r/a.ts": "c".repeat(64), "file:o/r/b.ts": "d".repeat(64)},
+        "files": {"file:o/r//a.ts": "c".repeat(64), "file:o/r//b.ts": "d".repeat(64)},
     });
     (row, batch)
 }
@@ -437,10 +440,10 @@ fn building_refuses_facts_it_would_have_to_drop() {
     twice.symbol_meta.push(batch.symbol_meta[0].clone());
     assert!(refuses(&twice));
     let mut elsewhere = batch.clone();
-    elsewhere.symbol_meta[0].def_file = "file:o/r/missing.ts".into();
+    elsewhere.symbol_meta[0].def_file = "file:o/r//missing.ts".into();
     assert!(refuses(&elsewhere));
     let mut foreign = row.clone();
-    foreign["files"] = json!({"file:o/other/a.ts": "c".repeat(64)});
+    foreign["files"] = json!({"file:o/other//a.ts": "c".repeat(64)});
     assert!(FactSource::from_row(&foreign, &batch).is_err());
 }
 

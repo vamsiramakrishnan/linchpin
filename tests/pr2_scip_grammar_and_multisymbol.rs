@@ -106,7 +106,7 @@ fn pr2_scip_accepts_backtick_escaped_multiline_and_rejects_malformed() {
 #[test]
 fn pr2_multi_symbol_cursor_uses_c5_shape_for_refs_and_capsule() {
     let store = SQLiteStore::open_memory().unwrap();
-    let f = "file:demo/a/db.go";
+    let f = "file:demo/a//db.go";
     let sym_field = "scip:scip-go gomod demo/a v1.0.0 `demo/a`/DB#metrics.";
     let sym_type = "scip:scip-go gomod demo/a v1.0.0 `demo/a`/Metrics#";
     let batch = Batch {
@@ -267,8 +267,8 @@ fn pr2_multi_symbol_cursor_uses_c5_shape_for_refs_and_capsule() {
 #[test]
 fn pr2_b5_scrubs_multiline_symbol_gap_referencing_denied_node() {
     let store = SQLiteStore::open_memory().unwrap();
-    let f_pub = "file:demo/public/a.ts";
-    let f_priv = "file:demo/secret/s.ts";
+    let f_pub = "file:demo/public//a.ts";
+    let f_priv = "file:demo/secret//s.ts";
     let leaky_multiline =
         "scip-typescript npm pkg 1.0.0 src/`a.ts`/fn().(`{\n    repo:demo/secret\n}`)";
     let manifest = json!({

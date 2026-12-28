@@ -70,7 +70,7 @@ Done means every symbol in both repos returns the same rows before and after, th
 
 AGENTS.md forbids unsafe code, so fact-file readers must never memory-map a file.
 
-PR 10 changes stored IDs. Show me the migration, and wait for my answer on that one.
+PR 10 changes stored IDs. There is no migration, because linchpin has no users yet: older databases are refused and ingested again (decided 2026-12-27).
 
 Move every caller and delete the old store in the same wave. Don't leave two.
 ```

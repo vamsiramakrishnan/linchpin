@@ -5,6 +5,7 @@ use crate::model::{
     validate_edge_signature, validate_sha, Batch, Edge, Gap, LinchpinError, Result,
     SkippedFileRecord,
 };
+use crate::repos::{identify, IdentifiedManifest};
 use crate::runtime::read_runtime;
 use crate::scip::read_scip_bytes_with_docs;
 use crate::store::Store;
@@ -99,20 +100,12 @@ fn unindexed_target(
     Ok((row, batch))
 }
 
+/// Build one target. [`crate::repos::identify`] has already replaced repo names with keys.
 pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(Value, Batch)> {
     let repo = raw
         .get("repo")
         .and_then(Value::as_str)
         .ok_or_else(|| LinchpinError::Usage("target missing repo".to_string()))?;
-    if repo.starts_with('@') {
-        return Err(LinchpinError::Usage("reserved evidence source".to_string()));
-    }
-    repo_id(repo)?;
-    if repo.split('/').count() != 2 {
-        return Err(LinchpinError::Usage(
-            "use a unique namespace/repository identifier".to_string(),
-        ));
-    }
     let target = raw
         .get("target")
         .and_then(Value::as_str)
@@ -720,11 +713,11 @@ pub fn ingest(store: &dyn Store, manifest_path: &Path, base: Option<&str>) -> Re
         None => Vec::new(),
     };
     let root = parent_or_dot(manifest_path);
-    let items = doc
-        .get("targets")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let IdentifiedManifest {
+        targets: items,
+        records,
+        directory,
+    } = identify(&doc, store.repos()?)?;
     let mut updates: BTreeSet<String> = items
         .iter()
         .filter_map(|r| r.get("repo").and_then(Value::as_str).map(String::from))
@@ -805,7 +798,7 @@ pub fn ingest(store: &dyn Store, manifest_path: &Path, base: Option<&str>) -> Re
         }
     }
     validate_targets(&mut targets)?;
-    let manifest = json!({"version": 1, "view": name, "targets": targets});
+    let manifest = json!({"version": 2, "view": name, "repos": records, "targets": targets});
     store.publish(name, &manifest, &new_batches)?;
     let updated_count = targets
         .iter()
@@ -826,7 +819,7 @@ pub fn ingest(store: &dyn Store, manifest_path: &Path, base: Option<&str>) -> Re
         .iter()
         .flat_map(|r| r["gaps"].as_array().cloned().unwrap_or_default())
         .collect();
-    Ok(json!({
+    Ok(directory.render(json!({
         "view": name,
         "targets": targets.len(),
         "updated": updates.into_iter().collect::<Vec<_>>(),
@@ -834,5 +827,5 @@ pub fn ingest(store: &dyn Store, manifest_path: &Path, base: Option<&str>) -> Re
         "new_to_base": new_batches.len(),
         "unindexed": unindexed,
         "gaps": gaps,
-    }))
+    })))
 }

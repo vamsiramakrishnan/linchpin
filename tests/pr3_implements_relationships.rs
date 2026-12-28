@@ -11,8 +11,8 @@ use tempfile::TempDir;
 
 const C1: &str = "6499ea8da0bfb4d16deceb49a3bbe5ad9c1b41bd";
 const C2: &str = "7599ea8da0bfb4d16deceb49a3bbe5ad9c1b41bc";
-const F_API: &str = "file:example/api/api.go";
-const F_IMPL1: &str = "file:example/impl1/db.go";
+const F_API: &str = "file:example/api//api.go";
+const F_IMPL1: &str = "file:example/impl1//db.go";
 
 fn write_varint(buf: &mut Vec<u8>, mut val: u64) {
     loop {
@@ -179,9 +179,9 @@ fn publish_impl_graph(store: &SQLiteStore) {
     let impl2_m =
         "scip:scip-go gomod example.org/secret v1.0.0 `example.org/secret`/Fake#Delete().";
 
-    let f_api = "file:example/api/api.go";
-    let f_impl1 = "file:example/impl1/db.go";
-    let f_secret = "file:example/secret/fake.go";
+    let f_api = "file:example/api//api.go";
+    let f_impl1 = "file:example/impl1//db.go";
+    let f_secret = "file:example/secret//fake.go";
 
     let b_api = Batch {
         edges: vec![

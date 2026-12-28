@@ -46,7 +46,7 @@ fn publish_view_with_shop_pin(store: &SQLiteStore, view_name: &str, shop_pin: Va
     let mut head = store.view("head").unwrap();
     head["view"] = json!(view_name);
     for t in head["targets"].as_array_mut().unwrap() {
-        if t["repo"] == "demo/shop" {
+        if t["repo"] == json!(store.repos().unwrap().key("demo/shop")) {
             t["pins"] = json!({"demo/pricing": shop_pin});
         }
     }
@@ -289,7 +289,7 @@ fn pr7_unrelated_stale_pin_does_not_taint_unreached_queries() {
         "commit": OTHER_LIB_SHA,
         "status": "indexed",
         "batch": "b_other_lib",
-        "files": {"file:demo/other_lib/lib.ts": "a".repeat(64)},
+        "files": {"file:demo/other_lib//lib.ts": "a".repeat(64)},
         "gaps": [],
     }));
     v["targets"].as_array_mut().unwrap().push(json!({
@@ -299,14 +299,14 @@ fn pr7_unrelated_stale_pin_does_not_taint_unreached_queries() {
         "status": "indexed",
         "batch": "b_other_con",
         "pins": {"demo/other_lib": MISSING_SHA},
-        "files": {"file:demo/other_consumer/app.ts": "b".repeat(64)},
+        "files": {"file:demo/other_consumer//app.ts": "b".repeat(64)},
         "gaps": [],
     }));
     let b_other_lib = Batch {
         edges: vec![Edge::new(
             "scip:scip-typescript npm @demo/other 1.0.0 `lib.ts`/helper().",
             "defined_in",
-            "file:demo/other_lib/lib.ts",
+            "file:demo/other_lib//lib.ts",
             json!({"path": "lib.ts", "range": [0, 0, 0, 6], "position_encoding": 2}),
         )],
         ..Default::default()
@@ -466,7 +466,7 @@ fn pr7_c4_pin_specs_classify_immediate_replace_and_unpinned_range() {
         "gaps": [],
     }));
     for t in alt_view["targets"].as_array_mut().unwrap() {
-        if t["repo"] == "demo/shop" {
+        if t["repo"] == json!(store.repos().unwrap().key("demo/shop")) {
             t["pins"] = json!({"demo/pricing": format!("replace:demo/alt@{ALT_LIB_SHA}")});
         }
     }
@@ -512,7 +512,7 @@ fn pr7_c4_pin_specs_classify_immediate_replace_and_unpinned_range() {
     let mut alt_bad = alt_view.clone();
     alt_bad["view"] = json!("v_alt_bad");
     for t in alt_bad["targets"].as_array_mut().unwrap() {
-        if t["repo"] == "demo/shop" {
+        if t["repo"] == json!(store.repos().unwrap().key("demo/shop")) {
             t["pins"] = json!({"demo/pricing": format!("replace:demo/alt@{MISSING_SHA}")});
         }
     }
@@ -694,4 +694,76 @@ fn pr7_c2_scope_restricted_flag_and_b8_rejection() {
         res.is_err(),
         "verify_promotion must reject scope_restricted receipt"
     );
+}
+
+#[test]
+fn a_symbol_the_pinned_commit_does_not_define_is_a_gap() {
+    let store = SQLiteStore::open_memory().unwrap();
+    let scope = AuthorizedScope::unrestricted_local();
+    let helper = "scip:scip-typescript npm @demo/lib 1.0.0 `lib.ts`/helper().";
+    let old = "scip:scip-typescript npm @demo/lib 1.0.0 `lib.ts`/old().";
+    let (lib, app) = ("file:demo/lib//lib.ts", "file:demo/app//app.ts");
+    let at = |path: &str, line: u32| json!({"path": path, "range": [line, 0, line, 6], "position_encoding": 2});
+    let define = |symbols: &[&str]| Batch {
+        edges: symbols
+            .iter()
+            .zip(0..)
+            .map(|(s, line)| Edge::new(*s, "defined_in", lib, at("lib.ts", line)))
+            .collect(),
+        ..Default::default()
+    };
+    let target = |repo: &str, commit: &str, batch: &str, file: &str, pins: Value| {
+        json!({
+            "repo": repo, "target": "ts", "commit": commit, "status": "indexed", "verified": true,
+            "batch": batch, "files": {file: "a".repeat(64)}, "gaps": [], "pins": pins,
+        })
+    };
+    let publish = |view: &str, targets: Vec<Value>, batches: Vec<(&str, Batch)>| {
+        let batches = batches.into_iter().map(|(id, b)| (id.to_string(), b));
+        let doc = json!({"version": 1, "view": view, "targets": targets});
+        store.publish(view, &doc, &batches.collect()).unwrap();
+    };
+    publish(
+        "before",
+        vec![target("demo/lib", OTHER_LIB_SHA, "lib1", lib, json!({}))],
+        vec![("lib1", define(&[old]))],
+    );
+    let uses = Batch {
+        edges: vec![
+            Edge::new(app, "references", old, at("app.ts", 0)),
+            Edge::new(app, "references", helper, at("app.ts", 1)),
+        ],
+        ..Default::default()
+    };
+    publish(
+        "after",
+        vec![
+            target("demo/lib", ALT_LIB_SHA, "lib2", lib, json!({})),
+            target(
+                "demo/app",
+                OTHER_CON_SHA,
+                "app",
+                app,
+                json!({"demo/lib": OTHER_LIB_SHA}),
+            ),
+        ],
+        vec![("lib2", define(&[old, helper])), ("app", uses)],
+    );
+    let users_of = |node: &str| {
+        let request = QueryRequest {
+            view: "after",
+            op: Operation::Reverse,
+            node,
+            to: None,
+            depth: 6,
+            limit: 500,
+            kinds: None,
+        };
+        query(&store, &request, &scope).unwrap()
+    };
+    assert_eq!(users_of(old)["coverage"], "indexed_scope");
+    let answer = users_of(helper);
+    assert_eq!(answer["coverage"], "partial", "{answer}");
+    let gaps = answer["gaps"].to_string();
+    assert!(gaps.contains("symbol absent at pinned commit"), "{answer}");
 }

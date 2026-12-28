@@ -204,6 +204,21 @@ pub fn resolve_refs(
     resolve_refs_paged(work, bids, repo, file, line, column, encoding, None, "", "")
 }
 
+/// Whether the range in `proof` holds the zero-based `(line, column)`. An unreadable number counts as
+/// -1: a bad start still matches, and a bad end never does.
+fn range_holds(proof: &Value, cursor: (i64, i64)) -> bool {
+    let Some(range) = proof.get("range").and_then(Value::as_array) else {
+        return false;
+    };
+    let numbers: Vec<i64> = range.iter().map(|v| v.as_i64().unwrap_or(-1)).collect();
+    match numbers[..] {
+        [line, column, end_line, end_column] => {
+            (line, column) <= cursor && cursor < (end_line, end_column)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_refs_paged(
     work: &mut Investigation<'_>,
@@ -286,15 +301,7 @@ pub fn resolve_refs_paged(
     let mut anchors = Vec::new();
     let mut symbols = BTreeSet::new();
     for (bid, edge) in facts {
-        let Some(r) = edge.proof.get("range").and_then(Value::as_array) else {
-            continue;
-        };
-        if r.len() != 4 {
-            continue;
-        }
-        let start = (r[0].as_i64().unwrap_or(-1), r[1].as_i64().unwrap_or(-1));
-        let end = (r[2].as_i64().unwrap_or(-1), r[3].as_i64().unwrap_or(-1));
-        if start <= cursor && cursor < end {
+        if range_holds(&edge.proof, cursor) {
             let sym = if edge.kind == "defined_in" {
                 edge.src.clone()
             } else {
@@ -319,7 +326,7 @@ pub fn resolve_refs_paged(
     }
     let allowed_symbols: Vec<String> = symbols
         .into_iter()
-        .filter(|sym| crate::engine::node_allowed(sym, work.scope, &work.denied_nodes))
+        .filter(|sym| crate::engine::node_allowed(sym, &work.scope, &work.denied_nodes))
         .collect();
     if allowed_symbols.is_empty() {
         work.gaps.insert(Gap::new(
@@ -346,50 +353,40 @@ pub fn resolve_refs_paged(
             "symbol": symbol,
             "definition": def_loc,
         }));
-        if crate::model::parse_scip_symbol(symbol).is_some_and(|p| p.scheme == "scip-typescript") {
-            if let Some(Some((def_bid, def_edge))) = work.definitions.get(symbol).cloned() {
-                let defs_raw = work.store.lookup(
-                    &work.scip_batches,
-                    std::slice::from_ref(symbol),
-                    false,
-                    Some(&["defined_in"]),
-                    64,
-                )?;
-                let same_file_defs: Vec<(String, Edge)> = defs_raw
-                    .into_iter()
-                    .filter(|(b, e)| {
-                        *b == def_bid
-                            && e.src == *symbol
-                            && e.dst == def_edge.dst
-                            && crate::engine::edge_allowed(e, work.scope, &work.denied_nodes)
-                    })
-                    .collect();
-                if same_file_defs.len() > 1 {
-                    for (b, e) in same_file_defs {
-                        if let Some(arr) = e.proof.get("range").and_then(Value::as_array) {
-                            if arr.len() == 4 {
-                                let start =
-                                    (arr[0].as_i64().unwrap_or(-1), arr[1].as_i64().unwrap_or(-1));
-                                let end =
-                                    (arr[2].as_i64().unwrap_or(-1), arr[3].as_i64().unwrap_or(-1));
-                                if start <= cursor && cursor < end {
-                                    continue;
-                                }
-                            }
-                        }
-                        let rkey = e
-                            .proof
-                            .get("range")
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
-                        if !seen_refs.insert((b.clone(), e.dst.clone(), symbol.clone(), rkey)) {
-                            continue;
-                        }
-                        let mut loc = location(work, &b, &e);
-                        loc["symbol"] = json!(symbol);
-                        loc["relation"] = json!("overload");
-                        rows_out.push((RefsCursorKey::from_loc(&loc), loc));
+        if crate::model::parse_scip_symbol(symbol).is_some_and(|p| p.scheme == "scip-typescript")
+            && work.definitions.get(symbol).is_some_and(Option::is_some)
+        {
+            let defs_raw = work.store.lookup(
+                &work.scip_batches,
+                std::slice::from_ref(symbol),
+                false,
+                Some(&["defined_in"]),
+                64,
+            )?;
+            let same_file_defs: Vec<(String, Edge)> = defs_raw
+                .into_iter()
+                .filter(|(_, e)| {
+                    e.src == *symbol
+                        && crate::engine::edge_allowed(e, &work.scope, &work.denied_nodes)
+                })
+                .collect();
+            if same_file_defs.len() > 1 {
+                for (b, e) in same_file_defs {
+                    if range_holds(&e.proof, cursor) {
+                        continue;
                     }
+                    let rkey = e
+                        .proof
+                        .get("range")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    if !seen_refs.insert((b.clone(), e.dst.clone(), symbol.clone(), rkey)) {
+                        continue;
+                    }
+                    let mut loc = location(work, &b, &e);
+                    loc["symbol"] = json!(symbol);
+                    loc["relation"] = json!("overload");
+                    rows_out.push((RefsCursorKey::from_loc(&loc), loc));
                 }
             }
         }
@@ -423,7 +420,7 @@ pub fn resolve_refs_paged(
                 });
                 if let Some(owner) = eff_owner {
                     for (_, e) in &ctor_raw {
-                        if crate::engine::edge_allowed(e, work.scope, &work.denied_nodes) {
+                        if crate::engine::edge_allowed(e, &work.scope, &work.denied_nodes) {
                             work.definitions
                                 .entry(e.dst.clone())
                                 .or_insert_with(|| Some(owner.clone()));
@@ -589,7 +586,7 @@ async fn query_zoekt(
         .iter()
         .filter_map(|r| {
             Some((
-                r.get("repo")?.as_str()?.to_string(),
+                work.names.name(r.get("repo")?.as_str()?),
                 r.get("commit")?.as_str()?.to_string(),
             ))
         })
@@ -620,7 +617,7 @@ async fn query_zoekt(
             .filter(|m| m.get("FileName").and_then(Value::as_bool) != Some(true))
             .filter_map(|m| m.get("LineNumber").and_then(Value::as_i64))
             .min();
-        hits.push(json!({"repo": repo, "commit": want_sha, "file": f.get("FileName").and_then(Value::as_str).unwrap_or(""), "line": line}));
+        hits.push(json!({"repo": work.names.key(repo), "commit": want_sha, "file": f.get("FileName").and_then(Value::as_str).unwrap_or(""), "line": line}));
     }
     hits.truncate(work.limit);
     Ok(hits)
@@ -647,7 +644,7 @@ fn finalize_summary(work: &mut Investigation<'_>, zoekt: bool, mode: &str, data:
             }
         }
     }
-    out
+    work.names.render(out)
 }
 
 fn indexed_bids(targets: &[Value]) -> Vec<String> {
@@ -658,14 +655,15 @@ fn indexed_bids(targets: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// Open the view and select targets. A named repo comes back as its key.
 fn prepare_search<'a>(
     store: &'a dyn Store,
     view: &str,
     text: &str,
     repo: Option<&str>,
     limit: usize,
-    scope: &'a AuthorizedScope,
-) -> Result<(Investigation<'a>, Vec<Value>)> {
+    scope: &AuthorizedScope,
+) -> Result<(Investigation<'a>, Option<String>, Vec<Value>)> {
     if !(1..=200).contains(&limit) {
         return Err(LinchpinError::Usage("limit must be 1..200".to_string()));
     }
@@ -675,18 +673,19 @@ fn prepare_search<'a>(
         ));
     }
     let mut work = Investigation::open(store, view, limit, scope)?;
-    let targets: Vec<Value> = match repo {
+    let repo = repo.map(|r| work.names.key(r));
+    let targets: Vec<Value> = match repo.as_deref() {
         Some(r) => work.repos.get(&repo_id(r)?).cloned().unwrap_or_default(),
         None => work.repos.values().flatten().cloned().collect(),
     };
     if targets.is_empty() {
         work.gaps.insert(Gap::new(
             "UNINDEXED",
-            repo.unwrap_or(view),
+            repo.as_deref().unwrap_or(view),
             "no selected repositories",
         ));
     }
-    Ok((work, targets))
+    Ok((work, repo, targets))
 }
 
 pub fn run_search(
@@ -697,7 +696,7 @@ pub fn run_search(
     limit: usize,
     scope: &AuthorizedScope,
 ) -> Result<Value> {
-    let (mut work, targets) = prepare_search(store, view, text, repo, limit, scope)?;
+    let (mut work, repo, targets) = prepare_search(store, view, text, repo, limit, scope)?;
     let results = if targets.is_empty() {
         Vec::new()
     } else {
@@ -705,8 +704,8 @@ pub fn run_search(
     };
     let mut reached_repos: BTreeSet<String> = BTreeSet::new();
     if let Some(r) = repo {
-        if work.repos.contains_key(&repo_id(r)?) {
-            reached_repos.insert(r.to_string());
+        if work.repos.contains_key(&repo_id(&r)?) {
+            reached_repos.insert(r);
         }
     }
     for hit in &results {
@@ -733,7 +732,7 @@ pub async fn run_zoekt_search(
     limit: usize,
     scope: &AuthorizedScope,
 ) -> Result<Value> {
-    let (mut work, targets) = prepare_search(store, view, text, repo, limit, scope)?;
+    let (mut work, repo, targets) = prepare_search(store, view, text, repo, limit, scope)?;
     let results = if targets.is_empty() {
         Vec::new()
     } else {
@@ -741,8 +740,8 @@ pub async fn run_zoekt_search(
     };
     let mut reached_repos: BTreeSet<String> = BTreeSet::new();
     if let Some(r) = repo {
-        if work.repos.contains_key(&repo_id(r)?) {
-            reached_repos.insert(r.to_string());
+        if work.repos.contains_key(&repo_id(&r)?) {
+            reached_repos.insert(r);
         }
     }
     for hit in &results {
@@ -806,20 +805,21 @@ pub fn run_refs(
         .map(|c| decode_local_refs_cursor(c, &resolved_view, &query_key))
         .transpose()?;
     let mut work = Investigation::open(store, req.view, req.limit, scope)?;
+    let repo = work.names.key(req.repo);
     let targets = work
         .repos
-        .get(&repo_id(req.repo)?)
+        .get(&repo_id(&repo)?)
         .cloned()
         .unwrap_or_default();
     let data = if targets.is_empty() {
         work.gaps
-            .insert(Gap::new("UNINDEXED", req.repo, "no selected repositories"));
+            .insert(Gap::new("UNINDEXED", &repo, "no selected repositories"));
         json!({"symbols": [], "results": [], "next_cursor": Value::Null})
     } else {
         resolve_refs_paged(
             &mut work,
             &indexed_bids(&targets),
-            req.repo,
+            &repo,
             req.file,
             req.line,
             req.column,

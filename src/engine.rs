@@ -4,11 +4,12 @@
 use crate::artifact_store::ArtifactStore;
 use crate::auth::AuthorizedScope;
 use crate::model::{
-    env_get, file_id, is_valid_edge_kind, parse_scip_symbol, repo_id, service_id, symbol_join_key,
-    symbol_package_key, Edge, EpistemicCoverage, Gap, LinchpinError, Operation, Result,
+    decode_fixed, env_get, file_id, is_valid_edge_kind, parse_scip_symbol, repo_id, service_id,
+    split_file_id, symbol_join_key, symbol_package_key, Edge, EpistemicCoverage, Gap,
+    LinchpinError, Operation, Result,
 };
+use crate::repos::RepoDirectory;
 use crate::store::{PackageVersionsMap, SQLiteStore, Store};
-use percent_encoding::percent_decode_str;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -54,18 +55,6 @@ pub fn open_store_readonly() -> Result<Box<dyn Store>> {
     open_store_mode(true)
 }
 
-fn decode_fixed(s: &str) -> String {
-    let mut cur = s.to_string();
-    for _ in 0..4 {
-        let next = percent_decode_str(&cur).decode_utf8_lossy().into_owned();
-        if next == cur {
-            break;
-        }
-        cur = next;
-    }
-    cur
-}
-
 fn is_evidence_row(r: &Value) -> bool {
     r.get("status").and_then(Value::as_str) == Some("evidence")
         && r.get("repo")
@@ -94,8 +83,69 @@ fn denied_from_targets(
     (denied_nodes, denied_repos)
 }
 
+/// A stored view as this caller may see it, with repos named by `host/path`.
+pub fn scoped_view(store: &dyn Store, name: &str, scope: &AuthorizedScope) -> Result<Value> {
+    let (view, repos) = stored_view(store, name)?;
+    let scope = scope.resolve(&repos);
+    let view = filter_view_for_scope(view, &scope);
+    Ok(repos.visible_to(&scope).render(view))
+}
+
+/// Load a view and every repo known, with the view's pins resolved against those repos.
+///
+/// The view is read first. If a pointer moves between the two reads, the repos then still include
+/// every repo in the view, so none of them can escape scrubbing.
+fn stored_view(store: &dyn Store, name: &str) -> Result<(Value, RepoDirectory)> {
+    let mut view = store.view(name)?;
+    let repos = store.repos()?;
+    if let Some(fields) = view.as_object_mut() {
+        fields.remove("repos");
+    }
+    for target in view["targets"].as_array_mut().into_iter().flatten() {
+        repos.resolve_pins(target);
+    }
+    Ok((view, repos))
+}
+
+/// The key of a repo that the caller names, if the caller may see it.
+pub(crate) fn require_repo(
+    repos: &RepoDirectory,
+    repo: &str,
+    scope: &AuthorizedScope,
+) -> Result<String> {
+    let key = repos.visible_to(scope).key(repo);
+    repo_id(&key)?;
+    if scope.resolve(repos).allows_repo(&key) {
+        return Ok(key);
+    }
+    Err(LinchpinError::Forbidden(format!(
+        "repository {repo:?} outside caller authorization scope"
+    )))
+}
+
+/// The rows of a view that belong to one repo, as the caller may see them, by key.
+pub(crate) fn scoped_rows(
+    store: &dyn Store,
+    view: &str,
+    repo: &str,
+    scope: &AuthorizedScope,
+) -> Result<(String, Vec<Value>)> {
+    require_repo(&store.repos()?, repo, scope)?;
+    let (data, repos) = stored_view(store, view)?;
+    let key = require_repo(&repos, repo, scope)?;
+    let mut data = filter_view_for_scope(data, &scope.resolve(&repos));
+    let mut rows = data["targets"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
+    rows.retain(|t| t["repo"].as_str() == Some(key.as_str()));
+    Ok((key, rows))
+}
+
 /// Removes unauthorized targets, unauthorized provider entries in `pins`, denied `files`,
 /// and denied-referencing or malformed gaps (Invariant B5).
+///
+/// The scope must name repos the way the rows do: see [`AuthorizedScope::resolve`].
 pub fn filter_view_for_scope(mut data: Value, scope: &AuthorizedScope) -> Value {
     if scope.is_unrestricted() {
         return data;
@@ -176,18 +226,8 @@ pub fn node_allowed(node: &str, scope: &AuthorizedScope, denied_nodes: &BTreeSet
         return false;
     }
     match NodeId::parse(node) {
-        NodeId::Repo(r) => scope.allowed_repos().is_some_and(|allowed| {
-            allowed
-                .iter()
-                .any(|a| repo_id(a).ok().as_deref() == Some(r.as_str()))
-        }),
-        NodeId::File(f) => scope.allowed_repos().is_some_and(|allowed| {
-            allowed.iter().any(|r| {
-                repo_id(r).ok().is_some_and(|rid| {
-                    f.starts_with(&format!("{}/", rid.replacen("repo:", "file:", 1)))
-                })
-            })
-        }),
+        NodeId::Repo(r) => scope.allows_repo(decode_fixed(&r).strip_prefix("repo:").unwrap_or("")),
+        NodeId::File(f) => split_file_id(&f).is_some_and(|(repo, _)| scope.allows_repo(&repo)),
         NodeId::Contract {
             provider_service, ..
         } => {
@@ -239,6 +279,13 @@ fn gap_allowed(
         return true;
     }
     let target_dec = decode_fixed(&gap.target);
+    let detail_dec = decode_fixed(&gap.detail);
+    if [&gap.target, &target_dec, &gap.detail, &detail_dec]
+        .into_iter()
+        .any(|text| scope.mentions_denied_repo(text))
+    {
+        return false;
+    }
     if denied_repos
         .iter()
         .any(|r| r == &gap.target || decode_fixed(r) == target_dec)
@@ -247,7 +294,6 @@ fn gap_allowed(
     {
         return false;
     }
-    let detail_dec = decode_fixed(&gap.detail);
     if denied_nodes.iter().chain(denied_repos.iter()).any(|d| {
         !d.is_empty() && (gap.detail.contains(d.as_str()) || detail_dec.contains(&decode_fixed(d)))
     }) {
@@ -294,7 +340,10 @@ pub struct Investigation<'a> {
     pub store: &'a dyn Store,
     pub name: String,
     pub limit: usize,
-    pub scope: &'a AuthorizedScope,
+    /// The caller's grants, by repo key.
+    pub scope: AuthorizedScope,
+    /// The names of repos in scope.
+    pub names: RepoDirectory,
     pub truncated: bool,
     pub gaps: BTreeSet<Gap>,
     pub definitions: BTreeMap<String, Option<(String, Edge)>>,
@@ -851,15 +900,17 @@ impl<'a> Investigation<'a> {
         store: &'a dyn Store,
         name: &str,
         limit: usize,
-        scope: &'a AuthorizedScope,
+        scope: &AuthorizedScope,
     ) -> Result<Self> {
-        let view = store.view(name)?;
+        let (view, names) = stored_view(store, name)?;
+        let scope = scope.resolve(&names);
+        let names = names.visible_to(&scope);
         let raw_targets = view
             .get("targets")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let (denied_nodes, denied_repos) = denied_from_targets(&raw_targets, scope);
+        let (denied_nodes, denied_repos) = denied_from_targets(&raw_targets, &scope);
         let mut kept = Vec::new();
         let mut rows = BTreeMap::new();
         for r in raw_targets {
@@ -890,7 +941,7 @@ impl<'a> Investigation<'a> {
                 .flatten()
             {
                 if let Ok(gap) = serde_json::from_value::<Gap>(g.clone()) {
-                    if gap_allowed(&gap, scope, &denied_nodes, &denied_repos) {
+                    if gap_allowed(&gap, &scope, &denied_nodes, &denied_repos) {
                         row_had_gap = true;
                         gaps.insert(gap);
                     }
@@ -926,6 +977,7 @@ impl<'a> Investigation<'a> {
             name: name.to_string(),
             limit,
             scope,
+            names,
             truncated: false,
             gaps,
             definitions: BTreeMap::new(),
@@ -975,7 +1027,7 @@ impl<'a> Investigation<'a> {
             let exhausted = raw.len() < fetch;
             let mut allowed: Vec<(String, Edge)> = raw
                 .into_iter()
-                .filter(|(_, e)| edge_allowed(e, self.scope, &self.denied_nodes))
+                .filter(|(_, e)| edge_allowed(e, &self.scope, &self.denied_nodes))
                 .collect();
             if allowed.len() > n {
                 self.truncated = true;
@@ -1137,7 +1189,7 @@ impl<'a> Investigation<'a> {
                 .lookup(batches, &[sym.to_string()], false, Some(&["defined_in"]), 8)?;
         Ok(found
             .into_iter()
-            .any(|(_, e)| edge_allowed(&e, self.scope, &self.denied_nodes)))
+            .any(|(_, e)| edge_allowed(&e, &self.scope, &self.denied_nodes)))
     }
 
     fn find_pin_key_for_provider(src_row: &Value, prov_repo: &str) -> Option<(String, String)> {
@@ -1328,14 +1380,14 @@ impl<'a> Investigation<'a> {
                 )?;
                 let mut versions = BTreeSet::new();
                 for (_, x) in incoming {
-                    if edge_allowed(&x, self.scope, &self.denied_nodes) {
+                    if edge_allowed(&x, &self.scope, &self.denied_nodes) {
                         if let Some(v) = x.proof.get("provider_version").and_then(Value::as_str) {
                             versions.insert(v.to_string());
                         }
                     }
                 }
                 for (_, x) in outgoing {
-                    if edge_allowed(&x, self.scope, &self.denied_nodes) {
+                    if edge_allowed(&x, &self.scope, &self.denied_nodes) {
                         if let Some(v) = x.proof.get("consumer_version").and_then(Value::as_str) {
                             versions.insert(v.to_string());
                         }
@@ -1541,7 +1593,7 @@ impl<'a> Investigation<'a> {
         )?;
         let allowed: Vec<(String, Edge)> = found
             .into_iter()
-            .filter(|(_, e)| edge_allowed(e, self.scope, &self.denied_nodes))
+            .filter(|(_, e)| edge_allowed(e, &self.scope, &self.denied_nodes))
             .collect();
         if allowed.len() == 1 {
             return Ok(allowed.into_iter().next());
@@ -1678,7 +1730,7 @@ impl<'a> Investigation<'a> {
                                 cap,
                             )?;
                             for (_, e) in found {
-                                if !edge_allowed(&e, self.scope, &self.denied_nodes) {
+                                if !edge_allowed(&e, &self.scope, &self.denied_nodes) {
                                     continue;
                                 }
                                 let mk = symbol_join_key(&e.src);
@@ -1954,7 +2006,7 @@ impl<'a> Investigation<'a> {
                 if !visible {
                     continue;
                 }
-                if !node_allowed(csym, self.scope, &self.denied_nodes) {
+                if !node_allowed(csym, &self.scope, &self.denied_nodes) {
                     continue;
                 }
                 let promoted =
@@ -2088,7 +2140,7 @@ impl<'a> Investigation<'a> {
                 if *ikind != 21 {
                     continue;
                 }
-                if !node_allowed(isym, self.scope, &self.denied_nodes) {
+                if !node_allowed(isym, &self.scope, &self.denied_nodes) {
                     continue;
                 }
                 let req = collect_promoted_methods(
@@ -2190,7 +2242,7 @@ impl<'a> Investigation<'a> {
             sym,
             format!("possible unlinked {role}: {shown}{extra}"),
         );
-        if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
+        if gap_allowed(&gap, &self.scope, &self.denied_nodes, &self.denied_repos) {
             self.gaps.insert(gap);
         }
     }
@@ -2248,7 +2300,7 @@ impl<'a> Investigation<'a> {
             let Ok(fnode) = file_id(sf_repo, &sf.path) else {
                 continue;
             };
-            if !node_allowed(&fnode, self.scope, &self.denied_nodes) {
+            if !node_allowed(&fnode, &self.scope, &self.denied_nodes) {
                 continue;
             }
             let has_flag = |f: &str| sf.flags.binary_search_by(|x| x.as_str().cmp(f)).is_ok();
@@ -2346,7 +2398,7 @@ impl<'a> Investigation<'a> {
             }
         }
         for gap in to_insert {
-            if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
+            if gap_allowed(&gap, &self.scope, &self.denied_nodes, &self.denied_repos) {
                 self.gaps.insert(gap);
             }
         }
@@ -2363,7 +2415,6 @@ impl<'a> Investigation<'a> {
         if cand.is_empty() {
             return Ok(Vec::new());
         }
-        let want_key = symbol_join_key(sym);
         let raw = self.store.lookup(
             &cand,
             &[sym.to_string()],
@@ -2373,10 +2424,7 @@ impl<'a> Investigation<'a> {
         )?;
         let mut files = BTreeSet::new();
         for (_, e) in raw {
-            if symbol_join_key(&e.dst) != want_key
-                || !edge_allowed(&e, self.scope, &self.denied_nodes)
-                || !node_allowed(&e.src, self.scope, &self.denied_nodes)
-            {
+            if !edge_allowed(&e, &self.scope, &self.denied_nodes) {
                 continue;
             }
             files.insert(e.src);
@@ -2404,7 +2452,7 @@ impl<'a> Investigation<'a> {
                 sym,
                 "anonymous TypeScript object/type literal symbol cannot be proven structurally complete",
             );
-            if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
+            if gap_allowed(&gap, &self.scope, &self.denied_nodes, &self.denied_repos) {
                 self.gaps.insert(gap);
             }
             return Ok(());
@@ -2423,9 +2471,7 @@ impl<'a> Investigation<'a> {
         let enc_jk = symbol_join_key(&enc_type_sym);
         let mut hop1_files: BTreeSet<String> = BTreeSet::new();
         if let Some((_, def_edge)) = self.lookup_def_owner(&enc_type_sym)? {
-            if edge_allowed(&def_edge, self.scope, &self.denied_nodes)
-                && node_allowed(&def_edge.dst, self.scope, &self.denied_nodes)
-            {
+            if edge_allowed(&def_edge, &self.scope, &self.denied_nodes) {
                 hop1_files.insert(def_edge.dst);
             }
         }
@@ -2445,9 +2491,8 @@ impl<'a> Investigation<'a> {
             .symbol_meta_by_files(&self.scip_batches, &hop1_vec)?;
         let mut hop2_types: BTreeSet<String> = BTreeSet::new();
         for (_, m) in &hop1_meta {
-            if !node_allowed(&m.symbol, self.scope, &self.denied_nodes)
-                || !node_allowed(&m.def_file, self.scope, &self.denied_nodes)
-            {
+            let hidden = |node| !node_allowed(node, &self.scope, &self.denied_nodes);
+            if [&m.symbol, &m.def_file].into_iter().any(|n| hidden(n)) {
                 continue;
             }
             if matches_ts_obj_lit_key(&m.symbol, prop_name) {
@@ -2458,7 +2503,7 @@ impl<'a> Investigation<'a> {
                         "possible unlinked object-literal property `{prop_name}` in referencing file"
                     ),
                 );
-                if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
+                if gap_allowed(&gap, &self.scope, &self.denied_nodes, &self.denied_repos) {
                     self.gaps.insert(gap);
                 }
                 return Ok(());
@@ -2492,9 +2537,8 @@ impl<'a> Investigation<'a> {
             .store
             .symbol_meta_by_files(&self.scip_batches, &hop2_vec)?;
         for (_, m) in hop2_meta {
-            if !node_allowed(&m.symbol, self.scope, &self.denied_nodes)
-                || !node_allowed(&m.def_file, self.scope, &self.denied_nodes)
-            {
+            let hidden = |node| !node_allowed(node, &self.scope, &self.denied_nodes);
+            if [&m.symbol, &m.def_file].into_iter().any(|n| hidden(n)) {
                 continue;
             }
             if matches_ts_obj_lit_key(&m.symbol, prop_name) {
@@ -2505,7 +2549,7 @@ impl<'a> Investigation<'a> {
                         "possible unlinked object-literal property `{prop_name}` in 2-hop referencing file"
                     ),
                 );
-                if gap_allowed(&gap, self.scope, &self.denied_nodes, &self.denied_repos) {
+                if gap_allowed(&gap, &self.scope, &self.denied_nodes, &self.denied_repos) {
                     self.gaps.insert(gap);
                 }
                 return Ok(());
@@ -2517,7 +2561,7 @@ impl<'a> Investigation<'a> {
     pub fn checked(&mut self, facts: Vec<(String, Edge)>) -> Result<Vec<(String, Edge)>> {
         let filtered: Vec<(String, Edge)> = facts
             .into_iter()
-            .filter(|(_, e)| edge_allowed(e, self.scope, &self.denied_nodes))
+            .filter(|(_, e)| edge_allowed(e, &self.scope, &self.denied_nodes))
             .collect();
         let mut symbols = BTreeSet::new();
         for (_, e) in &filtered {
@@ -2613,7 +2657,7 @@ impl<'a> Investigation<'a> {
             let exhausted = raw.len() < fetch;
             if raw
                 .into_iter()
-                .any(|(_, e)| edge_allowed(&e, self.scope, &self.denied_nodes))
+                .any(|(_, e)| edge_allowed(&e, &self.scope, &self.denied_nodes))
             {
                 return Ok(true);
             }
@@ -2628,7 +2672,7 @@ impl<'a> Investigation<'a> {
     }
 
     pub fn exists(&mut self, n: &str) -> Result<bool> {
-        if !node_allowed(n, self.scope, &self.denied_nodes) {
+        if !node_allowed(n, &self.scope, &self.denied_nodes) {
             self.gaps
                 .insert(Gap::new("UNKNOWN_NODE", n, "absent from the selected view"));
             return Ok(false);
@@ -2654,7 +2698,7 @@ impl<'a> Investigation<'a> {
 
     pub fn coverage(&mut self) -> EpistemicCoverage {
         for g in self.store.extra_gaps() {
-            if gap_allowed(&g, self.scope, &self.denied_nodes, &self.denied_repos) {
+            if gap_allowed(&g, &self.scope, &self.denied_nodes, &self.denied_repos) {
                 self.gaps.insert(g);
             }
         }
@@ -2872,21 +2916,23 @@ pub fn query(store: &dyn Store, req: &QueryRequest<'_>, scope: &AuthorizedScope)
         }
     }
     let mut work = Investigation::open(store, req.view, req.limit, scope)?;
+    let node = work.names.node(req.node);
+    let to = req.to.map(|t| work.names.node(t));
     let one = req.op.is_one_hop();
-    let projection = req.node.starts_with("repo:")
-        && req.to.is_none_or(|t| t.starts_with("repo:"))
+    let projection = node.starts_with("repo:")
+        && to.as_deref().is_none_or(|t| t.starts_with("repo:"))
         && req.kinds.is_none_or(|ks| ks == ["repo_depends_on"]);
     if req.kinds.is_some_and(|ks| ks.contains(&"repo_depends_on")) && !projection {
         return Err(LinchpinError::Usage(
             "use repo_depends_on alone between repository nodes".to_string(),
         ));
     }
-    let mut roots = if work.exists(req.node)? {
-        vec![req.node.to_string()]
+    let mut roots = if work.exists(&node)? {
+        vec![node.clone()]
     } else {
         Vec::new()
     };
-    if let Some(dest) = req.to {
+    if let Some(dest) = &to {
         if !work.exists(dest)? {
             roots.clear();
         }
@@ -2895,13 +2941,13 @@ pub fn query(store: &dyn Store, req: &QueryRequest<'_>, scope: &AuthorizedScope)
         reverse: req.op.is_reverse(),
         depth: if one { 1 } else { req.depth },
         kinds: req.kinds,
-        to: req.to,
+        to: to.as_deref(),
         projection,
         one_hop: one,
     };
     let mut result = work.walk(&roots, &opts)?;
     result["op"] = json!(req.op.as_str());
-    result["node"] = json!(req.node);
+    result["node"] = json!(node);
     result["projection"] = json!(if projection { "repository" } else { "evidence" });
     if req.op == Operation::Blast {
         let impacted: BTreeSet<String> = result["edges"]
@@ -2914,7 +2960,7 @@ pub fn query(store: &dyn Store, req: &QueryRequest<'_>, scope: &AuthorizedScope)
             .collect();
         result["impacted_repos"] = json!(impacted.into_iter().collect::<Vec<_>>());
     }
-    Ok(result)
+    Ok(work.names.render(result))
 }
 
 fn is_skipped_diff_symbol(m: &crate::model::SymbolMeta) -> bool {
@@ -3008,9 +3054,10 @@ pub fn diff(
     scope: &AuthorizedScope,
 ) -> Result<Value> {
     check_bounds(depth, limit)?;
-    let rid = repo_id(repo)?;
     let mut before = Investigation::open(store, base_view, limit, scope)?;
     let mut after = Investigation::open(store, head_view, limit, scope)?;
+    let repo = &after.names.key(repo);
+    let rid = repo_id(repo)?;
 
     let collect_files = |w: &mut Investigation<'_>| -> BTreeMap<String, String> {
         let Some(rows) = w.repos.get(&rid) else {
@@ -3369,11 +3416,10 @@ pub fn diff(
                 .collect();
             for r in rows_for_c {
                 if let Some((pk, raw)) = Investigation::find_pin_key_for_provider(&r, repo) {
-                    if let Ok(crate::model::PinSpec::ExactCommit { repo: eff, sha }) =
+                    if let Ok(crate::model::PinSpec::ExactCommit { sha, .. }) =
                         crate::model::parse_pin_spec(&pk, &raw)
                     {
-                        if eff == repo
-                            && head_commit.as_deref() != Some(sha.as_str())
+                        if head_commit.as_deref() != Some(sha.as_str())
                             && !after.resolve_historical_targets(repo, &sha)?.is_empty()
                         {
                             pinned_older = Some(sha);
@@ -3399,7 +3445,7 @@ pub fn diff(
         pre["truncated"].as_bool().unwrap_or(false) || post["truncated"].as_bool().unwrap_or(false);
     let partial =
         pre["coverage"].as_str() == Some("partial") || post["coverage"].as_str() == Some("partial");
-    Ok(json!({
+    let answer = json!({
         "repo": repo,
         "changed": changed,
         "changed_symbols": changed_symbols,
@@ -3414,5 +3460,6 @@ pub fn diff(
         "scope_restricted": !scope.is_unrestricted(),
         "truncated": truncated,
         "coverage": if partial { "partial" } else { "indexed_scope" },
-    }))
+    });
+    Ok(after.names.render(answer))
 }

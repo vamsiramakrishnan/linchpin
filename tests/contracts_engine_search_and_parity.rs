@@ -22,8 +22,8 @@ use tower::ServiceExt;
 const PRICING_SHA: &str = "89ab61f4ee611432ab2762797dd8dc69f05f2858";
 const SHOP_SHA: &str = "ff69c348333c0c5494f68a39480fe596bd5918d6";
 const QUOTE: &str = "scip:scip-typescript npm @demo/pricing 1.0.0 `index.ts`/quote().";
-const PRICING_FILE: &str = "file:demo/pricing/index.ts";
-const SHOP_FILE: &str = "file:demo/shop/checkout.ts";
+const PRICING_FILE: &str = "file:demo/pricing//index.ts";
+const SHOP_FILE: &str = "file:demo/shop//checkout.ts";
 const BASE_VIEW: &str = "gap-base";
 const HEAD_VIEW: &str = "gap-head";
 

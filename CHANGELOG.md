@@ -5,6 +5,10 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 ## [Unreleased]
 
+- **Breaking:** repos are now identified by host and full path, at any depth, such as `gitlab.com/group/sub/api`. File IDs use `//` after the repo: `file:demo/shop//checkout.ts`. Databases from 0.5.0 and earlier are refused with a message to ingest again.
+- Added version 2 manifests with `host` and `host_repo_id`. A repo with an ID keeps its history when it is renamed. Version 1 manifests still work and describe local repos.
+- **Breaking:** a name whose first segment contains a dot is now read as a host. A version 1 repo such as `example.org/pricing` is addressed as `local/example.org/pricing`.
+- A grant on `acme/api` does not cover `acme/api/secret`, and gaps never mention a hidden repo by a current or former name.
 - Added the `.lpf` v1 fact-file format (`linchpin::facts`): one immutable file per indexed target, named by its SHA-256. Nothing reads or writes these files yet; queries still use SQLite.
 - Fixed symbol metadata that changed between `scip-go` runs on one commit. Declarations that share a symbol, such as Go blank identifiers, now merge the same way in any order, so `diff` can no longer report a `signature_changed` caused only by that order.
 

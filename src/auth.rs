@@ -3,6 +3,7 @@
 //! lock-free `governor` rate limiters, and `prometheus-client` metrics (Invariants B5, B6).
 
 use crate::model::{canonical, LinchpinError, Result};
+use crate::repos::RepoDirectory;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use governor::{clock::DefaultClock, state::InMemoryState, state::NotKeyed, Quota, RateLimiter};
@@ -29,17 +30,55 @@ type DirectLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
 #[derive(Debug, Clone)]
 pub struct AuthorizedScope {
     allowed: Option<BTreeSet<String>>, // `None` only for explicit local CLI/unrestricted mode.
+    /// How repos outside and inside the scope may be spelled. Filled in by [`Self::resolve`].
+    denied_spellings: BTreeSet<String>,
+    allowed_spellings: BTreeSet<String>,
 }
 
 impl AuthorizedScope {
     pub fn unrestricted_local() -> Self {
-        Self { allowed: None }
+        Self {
+            allowed: None,
+            denied_spellings: BTreeSet::new(),
+            allowed_spellings: BTreeSet::new(),
+        }
     }
 
     pub fn from_repos(repos: BTreeSet<String>) -> Self {
         Self {
             allowed: Some(repos),
+            denied_spellings: BTreeSet::new(),
+            allowed_spellings: BTreeSet::new(),
         }
+    }
+
+    /// The same grants, naming repos by key. A grant on a name covers the repo that has it now,
+    /// and never a repo whose name only starts the same way.
+    pub fn resolve(&self, repos: &RepoDirectory) -> Self {
+        let Some(names) = &self.allowed else {
+            return self.clone();
+        };
+        let allowed: BTreeSet<String> = names.iter().map(|n| repos.key(n)).collect();
+        let (denied_spellings, allowed_spellings) = repos.split_spellings(&allowed);
+        Self {
+            allowed: Some(allowed),
+            denied_spellings,
+            allowed_spellings,
+        }
+    }
+
+    /// Whether `text` mentions a repo outside this scope by any name it has had. A longer name of
+    /// a repo in scope is not a mention of the shorter one inside it.
+    pub(crate) fn mentions_denied_repo(&self, text: &str) -> bool {
+        self.denied_spellings.iter().any(|denied| {
+            text.match_indices(denied.as_str()).any(|(at, _)| {
+                let end = at + denied.len();
+                !self.allowed_spellings.iter().any(|ok| {
+                    text.match_indices(ok.as_str())
+                        .any(|(from, _)| from <= at && end <= from + ok.len())
+                })
+            })
+        })
     }
 
     pub fn is_unrestricted(&self) -> bool {
@@ -73,9 +112,7 @@ impl Principal {
     }
 
     pub fn scope(&self) -> AuthorizedScope {
-        AuthorizedScope {
-            allowed: Some(self.allowed_repos.clone()),
-        }
+        AuthorizedScope::from_repos(self.allowed_repos.clone())
     }
 
     pub fn allowed_repos(&self) -> &BTreeSet<String> {

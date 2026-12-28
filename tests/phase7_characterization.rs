@@ -333,7 +333,7 @@ fn char_primitives_overlay_wave_and_bisect_schemas() {
                 edges: vec![Edge::new(
                     sym,
                     "defined_in",
-                    "file:demo/prov/index.ts",
+                    "file:demo/prov//index.ts",
                     def_proof.clone(),
                 )],
                 gaps: vec![],
@@ -345,7 +345,7 @@ fn char_primitives_overlay_wave_and_bisect_schemas() {
             Batch {
                 edges: vec![
                     Edge::new(
-                        "file:demo/a/use.ts",
+                        "file:demo/a//use.ts",
                         "references",
                         sym,
                         json!({"path": "use.ts", "range": [0, 0, 0, 3]}),
@@ -375,9 +375,9 @@ fn char_primitives_overlay_wave_and_bisect_schemas() {
         "version": 1,
         "view": "cyc",
         "targets": [
-            {"repo": "demo/prov", "target": "ts", "status": "indexed", "commit": commit, "pins": {}, "gaps": [], "batch": "b_prov", "files": {"file:demo/prov/index.ts": fsha}},
-            {"repo": "demo/a", "target": "ts", "status": "indexed", "commit": commit, "pins": {"demo/prov": commit}, "gaps": [], "purl": pkg_a, "batch": "b_a", "files": {"file:demo/a/use.ts": fsha}},
-            {"repo": "demo/b", "target": "ts", "status": "indexed", "commit": commit, "pins": {}, "gaps": [], "purl": pkg_b, "batch": "b_b", "files": {"file:demo/b/index.ts": fsha}}
+            {"repo": "demo/prov", "target": "ts", "status": "indexed", "commit": commit, "pins": {}, "gaps": [], "batch": "b_prov", "files": {"file:demo/prov//index.ts": fsha}},
+            {"repo": "demo/a", "target": "ts", "status": "indexed", "commit": commit, "pins": {"demo/prov": commit}, "gaps": [], "purl": pkg_a, "batch": "b_a", "files": {"file:demo/a//use.ts": fsha}},
+            {"repo": "demo/b", "target": "ts", "status": "indexed", "commit": commit, "pins": {}, "gaps": [], "purl": pkg_b, "batch": "b_b", "files": {"file:demo/b//index.ts": fsha}}
         ]
     });
     cyc_store.publish("cyc", &manifest, &batches).unwrap();

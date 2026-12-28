@@ -270,7 +270,7 @@ fn sys_cli_pipeline_ingest_refs_diff_presubmit_verify_pr_replay_verify_rollout()
         let mut unidx = s.view("head").unwrap();
         unidx["view"] = json!("head_unindexed_pin");
         for t in unidx["targets"].as_array_mut().unwrap() {
-            if t["repo"] == "demo/shop" {
+            if t["repo"] == json!(s.repos().unwrap().key("demo/shop")) {
                 t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
             }
         }
@@ -1314,7 +1314,7 @@ fn sys_release_tampering_and_old_receipt_replay() {
         let mut unidx = s.view("head").unwrap();
         unidx["view"] = json!("head_unindexed_pin");
         for t in unidx["targets"].as_array_mut().unwrap() {
-            if t["repo"] == "demo/shop" {
+            if t["repo"] == json!(s.repos().unwrap().key("demo/shop")) {
                 t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
             }
         }

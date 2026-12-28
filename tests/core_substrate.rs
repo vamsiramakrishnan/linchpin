@@ -28,7 +28,7 @@ fn setup_store() -> (TempDir, SQLiteStore) {
     let mut unidx = store.view("head").unwrap();
     unidx["view"] = json!("head_unindexed_pin");
     for t in unidx["targets"].as_array_mut().unwrap() {
-        if t["repo"] == "demo/shop" {
+        if t["repo"] == json!(store.repos().unwrap().key("demo/shop")) {
             t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
         }
     }
@@ -70,8 +70,8 @@ fn query_reverse_references_returns_expected_files() {
     assert_eq!(
         srcs,
         BTreeSet::from([
-            "file:demo/shop/checkout.ts".to_string(),
-            "file:demo/shop/preview.ts".to_string(),
+            "file:demo/shop//checkout.ts".to_string(),
+            "file:demo/shop//preview.ts".to_string(),
         ])
     );
 }

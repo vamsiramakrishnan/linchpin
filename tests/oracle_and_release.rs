@@ -35,7 +35,7 @@ fn setup_store() -> (TempDir, PathBuf, Arc<SQLiteStore>) {
     let mut unidx = store.view("head").unwrap();
     unidx["view"] = json!("head_unindexed_pin");
     for t in unidx["targets"].as_array_mut().unwrap() {
-        if t["repo"] == "demo/shop" {
+        if t["repo"] == json!(store.repos().unwrap().key("demo/shop")) {
             t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
         }
     }
