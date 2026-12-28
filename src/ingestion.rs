@@ -10,7 +10,7 @@ use crate::runtime::read_runtime;
 use crate::scip::read_scip_bytes_with_docs;
 use crate::store::Store;
 use crate::supply::{read_supply, require_purl};
-use crate::syntax::summarize_skipped_file;
+use crate::syntax::{indexed_language, summarize_skipped_file};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -505,17 +505,25 @@ fn target_matches_source(indexer: &str, file_name: &str) -> bool {
     }
 }
 
+/// A source file that is too large to read or is not text. Nothing is known about its content.
+fn unread_file(path: String, language: &str) -> SkippedFileRecord {
+    SkippedFileRecord {
+        path,
+        language: language.to_string(),
+        reason: "unindexed_source".to_string(),
+        flags: vec!["oversized_or_binary".to_string()],
+        ..SkippedFileRecord::default()
+    }
+}
+
 fn collect_skipped_files(
     src_dir: &Path,
     indexer: &str,
     doc_set: &BTreeSet<String>,
 ) -> Result<Vec<SkippedFileRecord>> {
-    if !matches!(
-        indexer,
-        "scip-go" | "scip-typescript" | "scip-python" | "rust-analyzer"
-    ) {
+    let Some(language) = indexed_language(indexer) else {
         return Ok(Vec::new());
-    }
+    };
     let mut stack = vec![String::new()];
     let mut out = Vec::new();
     while let Some(rel_dir) = stack.pop() {
@@ -561,43 +569,12 @@ fn collect_skipped_files(
             let full = safe_join(src_dir, &rel)?;
             let meta = fs::metadata(&full)?;
             if meta.len() > MAX_SKIPPED_BYTES {
-                out.push(SkippedFileRecord {
-                    path: rel,
-                    language: if indexer == "scip-go" {
-                        "go"
-                    } else if indexer == "scip-typescript" {
-                        "typescript"
-                    } else if indexer == "scip-python" {
-                        "python"
-                    } else {
-                        "rust"
-                    }
-                    .to_string(),
-                    reason: "unindexed_source".to_string(),
-                    package_name: String::new(),
-                    imports: Vec::new(),
-                    identifiers: Vec::new(),
-                    flags: vec!["oversized_or_binary".to_string()],
-                });
+                out.push(unread_file(rel, language));
                 continue;
             }
-            let bytes = fs::read(&full)?;
-            match String::from_utf8(bytes) {
+            match String::from_utf8(fs::read(&full)?) {
                 Ok(text) => out.push(summarize_skipped_file(&rel, &text)),
-                Err(_) => out.push(SkippedFileRecord {
-                    path: rel,
-                    language: if indexer == "scip-go" {
-                        "go"
-                    } else {
-                        "unknown"
-                    }
-                    .to_string(),
-                    reason: "unindexed_source".to_string(),
-                    package_name: String::new(),
-                    imports: Vec::new(),
-                    identifiers: Vec::new(),
-                    flags: vec!["oversized_or_binary".to_string()],
-                }),
+                Err(_) => out.push(unread_file(rel, language)),
             }
         }
     }

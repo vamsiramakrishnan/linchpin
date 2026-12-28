@@ -3,6 +3,10 @@
 All notable changes to `linchpin` are documented in this file.
 CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/receipt schemas are preserved across `0.3.0` → `0.4.0`.
 
+## [Unreleased]
+
+- Fixed answers that were called complete although a file could not be read, because it is over 2 MB or is not text. Any name that such a file could use now gets a `SKIPPED_FILE_MATCH` gap that names the file. Load your maps again to get this for TypeScript, Python and Rust files that are not text.
+
 ## [0.6.0] - 2026-12-28
 
 - **Breaking:** repos are now identified by host and full path, at any depth, such as `gitlab.com/group/sub/api`. File IDs use `//` after the repo: `file:demo/shop//checkout.ts`. Databases from 0.5.0 and earlier are refused with a message to ingest again.

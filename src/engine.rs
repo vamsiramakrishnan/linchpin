@@ -10,6 +10,7 @@ use crate::model::{
 };
 use crate::repos::RepoDirectory;
 use crate::store::{SQLiteStore, Store};
+use crate::syntax::indexed_language;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -2348,7 +2349,10 @@ impl<'a> Investigation<'a> {
                 };
                 let same_pkg = sf_pkg_path == sym_pkg && !sf.package_name.ends_with("_test");
                 let imports_sym_pkg = sf.imports.iter().any(|i| i == &sym_pkg);
-                if is_pkg {
+                let may_name = is_pkg || same_pkg || go_is_exported(&sym_name);
+                if has_flag("oversized_or_binary") && may_name {
+                    Some("unread Go file")
+                } else if is_pkg {
                     if same_pkg || imports_sym_pkg {
                         Some("skipped Go file in or importing package")
                     } else {
@@ -2356,9 +2360,9 @@ impl<'a> Investigation<'a> {
                     }
                 } else if !same_pkg && !go_is_exported(&sym_name) {
                     None
-                } else if has_flag("oversized_or_binary") || has_flag("parse_error") {
+                } else if has_flag("parse_error") {
                     if same_pkg || imports_sym_pkg || is_member || has_ident(&sym_name) {
-                        Some("unparseable or oversized skipped Go file")
+                        Some("unparseable skipped Go file")
                     } else {
                         None
                     }
@@ -2405,6 +2409,10 @@ impl<'a> Investigation<'a> {
                 } else {
                     None
                 }
+            } else if has_flag("oversized_or_binary")
+                && indexed_language(parsed.scheme) == Some(sf.language.as_str())
+            {
+                Some("unread source file")
             } else if has_ident(&sym_name) && def_loc.as_ref().is_some_and(|(r, _)| r == sf_repo) {
                 Some("skipped source file mentions symbol name")
             } else {

@@ -417,3 +417,74 @@ fn pr5_ts_skipped_files_catch_default_import_and_respect_b5() {
         "B5 leaked denied repo skipped file: {res}"
     );
 }
+
+/// Coverage of the uses of `name`, defined in `defined/a.<ext>`, in a repository that also holds
+/// `far/big.<ext>` with the given bytes. That file is not in the index.
+fn coverage_next_to(indexer: &str, name: &str, far: &[u8]) -> (String, bool) {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let (ext, manager) = match indexer {
+        "scip-go" => ("go", "gomod"),
+        "scip-typescript" => ("ts", "npm"),
+        "scip-python" => ("py", "python"),
+        _ => ("rs", "cargo"),
+    };
+    let file = format!("defined/a.{ext}");
+    let sha = write_file(&root.join("src"), &file, &format!("{name}\n"));
+    write_file(&root.join("src"), "far/readme", "");
+    fs::write(root.join(format!("src/far/big.{ext}")), far).unwrap();
+    let symbol =
+        format!("{indexer} {manager} example.org/app v1 `example.org/app/defined`/{name}().");
+    let end = name.len() as i32;
+    let occurrence = enc_occ(&[0, 0, 0, end], &symbol, 1);
+    let index = enc_index(indexer, "1", &[enc_doc(&file, ext, &[occurrence])]);
+    fs::write(root.join("index.scip"), &index).unwrap();
+    let manifest = json!({
+        "version": 1, "view": "v1",
+        "targets": [{
+            "repo": "example/app", "target": "t", "commit": C1, "indexer": indexer,
+            "status": "indexed", "verified": true, "scip": "index.scip",
+            "sha256": sha256_hex(&index), "sources": "src", "checksums": {(file.clone()): sha},
+        }],
+    });
+    fs::write(root.join("manifest.json"), manifest.to_string()).unwrap();
+    let store = SQLiteStore::open_memory().unwrap();
+    ingest(&store, &root.join("manifest.json"), None).unwrap();
+    let request = RefsRequest {
+        view: "v1",
+        repo: "example/app",
+        file: &file,
+        line: 1,
+        column: 1,
+        encoding: Some("utf-8"),
+        limit: 50,
+        cursor: None,
+    };
+    let answer = run_refs(&store, &request, &AuthorizedScope::unrestricted_local()).unwrap();
+    let named = answer["gaps"]
+        .to_string()
+        .contains(&format!("far/big.{ext}"));
+    (answer["coverage"].as_str().unwrap().to_string(), named)
+}
+
+#[test]
+fn a_file_that_could_not_be_read_may_use_any_name() {
+    let too_large = vec![b' '; 2 * 1024 * 1024 + 1];
+    let not_text = b"\xff\xfe".to_vec();
+    let partial = ("partial".to_string(), true);
+    let complete = ("indexed_scope".to_string(), false);
+    for indexer in ["scip-go", "scip-typescript", "scip-python", "rust-analyzer"] {
+        for bytes in [&too_large, &not_text] {
+            let answer = coverage_next_to(indexer, "Quote", bytes);
+            assert_eq!(answer, partial, "{indexer}, {} bytes", bytes.len());
+        }
+        // A file that was read and mentions nothing changes nothing.
+        assert_eq!(
+            coverage_next_to(indexer, "Quote", b""),
+            complete,
+            "{indexer}"
+        );
+    }
+    // Go code in another package can't use a private name.
+    assert_eq!(coverage_next_to("scip-go", "quote", &too_large), complete);
+}
