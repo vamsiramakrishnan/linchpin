@@ -352,8 +352,8 @@ impl Store for IngestedMidRequest<'_> {
     fn repos(&self) -> Result<RepoDirectory> {
         self.then_ingest(self.inner.repos())
     }
-    fn publish(&self, _: &str, _: &Value, _: &BTreeMap<String, Batch>) -> Result<()> {
-        unimplemented!()
+    fn publish(&self, name: &str, view: &Value, new: &BTreeMap<String, Batch>) -> Result<()> {
+        self.inner.publish(name, view, new)
     }
     fn list_views(&self) -> Result<Vec<String>> {
         self.inner.list_views()
@@ -502,6 +502,181 @@ fn a_repo_that_takes_over_a_name_starts_afresh() {
     assert_eq!(v1["targets"], json!([]));
     let v2 = scoped_view(&f.store, "v2", &scope).unwrap();
     assert_eq!(v2["targets"][0]["repo"], "github.com/acme/api");
+}
+
+#[test]
+fn a_repo_that_gains_an_id_replaces_its_old_rows() {
+    let calls = |f: &Fixture, view: &str| {
+        let used = ask(&f.store, view, Operation::Reverse, QUOTE, &everyone()).unwrap();
+        assert_eq!(used["coverage"], "indexed_scope", "{used}");
+        used["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "references")
+            .count()
+    };
+    let rows = |f: &Fixture, view: &str, repo: &str| {
+        let view = scoped_view(&f.store, view, &everyone()).unwrap();
+        let targets = view["targets"].as_array().unwrap();
+        targets.iter().filter(|t| t["repo"] == repo).count()
+    };
+    let f = Fixture::new();
+    let api = "github.com/acme/api";
+    let before = vec![pricing("acme/api", None), shop("acme/web", None, api)];
+    f.ingest("v1", "github.com", before, None);
+    let found = calls(&f, "v1");
+    assert!(found > 0);
+
+    // The caller's pin still means the same repo once that repo has an ID.
+    let api_with_id = vec![pricing("acme/api", Some("1"))];
+    f.ingest("v2", "github.com", api_with_id, Some("v1"));
+    assert_eq!(rows(&f, "v2", api), 1);
+    assert_eq!(calls(&f, "v2"), found);
+
+    // The caller gets an ID and stops calling `quote`.
+    let mut web = pricing("acme/web", Some("2"));
+    web["target"] = shop("acme/web", None, api)["target"].clone();
+    f.ingest("v3", "github.com", vec![web], Some("v2"));
+    assert_eq!(rows(&f, "v3", "github.com/acme/web"), 1);
+
+    // A later view may start from one made before the IDs.
+    let api_with_id = vec![pricing("acme/api", Some("1"))];
+    f.ingest("v4", "github.com", api_with_id, Some("v1"));
+    assert_eq!(rows(&f, "v4", api), 1);
+}
+
+#[test]
+fn old_pins_stay_with_the_repo_that_first_gained_an_id() {
+    let f = Fixture::new();
+    let api = "github.com/acme/api";
+    let before = vec![pricing("acme/api", None), shop("acme/web", None, api)];
+    f.ingest("v1", "github.com", before, None);
+    let first = vec![pricing("acme/api", Some("1"))];
+    f.ingest("v2", "github.com", first, Some("v1"));
+
+    // A fork with the same commit takes the name.
+    let fork = vec![pricing("acme/api", Some("2"))];
+    f.ingest("v3", "github.com", fork.clone(), Some("v2"));
+    f.ingest("v4", "github.com", fork, Some("v1"));
+    let rows = |view: &str| {
+        let view = scoped_view(&f.store, view, &everyone()).unwrap();
+        let mut rows: Vec<Value> = view["targets"].as_array().unwrap().clone();
+        rows.sort_by_key(|t| t["repo"].to_string());
+        rows
+    };
+    // In both views the caller still pins the repo it was built with, not the fork.
+    for view in ["v3", "v4"] {
+        let rows = rows(view);
+        assert_eq!(rows.len(), 3, "{view}");
+        let [fork, web, old] = &rows[..] else {
+            unreachable!()
+        };
+        assert_eq!(fork["repo"], api);
+        assert_eq!(web["repo"], "github.com/acme/web");
+        let pinned: Vec<&String> = web["pins"].as_object().unwrap().keys().collect();
+        assert_eq!(json!(pinned), json!([old["repo"]]), "{view}");
+        // Its facts use the same key as its row.
+        let files = old["files"].as_object().unwrap();
+        let prefix = format!("file:{}//", old["repo"].as_str().unwrap());
+        assert!(files.keys().all(|f| f.starts_with(&prefix)), "{old}");
+    }
+
+    // An update of the first repo replaces its old row, under whatever name it has now.
+    let renamed = vec![pricing("acme/prices", Some("1"))];
+    f.ingest("v5", "github.com", renamed, Some("v1"));
+    assert_eq!(rows("v5").len(), 2);
+    assert!(rows("v5")[1]["pins"]
+        .get("github.com/acme/prices")
+        .is_some());
+}
+
+#[test]
+fn a_repo_that_already_has_an_id_does_not_become_the_one_whose_name_it_takes() {
+    let f = Fixture::new();
+    let before = vec![
+        pricing("acme/api", None),
+        pricing("acme/fork", Some("2")),
+        shop("acme/web", None, "github.com/acme/api"),
+    ];
+    f.ingest("v1", "github.com", before, None);
+    let renamed = vec![pricing("acme/api", Some("2"))];
+    f.ingest("v2", "github.com", renamed, Some("v1"));
+    let v2 = scoped_view(&f.store, "v2", &everyone()).unwrap();
+    assert_eq!(v2["targets"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn two_ids_for_one_repo_at_once_are_refused() {
+    let f = Fixture::new();
+    f.ingest("v1", "github.com", vec![pricing("acme/api", None)], None);
+    let with_id =
+        |view: &str, id: &str| f.write(view, "github.com", vec![pricing("acme/api", Some(id))]);
+    for (id, ok) in [("1", true), ("2", false)] {
+        let f2 = Fixture::new();
+        f2.ingest("v1", "github.com", vec![pricing("acme/api", None)], None);
+        let racing = IngestedMidRequest {
+            inner: &f2.store,
+            next: with_id("v2", "1"),
+            once: Once::new(),
+        };
+        let out = ingest(&racing, &with_id("v3", id), None);
+        assert_eq!(out.is_ok(), ok, "{out:?}");
+        assert_eq!(f2.store.view("v3").is_ok(), ok);
+    }
+}
+
+#[test]
+fn a_target_left_out_when_a_repo_gains_an_id_is_reported() {
+    let f = Fixture::new();
+    let mut other = pricing("acme/api", None);
+    other["target"] = json!("other");
+    let before = vec![pricing("acme/api", None), other];
+    f.ingest("v1", "github.com", before, None);
+    let after = vec![pricing("acme/api", Some("1"))];
+    let out = f.ingest("v2", "github.com", after, Some("v1"));
+    assert_eq!(out["unindexed"], json!(["github.com/acme/api:other"]));
+}
+
+#[test]
+fn a_repo_with_an_id_must_keep_giving_it() {
+    let f = Fixture::new();
+    f.ingest(
+        "v1",
+        "github.com",
+        vec![pricing("acme/api", Some("1"))],
+        None,
+    );
+    let path = f.write("v2", "github.com", vec![pricing("acme/api", None)]);
+    let err = ingest(&f.store, &path, None).unwrap_err().to_string();
+    assert!(
+        err.contains("github.com/acme/api") && err.contains("host_repo_id"),
+        "{err}"
+    );
+    assert!(f.store.view("v2").is_err());
+}
+
+#[test]
+fn an_old_manifest_does_not_take_a_name_back() {
+    let f = Fixture::new();
+    let scope = grant(&["github.com/acme/tools"]);
+    // Repo 1 was `acme/tools`. It is `acme/secret` now, and repo 2 has the name.
+    let private = |name: &str| shop(name, Some("1"), "github.com/x/y");
+    f.ingest("old", "github.com", vec![private("acme/tools")], None);
+    let now = vec![private("acme/secret"), pricing("acme/tools", Some("2"))];
+    f.ingest("now", "github.com", now, None);
+    let before = scoped_view(&f.store, "now", &scope).unwrap();
+
+    let path = f.write("again", "github.com", vec![private("acme/tools")]);
+    let err = ingest(&f.store, &path, None).unwrap_err().to_string();
+    assert!(err.contains("github.com/acme/tools"), "{err}");
+    // The name of the repo that has it stays out of the message.
+    assert!(!err.contains("secret"), "{err}");
+    assert_eq!(scoped_view(&f.store, "now", &scope).unwrap(), before);
+
+    // Its facts can still be ingested under the name it has now.
+    f.ingest("again", "github.com", vec![private("acme/secret")], None);
+    assert_eq!(scoped_view(&f.store, "now", &scope).unwrap(), before);
 }
 
 #[test]
@@ -813,13 +988,23 @@ fn a_manifest_answers_the_same_with_and_without_a_database() {
     ingest(&f.store, &path, None).unwrap();
     let files = ArtifactStore::open(&path).unwrap();
     for scope in [everyone(), grant(&["github.com/acme/api"])] {
+        let mut decoded = BTreeSet::new();
         for node in ["repo:github.com/acme/api", QUOTE] {
             for op in [Operation::Reverse, Operation::Blast] {
                 let a = ask(&f.store, "v", op, node, &scope).unwrap();
                 let mut b = ask(&files, "v", op, node, &scope).unwrap();
-                b.as_object_mut().unwrap().remove("execution");
+                let execution = b.as_object_mut().unwrap().remove("execution").unwrap();
+                decoded.insert(execution["decoded_targets"].to_string());
                 assert_eq!(a, b);
             }
         }
+        // Not even the key of a hidden repo, because it can be worked out from a guessed name.
+        let web = files.repos().unwrap().key("github.com/acme/deep/er/web");
+        let named = |s: &String| s.contains("acme/deep/er/web") || s.contains(&web);
+        assert_eq!(
+            decoded.iter().any(named),
+            scope.is_unrestricted(),
+            "{decoded:?}"
+        );
     }
 }

@@ -513,3 +513,23 @@ fn a_limit_keeps_the_first_edges_in_order() {
         assert_eq!(found.unwrap(), expected[..limit.min(5)], "limit {limit}");
     }
 }
+
+#[test]
+fn a_database_that_another_process_is_creating_is_not_called_outdated() {
+    for _ in 0..150 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let together = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    together.wait();
+                    // SQLite may still say that the database is locked.
+                    if let Err(e) = SQLiteStore::open(path.to_str().unwrap()) {
+                        assert!(!e.to_string().contains("format"), "{e}");
+                    }
+                });
+            }
+        });
+    }
+}

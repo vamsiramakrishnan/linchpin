@@ -705,7 +705,7 @@ pub fn ingest(store: &dyn Store, manifest_path: &Path, base: Option<&str>) -> Re
         .and_then(Value::as_str)
         .ok_or_else(|| LinchpinError::Usage("manifest missing view name".to_string()))?;
     part(name)?;
-    let parent: Vec<Value> = match base {
+    let mut parent: Vec<Value> = match base {
         Some(b) => store.view(b)?["targets"]
             .as_array()
             .cloned()
@@ -722,6 +722,9 @@ pub fn ingest(store: &dyn Store, manifest_path: &Path, base: Option<&str>) -> Re
         .iter()
         .filter_map(|r| r.get("repo").and_then(Value::as_str).map(String::from))
         .collect();
+    for row in &mut parent {
+        directory.update_keys(row, &updates);
+    }
     let aux: Vec<&str> = ["supply", "runtime"]
         .into_iter()
         .filter(|l| doc.get(*l).is_some())

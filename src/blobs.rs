@@ -39,8 +39,9 @@ impl Open {
 }
 
 pub struct FactFiles {
-    /// `None` for an in-memory database, whose files live in `memory`.
-    dir: Option<PathBuf>,
+    /// The database and the folder for its files. `None` for an in-memory database, whose files
+    /// live in `memory`.
+    disk: Option<(PathBuf, PathBuf)>,
     memory: Mutex<HashMap<String, Vec<u8>>>,
     open: Mutex<Open>,
 }
@@ -49,14 +50,45 @@ fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     m.lock().map_err(|_| storage("fact file lock poisoned"))
 }
 
+/// Let the users who may read the database read `file`, and nobody else.
+fn share_like(database: &Path, file: &File) -> Result<()> {
+    let like = fs::metadata(database)?;
+    #[cfg(not(unix))]
+    let permissions = like.permissions();
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+        // Only root may change the owner. Others may still pick a group they belong to.
+        if fchown(file, Some(like.uid()), Some(like.gid())).is_err() {
+            // If this fails too, the mode below allows for it.
+            let _ = fchown(file, None, Some(like.gid()));
+        }
+        let same_group = file.metadata()?.gid() == like.gid();
+        fs::Permissions::from_mode(shared_mode(like.mode(), same_group))
+    };
+    file.set_permissions(permissions)?;
+    Ok(())
+}
+
+/// The mode for a file that copies a database's access. In another group, a user in either group
+/// could gain access, so group and others get only what the database gives to both.
+#[cfg(unix)]
+fn shared_mode(database: u32, same_group: bool) -> u32 {
+    if same_group {
+        return database & 0o777;
+    }
+    let both = database & (database >> 3) & 0o7;
+    (database & 0o700) + both * 0o11
+}
+
 impl FactFiles {
     /// Files for the database at `path`, or in memory without one.
     pub fn new(database: Option<&Path>) -> Self {
         Self {
-            dir: database.map(|path| {
+            disk: database.map(|path| {
                 let mut dir = path.as_os_str().to_owned();
                 dir.push(".blobs");
-                PathBuf::from(dir).join("sha256")
+                (path.to_path_buf(), PathBuf::from(dir).join("sha256"))
             }),
             memory: Mutex::default(),
             open: Mutex::default(),
@@ -65,7 +97,7 @@ impl FactFiles {
 
     /// Store a file so that it survives a crash. Call this before committing a row that names it.
     pub fn put(&self, facts: &EncodedFacts) -> Result<()> {
-        let Some(dir) = &self.dir else {
+        let Some((database, dir)) = &self.disk else {
             lock(&self.memory)?.insert(facts.sha256.clone(), facts.bytes.clone());
             return Ok(());
         };
@@ -77,6 +109,8 @@ impl FactFiles {
         fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         file.write_all(&facts.bytes)?;
+        // A temporary file is private, but whoever may read the database needs its facts too.
+        share_like(database, file.as_file())?;
         file.as_file().sync_all()?;
         file.persist(&path).map_err(|e| storage(e.error))?;
         // The rename itself is durable only once the directory is.
@@ -91,8 +125,8 @@ impl FactFiles {
         if let Some(file) = lock(&self.open)?.get(sha256) {
             return Ok(file);
         }
-        let bytes = match &self.dir {
-            Some(dir) => {
+        let bytes = match &self.disk {
+            Some((_, dir)) => {
                 let path = dir.join(format!("{sha256}.lpf"));
                 fs::read(&path).map_err(|e| {
                     storage(format!(
@@ -118,6 +152,21 @@ mod tests {
     use crate::facts::FactSource;
     use crate::model::Batch;
     use std::collections::BTreeSet;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_another_group_gives_nobody_more_access_than_the_database() {
+        for (database, same, other) in [
+            (0o100600, 0o600, 0o600),
+            (0o100640, 0o640, 0o600),
+            (0o100644, 0o644, 0o644),
+            (0o100604, 0o604, 0o600),
+            (0o100664, 0o664, 0o644),
+        ] {
+            assert_eq!(shared_mode(database, true), same);
+            assert_eq!(shared_mode(database, false), other);
+        }
+    }
 
     #[test]
     fn the_least_recently_used_files_are_dropped_first() {
@@ -162,6 +211,7 @@ mod tests {
     fn a_damaged_or_missing_file_is_an_error_until_it_is_stored_again() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db.sqlite");
+        fs::write(&db, "").unwrap();
         let facts = FactFile::default().encode().unwrap();
         let path = dir
             .path()
