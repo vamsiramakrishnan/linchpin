@@ -272,17 +272,21 @@ fn a_module_may_use_an_older_release_of_the_one_next_to_it() {
 }
 
 #[test]
-fn an_unread_go_file_says_nothing_about_a_typescript_name() {
+fn an_unread_go_file_may_name_something_in_typescript() {
     let dir = TempDir::new().unwrap();
     let go = module(dir.path(), "go", Some("libs/sub"), "ex.org/sub", SUB);
-    let windows = "//go:build windows\n\npackage p\n\nfunc w(b Box) { b.Calc() }\n";
+    let windows = "//go:build windows\n\npackage p\n\nfunc w() { calc() }\n";
     write_file(&dir.path().join("src"), "libs/sub/p/w.go", windows);
 
-    let name = "scip-typescript npm web 1.0.0 src/`box.ts`/Box#Calc().";
-    let doc = enc_doc("src/box.ts", "typescript", &[enc_occ(&[2, 2, 6], name, 1)]);
+    let name = "scip-typescript npm web 1.0.0 src/`box.ts`/calc().";
+    let doc = enc_doc(
+        "src/box.ts",
+        "typescript",
+        &[enc_occ(&[0, 16, 20], name, 1)],
+    );
     let scip = enc_index("scip-typescript", "1", &[doc]);
     fs::write(dir.path().join("web.scip"), &scip).unwrap();
-    let text = "export class Box {\n\n  Calc() {}\n}\n";
+    let text = "export function calc() {}\n";
     write_file(&dir.path().join("src"), "web/src/box.ts", text);
     let web = json!({
         "repo": "t/repo", "target": "web", "commit": COMMIT, "indexer": "scip-typescript",
@@ -296,13 +300,13 @@ fn an_unread_go_file_says_nothing_about_a_typescript_name() {
         view: "v",
         repo: "t/repo",
         file: "web/src/box.ts",
-        line: 3,
-        column: 3,
+        line: 1,
+        column: 17,
         encoding: None,
         limit: 50,
         cursor: None,
     };
     let answer = run_refs(&store, &request, &AuthorizedScope::unrestricted_local()).unwrap();
     assert_eq!(answer["symbols"][0]["definition"]["file"], "web/src/box.ts");
-    assert_eq!(answer["coverage"], "indexed_scope", "{answer}");
+    assert_eq!(answer["gaps"][0]["code"], "SKIPPED_FILE_MATCH", "{answer}");
 }
