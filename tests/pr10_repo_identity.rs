@@ -1028,4 +1028,12 @@ fn one_manifest_can_hold_repos_of_several_hosts() {
     web["host"] = json!(1);
     let bad = world.write("bad", "github.com", vec![api, web]);
     assert!(ingest(&world.store, &bad, None).is_err());
+
+    // Version 1 has local repos only.
+    let commit = "1".repeat(40);
+    let target = json!({"repo": "a/b", "host": "github.com", "commit": commit, "target": "t"});
+    let old = json!({"version": 1, "view": "old", "targets": [target]});
+    std::fs::write(&bad, old.to_string()).unwrap();
+    let error = ingest(&world.store, &bad, None).unwrap_err().to_string();
+    assert!(error.contains("version 2"), "{error}");
 }
