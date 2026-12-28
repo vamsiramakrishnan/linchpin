@@ -1,9 +1,9 @@
 [package]
 name = "linchpin"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Linchpin 0.5.0 (Rust): Cross-Repository Symbol, Build-Pin & Delivery Verification"
+description = "Linchpin 0.6.0 (Rust): Cross-Repository Symbol, Build-Pin & Delivery Verification"
 
 [[bin]]
 name = "linchpin"

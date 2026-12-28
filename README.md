@@ -1,4 +1,4 @@
-# Linchpin 0.5.0 (Rust)
+# Linchpin 0.6.0 (Rust)
 
 Cross-repository symbol, build-pin, and delivery verification engine with epistemic gap tracking, zero-oracle authorization, isolated mutation testing, and signed 3-axis release receipts.
 
