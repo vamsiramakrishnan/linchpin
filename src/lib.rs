@@ -6,6 +6,7 @@ pub mod artifact_store;
 pub mod auth;
 pub mod checks;
 pub mod engine;
+pub mod facts;
 pub mod ingestion;
 pub mod mcp;
 pub mod model;
