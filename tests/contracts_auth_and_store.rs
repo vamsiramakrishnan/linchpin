@@ -28,8 +28,6 @@ type HmacSha256 = Hmac<Sha256>;
 const REPO_NAMES: [&str; 4] = ["org/r0", "org/r1", "org/r2", "org/r3"];
 const ABSENT_IDX: usize = 99;
 const BAD_COMMIT: &str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
-const SHA_V1: &str = "1111111111111111111111111111111111111111";
-const SHA_V2: &str = "2222222222222222222222222222222222222222";
 const POLICY_SECRET: &[u8] = b"contract-test-hmac-secret";
 const POLICY_EPOCH: &str = "ep-contract-1";
 const ALL_OPS: [Operation; 5] = [
@@ -282,11 +280,11 @@ fn build_graph_stores(g: &GeneratedGraph) -> BuiltStores {
                 "deployment.environment.name": "prod"
             },
             "pins": pins_obj,
-            "files": { fid.clone(): SHA_V1 },
+            "files": { fid.clone(): "a".repeat(64) },
             "gaps": [],
         });
         let mut row_v2 = row_v1.clone();
-        row_v2["files"] = json!({ fid.clone(): SHA_V2 });
+        row_v2["files"] = json!({ fid.clone(): "b".repeat(64) });
 
         let mut edges = vec![checked_edge(
             repo_symbol(i),

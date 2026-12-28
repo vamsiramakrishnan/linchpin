@@ -594,7 +594,7 @@ fn pr6_c7_truncated_sig_and_access_modifier_narrowing_promote_to_build_impact() 
             "version": 1, "view": view,
             "targets": [
                 {"repo": "example/api", "target": "ts", "commit": commit, "status": "indexed", "batch": api_b, "files": {f_api: fsha}, "gaps": []},
-                {"repo": "example/web", "target": "ts", "commit": C1, "status": "indexed", "batch": "bw", "pins": {"example/api": commit}, "files": {f_web: "w".repeat(64)}, "gaps": []},
+                {"repo": "example/web", "target": "ts", "commit": C1, "status": "indexed", "batch": "bw", "pins": {"example/api": commit}, "files": {f_web: "c".repeat(64)}, "gaps": []},
             ]
         })
     };

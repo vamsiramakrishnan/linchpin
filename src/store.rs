@@ -1,21 +1,23 @@
-//! Immutable batch storage with bundled C SQLite, atomic view pointers (B7),
-//! and an in-memory Roaring bitmap reverse-postings index for scoped intersection.
+//! The catalog: views, atomic view pointers (B7), repo names, and which fact file holds each
+//! batch. The facts themselves are in immutable files (`crate::facts`), which every store answers
+//! queries from in the same way.
 
+use crate::blobs::FactFiles;
+use crate::facts::{FactFile, FactSource};
 use crate::model::{
-    canonical, parse_scip_symbol, part, symbol_join_key, symbol_package_key, Batch, Edge, Gap,
-    LinchpinError, Result,
+    canonical, directory_key, part, Batch, Edge, Gap, LinchpinError, PackageVersionsMap, Result,
+    SkippedFileRecord, SymbolMeta,
 };
 use crate::repos::{RepoDirectory, RepoName, RepoRecord};
 use jiff::Timestamp;
 use r2d2::{ManageConnection, Pool};
 use r2d2_sqlite::SqliteConnectionManager;
-use roaring::RoaringBitmap;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::RwLock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionStats {
@@ -30,9 +32,6 @@ pub struct PointerInfo {
     pub view: String,
     pub updated_at: String,
 }
-
-pub type PackageKey = (String, String, String);
-pub type PackageVersionsMap = BTreeMap<PackageKey, BTreeSet<String>>;
 
 pub trait Store: Send + Sync {
     fn publish(
@@ -54,6 +53,23 @@ pub trait Store: Send + Sync {
     ) -> Result<PointerInfo>;
     fn get_pointer(&self, alias: &str) -> Result<PointerInfo>;
     fn rollback_pointer(&self, alias: &str, target_view: Option<&str>) -> Result<PointerInfo>;
+    /// The facts of one batch. An unknown batch is an error, never an empty answer.
+    fn facts(&self, batch_id: &str) -> Result<Arc<FactFile>>;
+
+    /// The batches among `batch_ids`, each once and in order, that may hold an edge leaving one of
+    /// `nodes` (arriving, when `reverse`) or metadata about one. It may name too many, but leaving
+    /// one out hides facts.
+    fn candidates(
+        &self,
+        batch_ids: &[String],
+        _nodes: &[String],
+        _reverse: bool,
+    ) -> Result<Vec<String>> {
+        Ok(distinct(batch_ids))
+    }
+
+    /// Edges leaving one of `nodes`, or arriving at one when `reverse`, sorted by source, kind,
+    /// destination, proof and batch.
     fn lookup(
         &self,
         batch_ids: &[String],
@@ -61,62 +77,90 @@ pub trait Store: Send + Sync {
         reverse: bool,
         kinds: Option<&[&str]>,
         limit: usize,
-    ) -> Result<Vec<(String, Edge)>>;
-    /// Returns candidate batch IDs holding inbound `references` edges matching `symbol`
-    /// after Roaring bitmap intersection `incoming(hash(join_key(symbol))) ∩ selected_batches`.
-    /// Callers MUST always post-check the full versionless join key bytes on fetched edges.
-    fn candidate_ref_batches(
-        &self,
-        selected_batches: &[String],
-        _symbol: &str,
-    ) -> Result<Vec<String>> {
-        Ok(selected_batches.to_vec())
+    ) -> Result<Vec<(String, Edge)>> {
+        if nodes.is_empty() || kinds == Some(&[]) || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        for id in self.candidates(batch_ids, nodes, reverse)? {
+            let edges = self.facts(&id)?.lookup(nodes, reverse, kinds)?;
+            found.extend(edges.into_iter().map(|e| (id.clone(), e)));
+        }
+        Ok(first_edges(found, limit))
     }
+
     /// Returns distinct observed SCIP versions per `(scheme, manager, package_name)` referenced
     /// in a single consumer batch (used for C-3 multi-version disambiguation).
-    fn batch_package_versions(&self, _batch_id: &str) -> Result<PackageVersionsMap> {
-        Ok(PackageVersionsMap::new())
+    fn batch_package_versions(&self, batch_id: &str) -> Result<PackageVersionsMap> {
+        Ok(self.facts(batch_id)?.package_versions().clone())
     }
+
     fn symbol_meta_by_join_keys(
         &self,
-        _batch_ids: &[String],
-        _join_keys: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        Ok(Vec::new())
+        batch_ids: &[String],
+        join_keys: &[String],
+    ) -> Result<Vec<(String, SymbolMeta)>> {
+        let keys: BTreeSet<&String> = join_keys.iter().collect();
+        collect(self, &self.candidates(batch_ids, join_keys, false)?, |f| {
+            let found = keys.iter().map(|key| f.symbol_meta(key));
+            found.filter_map(Result::transpose).collect()
+        })
     }
+
     fn symbol_meta_by_enclosing(
         &self,
-        _batch_ids: &[String],
-        _enclosing_types: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        Ok(Vec::new())
+        batch_ids: &[String],
+        enclosing_types: &[String],
+    ) -> Result<Vec<(String, SymbolMeta)>> {
+        let types = enclosing_types.iter().map(String::as_str).collect();
+        let ids = self.candidates(batch_ids, enclosing_types, false)?;
+        collect(self, &ids, |f| f.symbol_metas_by_enclosing(&types))
     }
+
+    /// This and the next method open every batch, because the directory lists only packages.
     fn symbol_meta_by_method_names(
         &self,
-        _batch_ids: &[String],
-        _method_names: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        Ok(Vec::new())
+        batch_ids: &[String],
+        method_names: &[String],
+    ) -> Result<Vec<(String, SymbolMeta)>> {
+        let names: BTreeSet<&String> = method_names.iter().collect();
+        collect(self, &distinct(batch_ids), |f| {
+            let mut out = Vec::new();
+            for name in &names {
+                out.extend(f.symbol_metas_by_method(name)?);
+            }
+            out.sort_by(|a, b| a.join_key.cmp(&b.join_key));
+            Ok(out)
+        })
     }
-    fn symbol_meta_with_embeds(
-        &self,
-        _batch_ids: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        Ok(Vec::new())
+
+    fn symbol_meta_with_embeds(&self, batch_ids: &[String]) -> Result<Vec<(String, SymbolMeta)>> {
+        collect(
+            self,
+            &distinct(batch_ids),
+            FactFile::symbol_metas_with_embeds,
+        )
     }
+
     fn symbol_meta_by_files(
         &self,
-        _batch_ids: &[String],
-        _file_nodes: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        Ok(Vec::new())
+        batch_ids: &[String],
+        file_nodes: &[String],
+    ) -> Result<Vec<(String, SymbolMeta)>> {
+        let files = file_nodes.iter().map(String::as_str).collect();
+        let ids = self.candidates(batch_ids, file_nodes, false)?;
+        collect(self, &ids, |f| f.symbol_metas_by_file(&files))
     }
+
     fn skipped_files_for_batches(
         &self,
-        _batch_ids: &[String],
-    ) -> Result<Vec<(String, crate::model::SkippedFileRecord)>> {
-        Ok(Vec::new())
+        batch_ids: &[String],
+    ) -> Result<Vec<(String, SkippedFileRecord)>> {
+        collect(self, &distinct(batch_ids), |f| {
+            Ok(f.skipped_files().to_vec())
+        })
     }
+
     /// Returns unique indexed target rows across immutable views matching `(repo, commit)`
     /// (1a lookup seam for Decision A2 exact-commit pin verification before 1b catalog).
     fn find_indexed_targets_for_commit(&self, _repo: &str, _commit: &str) -> Result<Vec<Value>> {
@@ -130,13 +174,41 @@ pub trait Store: Send + Sync {
     }
 }
 
-fn symbol_hash_u64(symbol: &str) -> u64 {
-    let mut hasher = Sha256::new();
-    hasher.update(symbol.as_bytes());
-    let out = hasher.finalize();
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&out[..8]);
-    u64::from_le_bytes(bytes)
+fn distinct(ids: &[String]) -> Vec<String> {
+    let ids: BTreeSet<&String> = ids.iter().collect();
+    ids.into_iter().cloned().collect()
+}
+
+/// What `read` finds in each batch, with the batch it came from.
+fn collect<T>(
+    store: &(impl Store + ?Sized),
+    batch_ids: &[String],
+    read: impl Fn(&FactFile) -> Result<Vec<T>>,
+) -> Result<Vec<(String, T)>> {
+    let mut out = Vec::new();
+    for id in batch_ids {
+        let found = read(&*store.facts(id)?)?;
+        out.extend(found.into_iter().map(|t| (id.clone(), t)));
+    }
+    Ok(out)
+}
+
+/// The first `limit` edges by source, kind, destination, proof and batch.
+fn first_edges(mut edges: Vec<(String, Edge)>, limit: usize) -> Vec<(String, Edge)> {
+    fn ends(e: &(String, Edge)) -> (&str, &str, &str) {
+        (&e.1.src, &e.1.kind, &e.1.dst)
+    }
+    edges.sort_unstable_by(|a, b| ends(a).cmp(&ends(b)));
+    // Comparing proofs is slow, so only edges with equal ends that may be returned pay for it.
+    let last = limit.checked_sub(1).and_then(|i| edges.get(i));
+    if let Some(end) = last.map(|last| edges.partition_point(|e| ends(e) <= ends(last))) {
+        edges.truncate(end);
+    }
+    for same in edges.chunk_by_mut(|a, b| ends(a) == ends(b)) {
+        same.sort_by_cached_key(|(id, e)| (canonical(&e.proof), id.clone()));
+    }
+    edges.truncate(limit);
+    edges
 }
 
 fn validate_alias(alias: &str) -> Result<()> {
@@ -148,82 +220,9 @@ fn validate_alias(alias: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
-struct RoaringPostings {
-    batch_to_ord: HashMap<String, u32>,
-    ord_to_batch: Vec<String>,
-    incoming_refs: HashMap<u64, RoaringBitmap>,
-    loaded_batches: BTreeSet<String>,
-}
-
-impl RoaringPostings {
-    fn sync(&mut self, conn: &Connection) -> Result<()> {
-        let mut stmt = conn.prepare("SELECT id FROM batches ORDER BY id")?;
-        let all_ids: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let new_ids: Vec<String> = all_ids
-            .into_iter()
-            .filter(|bid| !self.loaded_batches.contains(bid))
-            .collect();
-        if new_ids.is_empty() {
-            return Ok(());
-        }
-        let mut staged_ords: Vec<(String, u32)> = Vec::new();
-        let mut bid_map: HashMap<&str, u32> = HashMap::new();
-        for (next_ord, bid) in (self.ord_to_batch.len() as u32..).zip(new_ids.iter()) {
-            staged_ords.push((bid.clone(), next_ord));
-            bid_map.insert(bid.as_str(), next_ord);
-        }
-        let ids_json = canonical(&new_ids);
-        let mut rstmt = conn.prepare(
-            "SELECT dst, batch FROM facts
-             WHERE kind = 'references' AND batch IN (SELECT value FROM json_each(?1))",
-        )?;
-        let rrows = rstmt.query_map([ids_json], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        let mut staged_refs: Vec<(u64, u32)> = Vec::new();
-        for row in rrows {
-            let (dst, bid) = row?;
-            if let Some(&ord) = bid_map.get(bid.as_str()) {
-                staged_refs.push((symbol_hash_u64(&symbol_join_key(&dst)), ord));
-            }
-        }
-        for (bid, ord) in staged_ords {
-            self.batch_to_ord.insert(bid.clone(), ord);
-            self.ord_to_batch.push(bid.clone());
-            self.loaded_batches.insert(bid);
-        }
-        for (h, ord) in staged_refs {
-            self.incoming_refs.entry(h).or_default().insert(ord);
-        }
-        Ok(())
-    }
-
-    fn intersect(&self, selected: &[String], symbol: &str) -> Vec<String> {
-        let Some(incoming) = self
-            .incoming_refs
-            .get(&symbol_hash_u64(&symbol_join_key(symbol)))
-        else {
-            return Vec::new();
-        };
-        let mut sel_bitmap = RoaringBitmap::new();
-        for bid in selected {
-            if let Some(&ord) = self.batch_to_ord.get(bid) {
-                sel_bitmap.insert(ord);
-            }
-        }
-        let hit = incoming & sel_bitmap;
-        hit.iter()
-            .filter_map(|ord| self.ord_to_batch.get(ord as usize).cloned())
-            .collect()
-    }
-}
-
 pub struct SQLiteStore {
     pool: Pool<SqliteConnectionManager>,
-    postings: RwLock<RoaringPostings>,
+    files: FactFiles,
 }
 
 impl SQLiteStore {
@@ -264,16 +263,16 @@ impl SQLiteStore {
         } else {
             ensure_schema(&mut first)?;
         }
+        // SQLite's own answer, because a `file:` URI can spell a path in many ways.
+        let database = first.path().filter(|p| !p.is_empty()).map(Path::new);
+        let files = FactFiles::new(database);
         let pool = Pool::builder()
             .max_size(8)
             .min_idle(Some(1))
             .build(manager)
             .map_err(|e| LinchpinError::Storage(format!("sqlite pool error: {e}")))?;
         drop(first);
-        Ok(Self {
-            pool,
-            postings: RwLock::new(RoaringPostings::default()),
-        })
+        Ok(Self { pool, files })
     }
 
     pub fn open_memory() -> Result<Self> {
@@ -290,7 +289,28 @@ impl SQLiteStore {
         )?;
         Ok(Self {
             pool,
-            postings: RwLock::new(RoaringPostings::default()),
+            files: FactFiles::new(None),
+        })
+    }
+
+    fn write_facts(&self, id: &str, manifest: &Value, batch: &Batch) -> Result<WrittenBatch> {
+        let targets = manifest["targets"].as_array().into_iter().flatten();
+        let row = { targets }
+            .find(|t| t["batch"] == id)
+            .ok_or_else(|| LinchpinError::Usage(format!("no target uses batch {id}")))?;
+        let facts = FactFile::build(&FactSource::from_row(row, batch)?)?;
+        let encoded = facts.encode()?;
+        // Read it back as a later query will, since the batch is gone once this returns.
+        if FactFile::verify(&encoded.bytes, &encoded.sha256)? != facts {
+            return Err(LinchpinError::Storage(format!(
+                "fact file for {id} does not hold what was written"
+            )));
+        }
+        self.files.put(&encoded)?;
+        Ok(WrittenBatch {
+            batch: id.to_string(),
+            directory: facts.directory_keys()?,
+            sha256: encoded.sha256,
         })
     }
 
@@ -310,7 +330,7 @@ fn query_opt<T: rusqlite::types::FromSql>(
 }
 
 /// Written to `PRAGMA user_version`. Raise it whenever stored IDs or tables change.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Whether the database is new and needs its tables. One that another version wrote is refused:
 /// its IDs differ, so queries would miss facts without saying so.
@@ -339,16 +359,13 @@ fn ensure_schema(conn: &mut Connection) -> Result<()> {
         return Ok(());
     }
     tx.execute_batch(
-        "CREATE TABLE batches(id TEXT PRIMARY KEY);
-         CREATE TABLE facts(
-             batch TEXT REFERENCES batches(id), src TEXT, kind TEXT, dst TEXT, proof TEXT,
-             PRIMARY KEY (src, kind, dst, proof, batch)
-         ) WITHOUT ROWID;
-         CREATE INDEX inbound ON facts(dst, kind, src, batch);
-         CREATE TABLE symbol_join_keys(
-             join_key TEXT NOT NULL,
-             symbol TEXT NOT NULL,
-             PRIMARY KEY (join_key, symbol)
+        "CREATE TABLE batches(id TEXT PRIMARY KEY, facts_sha256 TEXT NOT NULL);
+         -- Which batches to open for a package, repo or other node (`FactFile::directory_keys`).
+         CREATE TABLE directory(
+             key TEXT NOT NULL,
+             reverse INTEGER NOT NULL,
+             batch TEXT NOT NULL REFERENCES batches(id),
+             PRIMARY KEY (key, reverse, batch)
          ) WITHOUT ROWID;
          CREATE TABLE views(name TEXT PRIMARY KEY, body TEXT NOT NULL);
          CREATE TABLE view_pointers(
@@ -363,44 +380,6 @@ fn ensure_schema(conn: &mut Connection) -> Result<()> {
              new_view TEXT NOT NULL,
              updated_at TEXT NOT NULL
          );
-         CREATE TABLE symbol_meta(
-             batch TEXT NOT NULL REFERENCES batches(id),
-             join_key TEXT NOT NULL,
-             symbol TEXT NOT NULL,
-             kind INTEGER NOT NULL,
-             signature TEXT NOT NULL,
-             doc_sig TEXT NOT NULL,
-             enclosing_type TEXT NOT NULL,
-             method_name TEXT NOT NULL,
-             embedded_types TEXT NOT NULL,
-             def_file TEXT NOT NULL,
-             ast_hash TEXT NOT NULL,
-             access_modifier TEXT NOT NULL,
-             sig_truncated INTEGER NOT NULL,
-             PRIMARY KEY (batch, join_key)
-         ) WITHOUT ROWID;
-         CREATE INDEX sm_enclosing ON symbol_meta(batch, enclosing_type);
-         CREATE INDEX sm_file ON symbol_meta(batch, def_file);
-         CREATE INDEX sm_method ON symbol_meta(batch, method_name);
-         CREATE TABLE skipped_files(
-             batch TEXT NOT NULL REFERENCES batches(id),
-             path TEXT NOT NULL,
-             language TEXT NOT NULL,
-             reason TEXT NOT NULL,
-             package_name TEXT NOT NULL,
-             imports TEXT NOT NULL,
-             identifiers TEXT NOT NULL,
-             flags TEXT NOT NULL,
-             PRIMARY KEY (batch, path)
-         ) WITHOUT ROWID;
-         CREATE TABLE batch_pkg_versions(
-             batch TEXT NOT NULL REFERENCES batches(id),
-             scheme TEXT NOT NULL,
-             manager TEXT NOT NULL,
-             package_name TEXT NOT NULL,
-             version TEXT NOT NULL,
-             PRIMARY KEY (batch, scheme, manager, package_name, version)
-         ) WITHOUT ROWID;
          CREATE TABLE repos(
              repo_key TEXT PRIMARY KEY,
              host TEXT NOT NULL,
@@ -510,6 +489,29 @@ fn swap_pointer(
     })
 }
 
+/// Whether view `name` already holds exactly `body`. A name in use for anything else is an error.
+fn is_published(conn: &Connection, name: &str, body: &str) -> Result<bool> {
+    if query_opt::<i64>(conn, "SELECT 1 FROM view_pointers WHERE alias = ?", name)?.is_some() {
+        return Err(LinchpinError::Usage(format!(
+            "immutable view name collides with existing pointer alias: {name:?}"
+        )));
+    }
+    match query_opt::<String>(conn, "SELECT body FROM views WHERE name = ?", name)? {
+        Some(existing) if existing == body => Ok(true),
+        Some(_) => Err(LinchpinError::Usage(format!(
+            "immutable view already exists: {name}"
+        ))),
+        None => Ok(false),
+    }
+}
+
+/// A batch whose fact file is stored and which the catalog does not list yet.
+struct WrittenBatch {
+    batch: String,
+    sha256: String,
+    directory: BTreeSet<(String, bool)>,
+}
+
 impl Store for SQLiteStore {
     fn publish(
         &self,
@@ -519,106 +521,36 @@ impl Store for SQLiteStore {
     ) -> Result<()> {
         part(name)?;
         let body = canonical(manifest);
-        let mut conn = self.conn()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if query_opt::<i64>(&tx, "SELECT 1 FROM view_pointers WHERE alias = ?", name)?.is_some() {
-            return Err(LinchpinError::Usage(format!(
-                "immutable view name collides with existing pointer alias: {name:?}"
-            )));
-        }
-        if let Some(existing) =
-            query_opt::<String>(&tx, "SELECT body FROM views WHERE name = ?", name)?
-        {
-            if existing != body {
-                return Err(LinchpinError::Usage(format!(
-                    "immutable view already exists: {name}"
-                )));
-            }
+        if is_published(&*self.conn()?, name, &body)? {
             return Ok(());
         }
-        for (bid, batch) in batches {
-            if tx.execute("INSERT OR IGNORE INTO batches(id) VALUES (?)", [bid])? > 0 {
-                let mut stmt = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO facts(batch, src, kind, dst, proof) VALUES (?, ?, ?, ?, ?)",
-                )?;
-                let mut jk_stmt = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO symbol_join_keys(join_key, symbol) VALUES (?, ?)",
-                )?;
-                let mut seen_syms: std::collections::HashSet<&str> =
-                    std::collections::HashSet::new();
-                let mut pkg_versions: BTreeSet<(String, String, String, String)> = BTreeSet::new();
-                for e in &batch.edges {
-                    stmt.execute(params![bid, e.src, e.kind, e.dst, canonical(&e.proof)])?;
-                    if e.src.starts_with("scip:") && seen_syms.insert(e.src.as_str()) {
-                        jk_stmt.execute(params![symbol_join_key(&e.src), e.src])?;
-                    }
-                    if e.dst.starts_with("scip:") && seen_syms.insert(e.dst.as_str()) {
-                        jk_stmt.execute(params![symbol_join_key(&e.dst), e.dst])?;
-                    }
-                    if e.kind == "references" && e.dst.starts_with("scip:") {
-                        if let (Some(pk), Some(parsed)) =
-                            (symbol_package_key(&e.dst), parse_scip_symbol(&e.dst))
-                        {
-                            pkg_versions.insert((pk.0, pk.1, pk.2, parsed.version.to_string()));
-                        }
-                    }
-                }
-                if !pkg_versions.is_empty() {
-                    let mut pv_stmt = tx.prepare_cached(
-                        "INSERT OR IGNORE INTO batch_pkg_versions(batch, scheme, manager, package_name, version)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                    )?;
-                    for (scheme, manager, package_name, version) in pkg_versions {
-                        pv_stmt.execute(params![bid, scheme, manager, package_name, version])?;
-                    }
-                }
-                if !batch.symbol_meta.is_empty() {
-                    let mut sm_stmt = tx.prepare_cached(
-                        "INSERT OR IGNORE INTO symbol_meta(
-                             batch, join_key, symbol, kind, signature, doc_sig,
-                             enclosing_type, method_name, embedded_types,
-                             def_file, ast_hash, access_modifier, sig_truncated
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    )?;
-                    for m in &batch.symbol_meta {
-                        let emb = serde_json::to_string(&m.embedded_types)?;
-                        sm_stmt.execute(params![
-                            bid,
-                            m.join_key,
-                            m.symbol,
-                            m.kind,
-                            m.signature,
-                            m.doc_sig,
-                            m.enclosing_type,
-                            m.method_name,
-                            emb,
-                            m.def_file,
-                            m.ast_hash,
-                            m.access_modifier,
-                            if m.sig_truncated { 1i64 } else { 0i64 },
-                        ])?;
-                    }
-                }
-                if !batch.skipped_files.is_empty() {
-                    let mut sf_stmt = tx.prepare_cached(
-                        "INSERT OR IGNORE INTO skipped_files(
-                             batch, path, language, reason, package_name,
-                             imports, identifiers, flags
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    )?;
-                    for sf in &batch.skipped_files {
-                        sf_stmt.execute(params![
-                            bid,
-                            sf.path,
-                            sf.language,
-                            sf.reason,
-                            sf.package_name,
-                            serde_json::to_string(&sf.imports)?,
-                            serde_json::to_string(&sf.identifiers)?,
-                            serde_json::to_string(&sf.flags)?,
-                        ])?;
-                    }
-                }
+        // Write the files first and without the database lock. A crash leaves at most unused files,
+        // never a row that names a missing one.
+        let mut written = Vec::new();
+        for (id, batch) in batches {
+            let known = query_opt::<i64>(&*self.conn()?, "SELECT 1 FROM batches WHERE id = ?", id)?;
+            if known.is_none() {
+                written.push(self.write_facts(id, manifest, batch)?);
+            }
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Another process may have published while this one wrote its files.
+        if is_published(&tx, name, &body)? {
+            return Ok(());
+        }
+        for new in written {
+            let added = tx.execute(
+                "INSERT OR IGNORE INTO batches(id, facts_sha256) VALUES (?1, ?2)",
+                params![new.batch, new.sha256],
+            )?;
+            if added == 0 {
+                continue;
+            }
+            let mut insert = tx
+                .prepare_cached("INSERT INTO directory(key, reverse, batch) VALUES (?1, ?2, ?3)")?;
+            for (key, reverse) in new.directory {
+                insert.execute(params![key, reverse, new.batch])?;
             }
         }
         for target in manifest
@@ -770,307 +702,31 @@ impl Store for SQLiteStore {
         Ok(info)
     }
 
-    fn lookup(
+    fn facts(&self, batch_id: &str) -> Result<Arc<FactFile>> {
+        let sql = "SELECT facts_sha256 FROM batches WHERE id = ?";
+        let sha256: String = query_opt(&*self.conn()?, sql, batch_id)?
+            .ok_or_else(|| LinchpinError::Storage(format!("unknown batch {batch_id}")))?;
+        self.files.get(&sha256)
+    }
+
+    fn candidates(
         &self,
         batch_ids: &[String],
         nodes: &[String],
         reverse: bool,
-        kinds: Option<&[&str]>,
-        limit: usize,
-    ) -> Result<Vec<(String, Edge)>> {
-        if batch_ids.is_empty() || nodes.is_empty() || kinds == Some(&[]) || limit == 0 {
-            return Ok(Vec::new());
-        }
-        let side = if reverse { "dst" } else { "src" };
-        let conn = self.conn()?;
-        let mut expanded: BTreeSet<String> = nodes.iter().cloned().collect();
-        if nodes.iter().any(|n| n.starts_with("scip:")) {
-            let keys: Vec<String> = nodes
-                .iter()
-                .filter(|n| n.starts_with("scip:"))
-                .map(|n| symbol_join_key(n))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let mut kstmt = conn.prepare_cached(
-                "SELECT symbol FROM symbol_join_keys
-                 WHERE join_key IN (SELECT value FROM json_each(?1))",
-            )?;
-            let syms = kstmt.query_map([canonical(&keys)], |r| r.get::<_, String>(0))?;
-            for sym in syms {
-                expanded.insert(sym?);
-            }
-        }
-        let expanded_vec: Vec<String> = expanded.into_iter().collect();
-        let kinds_json = kinds.map(canonical);
-        let sql = format!(
-            "SELECT batch, src, kind, dst, proof FROM facts
-             WHERE {side} IN (SELECT value FROM json_each(?1))
-               AND batch IN (SELECT value FROM json_each(?2))
-               AND (?3 IS NULL OR kind IN (SELECT value FROM json_each(?3)))
-             ORDER BY src, kind, dst, proof, batch LIMIT ?4"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let raw_rows: Vec<(String, String, String, String, String)> = stmt
-            .query_map(
-                params![
-                    canonical(&expanded_vec),
-                    canonical(&batch_ids),
-                    kinds_json,
-                    limit as i64
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )?
-            .collect::<rusqlite::Result<_>>()?;
-        raw_rows
-            .into_iter()
-            .map(|(bid, src, kind, dst, ps)| {
-                Ok((bid, Edge::new(src, kind, dst, serde_json::from_str(&ps)?)))
-            })
-            .collect()
-    }
-
-    fn batch_package_versions(&self, batch_id: &str) -> Result<PackageVersionsMap> {
-        let conn = self.conn()?;
-        let mut out = PackageVersionsMap::new();
-        let mut stmt = conn.prepare_cached(
-            "SELECT scheme, manager, package_name, version
-                 FROM batch_pkg_versions
-                 WHERE batch = ?1",
-        )?;
-        let rows = stmt.query_map([batch_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (scheme, manager, pkg_name, ver) = row?;
-            out.entry((scheme, manager, pkg_name))
-                .or_default()
-                .insert(ver);
-        }
-        Ok(out)
-    }
-
-    fn candidate_ref_batches(
-        &self,
-        selected_batches: &[String],
-        symbol: &str,
     ) -> Result<Vec<String>> {
-        if selected_batches.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn()?;
-        if !self.postings.is_poisoned() && selected_batches.len() <= 32 {
-            let warm = self.postings.read().ok().is_some_and(|p| {
-                selected_batches
-                    .iter()
-                    .all(|b| p.loaded_batches.contains(b))
-            });
-            if !warm {
-                let jk = symbol_join_key(symbol);
-                let mut q = conn.prepare_cached(
-                    "SELECT DISTINCT batch FROM facts
-                     WHERE kind = 'references'
-                       AND dst IN (SELECT symbol FROM symbol_join_keys WHERE join_key = ?1)
-                       AND batch IN (SELECT value FROM json_each(?2))
-                     ORDER BY batch",
-                )?;
-                let rows = q.query_map(params![jk, canonical(selected_batches)], |r| {
-                    r.get::<_, String>(0)
-                })?;
-                return rows
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(Into::into);
-            }
-        }
-        let mut stmt = conn.prepare_cached("SELECT id FROM batches ORDER BY id")?;
-        let all_ids: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        if let Ok(postings) = self.postings.read() {
-            if all_ids.iter().all(|b| postings.loaded_batches.contains(b)) {
-                return Ok(postings.intersect(selected_batches, symbol));
-            }
-        }
-        let (mut postings, was_poisoned) = match self.postings.write() {
-            Ok(g) => (g, false),
-            Err(poisoned) => (poisoned.into_inner(), true),
-        };
-        if was_poisoned {
-            *postings = RoaringPostings::default();
-        }
-        postings.sync(&conn)?;
-        let out = postings.intersect(selected_batches, symbol);
-        drop(postings);
-        if was_poisoned {
-            self.postings.clear_poison();
-        }
-        Ok(out)
-    }
-
-    fn symbol_meta_by_join_keys(
-        &self,
-        batch_ids: &[String],
-        join_keys: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        if batch_ids.is_empty() || join_keys.is_empty() {
-            return Ok(Vec::new());
-        }
+        let keys: BTreeSet<String> = nodes.iter().map(|n| directory_key(n)).collect();
         let conn = self.conn()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
-                    embedded_types, def_file, ast_hash, access_modifier, sig_truncated
-             FROM symbol_meta
-             WHERE batch IN (SELECT value FROM json_each(?1))
-               AND join_key IN (SELECT value FROM json_each(?2))
-             ORDER BY batch, join_key",
+            "SELECT DISTINCT batch FROM directory
+             WHERE key IN (SELECT value FROM json_each(?1))
+               AND reverse = ?2
+               AND batch IN (SELECT value FROM json_each(?3))
+             ORDER BY batch",
         )?;
-        let rows = stmt.query_map(
-            params![canonical(batch_ids), canonical(join_keys)],
-            map_meta_row,
-        )?;
-        collect_symbol_meta_rows(rows)
-    }
-
-    fn symbol_meta_by_enclosing(
-        &self,
-        batch_ids: &[String],
-        enclosing_types: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        if batch_ids.is_empty() || enclosing_types.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
-                    embedded_types, def_file, ast_hash, access_modifier, sig_truncated
-             FROM symbol_meta
-             WHERE batch IN (SELECT value FROM json_each(?1))
-               AND enclosing_type IN (SELECT value FROM json_each(?2))
-             ORDER BY batch, join_key",
-        )?;
-        let rows = stmt.query_map(
-            params![canonical(batch_ids), canonical(enclosing_types)],
-            map_meta_row,
-        )?;
-        collect_symbol_meta_rows(rows)
-    }
-
-    fn symbol_meta_by_method_names(
-        &self,
-        batch_ids: &[String],
-        method_names: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        if batch_ids.is_empty() || method_names.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
-                    embedded_types, def_file, ast_hash, access_modifier, sig_truncated
-             FROM symbol_meta
-             WHERE batch IN (SELECT value FROM json_each(?1))
-               AND method_name IN (SELECT value FROM json_each(?2))
-             ORDER BY batch, join_key",
-        )?;
-        let rows = stmt.query_map(
-            params![canonical(batch_ids), canonical(method_names)],
-            map_meta_row,
-        )?;
-        collect_symbol_meta_rows(rows)
-    }
-
-    fn symbol_meta_with_embeds(
-        &self,
-        batch_ids: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        if batch_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
-                    embedded_types, def_file, ast_hash, access_modifier, sig_truncated
-             FROM symbol_meta
-             WHERE batch IN (SELECT value FROM json_each(?1))
-               AND embedded_types != '[]'
-             ORDER BY batch, join_key",
-        )?;
-        let rows = stmt.query_map([canonical(batch_ids)], map_meta_row)?;
-        collect_symbol_meta_rows(rows)
-    }
-
-    fn symbol_meta_by_files(
-        &self,
-        batch_ids: &[String],
-        file_nodes: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        if batch_ids.is_empty() || file_nodes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
-                    embedded_types, def_file, ast_hash, access_modifier, sig_truncated
-             FROM symbol_meta
-             WHERE batch IN (SELECT value FROM json_each(?1))
-               AND def_file IN (SELECT value FROM json_each(?2))
-             ORDER BY batch, join_key",
-        )?;
-        let rows = stmt.query_map(
-            params![canonical(batch_ids), canonical(file_nodes)],
-            map_meta_row,
-        )?;
-        collect_symbol_meta_rows(rows)
-    }
-
-    fn skipped_files_for_batches(
-        &self,
-        batch_ids: &[String],
-    ) -> Result<Vec<(String, crate::model::SkippedFileRecord)>> {
-        if batch_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT batch, path, language, reason, package_name, imports, identifiers, flags
-             FROM skipped_files
-             WHERE batch IN (SELECT value FROM json_each(?1))
-             ORDER BY batch, path",
-        )?;
-        let rows = stmt.query_map([canonical(batch_ids)], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (batch, path, language, reason, package_name, imports_s, idents_s, flags_s) = row?;
-            out.push((
-                batch,
-                crate::model::SkippedFileRecord {
-                    path,
-                    language,
-                    reason,
-                    package_name,
-                    imports: serde_json::from_str(&imports_s)?,
-                    identifiers: serde_json::from_str(&idents_s)?,
-                    flags: serde_json::from_str(&flags_s)?,
-                },
-            ));
-        }
-        Ok(out)
+        let args = params![canonical(&keys), reverse, canonical(batch_ids)];
+        let found = stmt.query_map(args, |r| r.get(0))?;
+        Ok(found.collect::<rusqlite::Result<_>>()?)
     }
 
     fn find_indexed_targets_for_commit(&self, repo: &str, commit: &str) -> Result<Vec<Value>> {
@@ -1123,146 +779,9 @@ impl Store for SQLiteStore {
     }
 }
 
-type RawMetaRow = (
-    String,
-    String,
-    String,
-    i32,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    i64,
-);
-
-fn map_meta_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMetaRow> {
-    Ok((
-        r.get::<_, String>(0)?,
-        r.get::<_, String>(1)?,
-        r.get::<_, String>(2)?,
-        r.get::<_, i32>(3)?,
-        r.get::<_, String>(4)?,
-        r.get::<_, String>(5)?,
-        r.get::<_, String>(6)?,
-        r.get::<_, String>(7)?,
-        r.get::<_, String>(8)?,
-        r.get::<_, String>(9)?,
-        r.get::<_, String>(10)?,
-        r.get::<_, String>(11)?,
-        r.get::<_, i64>(12)?,
-    ))
-}
-
-fn collect_symbol_meta_rows<I>(rows: I) -> Result<Vec<(String, crate::model::SymbolMeta)>>
-where
-    I: Iterator<Item = rusqlite::Result<RawMetaRow>>,
-{
-    let mut out = Vec::new();
-    for row in rows {
-        let (
-            batch,
-            join_key,
-            symbol,
-            kind,
-            signature,
-            doc_sig,
-            enclosing_type,
-            method_name,
-            emb,
-            def_file,
-            ast_hash,
-            access_modifier,
-            sig_truncated,
-        ) = row?;
-        let embedded_types: Vec<String> = serde_json::from_str(&emb)?;
-        out.push((
-            batch,
-            crate::model::SymbolMeta {
-                symbol,
-                join_key,
-                kind,
-                signature,
-                doc_sig,
-                enclosing_type,
-                method_name,
-                embedded_types,
-                def_file,
-                ast_hash,
-                access_modifier,
-                sig_truncated: sig_truncated != 0,
-            },
-        ));
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn poisoned_sqlite_postings_rebuilds_from_sqlite_and_clears_poison() {
-        let store = SQLiteStore::open_memory().unwrap();
-        let sym = "scip:test pkg 1.0 a().";
-        let batch = Batch {
-            edges: vec![Edge::new(
-                "file:demo/a//index.ts",
-                "references",
-                sym,
-                json!({}),
-            )],
-            gaps: vec![],
-            ..Default::default()
-        };
-        let manifest = json!({"targets": [{"batch": "b1", "repo": "demo/a", "target": "ts"}]});
-        store
-            .publish(
-                "v1",
-                &manifest,
-                &BTreeMap::from([("b1".to_string(), batch)]),
-            )
-            .unwrap();
-
-        let _ = std::thread::scope(|s| {
-            s.spawn(|| {
-                let mut g = store.postings.write().unwrap();
-                // Insert bogus loaded batch entry without populating postings to simulate torn state.
-                g.loaded_batches.insert("b1".to_string());
-                panic!("intentional postings poison");
-            })
-            .join()
-        });
-        assert!(store.postings.is_poisoned());
-
-        let got = store
-            .candidate_ref_batches(&["b1".to_string()], sym)
-            .unwrap();
-        assert_eq!(got, vec!["b1".to_string()]);
-        assert!(!store.postings.is_poisoned());
-    }
-
-    #[test]
-    fn a_first_lookup_does_not_load_every_posting() {
-        let store = SQLiteStore::open_memory().unwrap();
-        let sym = "scip:test pkg 1.0 a().";
-        let batch = Batch {
-            edges: vec![Edge::new("file:demo/a//a.ts", "references", sym, json!({}))],
-            ..Default::default()
-        };
-        let manifest = json!({"targets": [{"batch": "b1", "repo": "demo/a", "target": "ts"}]});
-        let batches = BTreeMap::from([("b1".to_string(), batch)]);
-        store.publish("v1", &manifest, &batches).unwrap();
-        *store.postings.write().unwrap() = Default::default();
-
-        let got = store.candidate_ref_batches(&["b1".to_string()], sym);
-        assert_eq!(got.unwrap(), ["b1"]);
-        assert!(store.postings.read().unwrap().loaded_batches.is_empty());
-    }
 
     #[test]
     fn jiff_timestamp_formats_rfc3339_micros_utc() {

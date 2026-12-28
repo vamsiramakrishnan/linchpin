@@ -294,7 +294,7 @@ pub trait BlobStore: Send + Sync {
 | `petgraph` (`src/primitives.rs`) | Reuse for transitive Go embeds & iterative re-export closure |
 | `reqwest` 0.12 (`rustls-tls`) | Reuse via a **shared** `reqwest::Client` (fix `src/search.rs:274` per-call client creation) |
 | `src/syntax.rs` (`tree-sitter`) | Reuse for Go/TS/TSX/Python/Rust AST/signature hashing & history (note: no Java or C/C++ grammars exist yet; align grammar crate versions) |
-| `roaring` (`Cargo.toml:36`) | **Remove in PR 12** once `package_directory` replaces `RoaringPostings` |
+| `roaring` | Removed in PR 12. A table that maps packages to fact files replaces it |
 | `tokio` (`Cargo.toml:48`) | Add `fs`, `io-util`, `sync` features as needed in `1b` |
 | New crates (run 1-day `cargo deny` + `#![forbid(unsafe_code)]` spike before `1b`) | Thin `rustls`-only picks: `tokio-postgres` (no macro proc-crates), minimal `object_store` (or SigV4/GCS over `reqwest`), `zstd` (check pure-Rust/advisory status vs `ruzstd`), `ed25519-dalek` (unify offline provenance & future cross-org receipts), `git` CLI via `process-wrap` (not `git2`/`gix`), and `cosign` binary vs pure-Rust Sigstore verifier |
 
@@ -515,6 +515,21 @@ Across Postgres and S3/GCS (no 2PC):
    - Delete `fact_blobs` row after bucket delete succeeds.
    - Also prune Git keep-refs (`refs/linchpin/pinned/<repo_key>/<sha>`) only when no retained view or receipt references `<sha>`.
    - **Test-only fault hooks:** Injectable `Clock` trait and `PreCommitCrashHook` for Milestone `1b` GC/crash acceptance tests.
+
+### Local store, as built
+
+The first PR 12 steps keep one SQLite database and put fact files in `<database>.blobs/sha256/<hex>.lpf`. Two tables replace the old fact tables:
+
+- `batches(id, facts_sha256)`: which file holds each batch.
+- `directory(key, reverse, batch)`: which batches to open for a node. The key is the package of a symbol, the repo of a file, or the node itself. `reverse` separates edges that arrive at the node from those that leave it, so looking up a definition does not open every consumer.
+
+The rules that keep answers honest:
+
+- Files are written and synced before the row that names them is committed. A crash can leave unused files, never a row that names a missing one.
+- A missing or damaged file fails the query. It is never read as an empty one.
+- `publish` reads each file back and compares it with the facts before storing it.
+
+Two limits remain. Lookups by method name or embedded type open every file in the view, because the directory lists only packages. Unused files stay until garbage collection exists.
 
 ### Lookups across repos & hot packages
 

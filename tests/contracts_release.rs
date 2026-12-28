@@ -11,7 +11,7 @@ use linchpin::store::{SQLiteStore, Store};
 use proptest::prelude::*;
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -403,20 +403,20 @@ fn run_cli_verify_pr_unsigned(
         .unwrap()
 }
 
+/// Publish `targets` as they are, however odd, over batches that already exist.
 fn publish_synthetic_view(store: &SQLiteStore, view_name: &str, targets: Value) {
-    let mut batches = BTreeMap::new();
-    for t in targets.as_array().into_iter().flatten() {
-        if let Some(bid) = t.get("batch").and_then(Value::as_str) {
-            batches
-                .entry(bid.to_string())
-                .or_insert_with(Batch::default);
-        }
-    }
-    let manifest = json!({
-        "view": view_name,
-        "targets": targets,
-    });
-    store.publish(view_name, &manifest, &batches).unwrap();
+    let ids = targets.as_array().unwrap().iter();
+    let ids: BTreeSet<&str> = ids.filter_map(|t| t["batch"].as_str()).collect();
+    let evidence = |id| json!({"repo": "@supply", "target": id, "status": "evidence", "batch": id});
+    let holders: Vec<Value> = ids.iter().map(evidence).collect();
+    let batches = ids.iter().map(|id| (id.to_string(), Batch::default()));
+    let name = format!("{view_name}_batches");
+    let manifest = json!({"view": name, "targets": holders});
+    store.publish(&name, &manifest, &batches.collect()).unwrap();
+    let manifest = json!({"view": view_name, "targets": targets});
+    store
+        .publish(view_name, &manifest, &BTreeMap::new())
+        .unwrap();
 }
 
 // --- 1. Property tests ---

@@ -8,11 +8,10 @@
 //! reproduce its proof exactly. Any other edge is stored verbatim in `METADATA`.
 
 use crate::model::{
-    canonical, file_id, parse_scip_symbol, repo_id, sha256_hex, symbol_join_key,
-    symbol_package_key, write_join_key, Batch, Edge, LinchpinError, Result, SkippedFileRecord,
-    SymbolMeta,
+    canonical, directory_key, file_id, parse_scip_symbol, repo_id, sha256_hex, symbol_join_key,
+    symbol_package_key, write_join_key, Batch, Edge, LinchpinError, PackageVersionsMap, Result,
+    SkippedFileRecord, SymbolMeta,
 };
-use crate::store::PackageVersionsMap;
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -685,6 +684,11 @@ impl<'a> FactSource<'a> {
                 .ok_or_else(|| LinchpinError::Usage(format!("target row has no {key}")))
         };
         let repo_key = text("repo")?;
+        // Supply and runtime evidence belongs to no commit.
+        let indexed_commit = match row["status"].as_str() {
+            Some("evidence") => String::new(),
+            _ => text("commit")?,
+        };
         let mut files = BTreeMap::new();
         for (node, sha) in row["files"].as_object().into_iter().flatten() {
             let (Some(path), Some(sha)) = (path_in_repo(&repo_key, node), sha.as_str()) else {
@@ -709,7 +713,7 @@ impl<'a> FactSource<'a> {
         Ok(Self {
             metadata: Metadata {
                 target: text("target")?,
-                indexed_commit: text("commit")?,
+                indexed_commit,
                 indexer: indexer.to_string(),
                 indexer_version: version.to_string(),
                 inputs_sha256: row["inputs"].as_str().map(String::from),
@@ -730,7 +734,7 @@ pub struct EncodedFacts {
 }
 
 /// A decoded, fully verified fact file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FactFile {
     metadata: Metadata,
     other_edges: Vec<(String, String, String, String)>,
@@ -1102,60 +1106,134 @@ impl FactFile {
             .collect()
     }
 
-    /// Edges leaving `node`, or arriving at it when `reverse`. A SCIP node matches every version
-    /// of its symbol, as `Store::lookup` does.
-    pub fn lookup(&self, node: &str, reverse: bool) -> Result<Vec<Edge>> {
-        let key = symbol_join_key(node);
+    fn metas_where(&self, wanted: impl Fn(usize) -> bool) -> Result<Vec<SymbolMeta>> {
+        let rows = 0..self.metas.len();
+        rows.filter(|row| wanted(*row))
+            .map(|row| self.meta(row))
+            .collect()
+    }
+
+    /// Metadata of the members of the given types, which are named by join key.
+    pub fn symbol_metas_by_enclosing(&self, types: &BTreeSet<&str>) -> Result<Vec<SymbolMeta>> {
+        self.metas_where(|row| types.contains(self.metas.text[ENCLOSING_TYPE].get(row)))
+    }
+
+    pub fn symbol_metas_with_embeds(&self) -> Result<Vec<SymbolMeta>> {
+        self.metas_where(|row| !self.metas.embedded(row).is_empty())
+    }
+
+    /// Metadata of the symbols defined in the given files.
+    pub fn symbol_metas_by_file(&self, files: &BTreeSet<&str>) -> Result<Vec<SymbolMeta>> {
+        let docs: BTreeSet<u32> = files.iter().filter_map(|f| self.document(f)).collect();
+        self.metas_where(|row| docs.contains(&self.metas.def_doc.get(row)))
+    }
+
+    /// The id of the document that a file node names.
+    fn document(&self, node: &str) -> Option<u32> {
+        let path = path_in_repo(&self.metadata.repo_key, node)?;
+        let at = self.documents.binary_search_by(|d| d.path.cmp(&path));
+        at.ok().map(|doc| doc as u32)
+    }
+
+    /// Edges leaving any of `nodes`, or arriving at one when `reverse`, limited to `kinds` if
+    /// given. A SCIP node matches every version of its symbol. The order is not defined.
+    pub fn lookup(
+        &self,
+        nodes: &[String],
+        reverse: bool,
+        kinds: Option<&[&str]>,
+    ) -> Result<Vec<Edge>> {
+        let wants = |kind: &str| kinds.is_none_or(|k| k.contains(&kind));
+        let symbol_end = if reverse { "references" } else { "defined_in" };
+        let file_end = if reverse { "defined_in" } else { "references" };
+        let keys: BTreeSet<String> = nodes.iter().map(|n| symbol_join_key(n)).collect();
         let mut out = Vec::new();
-        let versions = if node.starts_with("scip:") {
-            self.versions(node)
-        } else {
-            0..0
-        };
-        for id in versions {
-            for i in self.occurrences_of.get(id) {
-                let o = self.occurrences.get(i as usize);
-                if o.is_definition() != reverse {
-                    out.push(self.occurrence_edge(&o)?);
+        for key in keys.iter().filter(|k| k.starts_with("scip")) {
+            for id in self.versions(key) {
+                if wants(symbol_end) {
+                    for i in self.occurrences_of.get(id) {
+                        let o = self.occurrences.get(i as usize);
+                        if o.is_definition() != reverse {
+                            out.push(self.occurrence_edge(&o)?);
+                        }
+                    }
                 }
-            }
-            if reverse {
-                for i in self.implemented_by.get(id) {
-                    out.push(self.implements_edge(&self.implements[i as usize]));
+                if !wants("implements") {
+                    continue;
                 }
-            } else {
-                let start = self.implements.partition_point(|l| l.implementer < id);
-                let own = self.implements[start..]
-                    .iter()
-                    .take_while(|l| l.implementer == id);
-                out.extend(own.map(|l| self.implements_edge(l)));
+                if reverse {
+                    for i in self.implemented_by.get(id) {
+                        out.push(self.implements_edge(&self.implements[i as usize]));
+                    }
+                } else {
+                    let start = self.implements.partition_point(|l| l.implementer < id);
+                    let own = self.implements[start..]
+                        .iter()
+                        .take_while(|l| l.implementer == id);
+                    out.extend(own.map(|l| self.implements_edge(l)));
+                }
             }
         }
-        if let Some(path) = path_in_repo(&self.metadata.repo_key, node) {
-            if let Ok(doc) = self.documents.binary_search_by(|d| d.path.cmp(&path)) {
-                for o in self.occurrences.in_doc(doc as u32) {
+        for doc in keys.iter().filter_map(|k| self.document(k)) {
+            if wants(file_end) {
+                for o in self.occurrences.in_doc(doc) {
                     if o.is_definition() == reverse {
                         out.push(self.occurrence_edge(&o)?);
                     }
                 }
-                if reverse && self.documents[doc].included {
-                    out.push(self.includes_edge(&self.documents[doc])?);
-                }
+            }
+            let d = &self.documents[doc as usize];
+            if reverse && d.included && wants("includes") {
+                out.push(self.includes_edge(d)?);
             }
         }
-        if !reverse && node == repo_id(&self.metadata.repo_key)? {
+        if !reverse && wants("includes") && keys.contains(&repo_id(&self.metadata.repo_key)?) {
             for d in self.documents.iter().filter(|d| d.included) {
                 out.push(self.includes_edge(d)?);
             }
         }
-        for (src, kind, dst, proof) in &self.other_edges {
-            let side = if reverse { dst } else { src };
+        for (src, kind, dst, proof) in self.other_edges.iter().filter(|e| wants(&e.1)) {
             // Outside `scip:` ids, a join key is the id itself.
-            if symbol_join_key(side) == key {
+            if keys.contains(&symbol_join_key(if reverse { dst } else { src })) {
                 out.push(Edge::new(src, kind, dst, serde_json::from_str(proof)?));
             }
         }
         Ok(out)
+    }
+
+    /// The directory entries under which a store must list this file, with the direction of
+    /// `lookup` each is for. A missing entry would hide facts, so when in doubt this adds one.
+    pub fn directory_keys(&self) -> Result<BTreeSet<(String, bool)>> {
+        let repo = repo_id(&self.metadata.repo_key)?;
+        let mut keys = BTreeSet::from([(repo.clone(), false), (repo, true)]);
+        let mut add = |node: &str, reverse: bool| {
+            keys.insert((directory_key(node), reverse));
+        };
+        for (id, symbol) in (0u32..).zip(self.symbols.iter()) {
+            let mut roles = self
+                .occurrences_of
+                .get(id)
+                .map(|i| self.occurrences.get(i as usize).is_definition());
+            if roles.clone().any(|definition| definition) {
+                add(symbol, false);
+            }
+            if roles.any(|definition| !definition) {
+                add(symbol, true);
+            }
+        }
+        for l in &self.implements {
+            add(self.symbols.get(l.implementer as usize), false);
+            add(self.symbols.get(l.interface as usize), true);
+        }
+        for row in 0..self.metas.len() {
+            add(self.symbols.get(self.metas.symbol.get(row) as usize), false);
+            add(self.metas.text[ENCLOSING_TYPE].get(row), false);
+        }
+        for (src, _, dst, _) in &self.other_edges {
+            add(src, false);
+            add(dst, true);
+        }
+        Ok(keys)
     }
 
     /// Every edge in the file, in canonical order.

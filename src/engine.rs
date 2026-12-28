@@ -6,10 +6,10 @@ use crate::auth::AuthorizedScope;
 use crate::model::{
     decode_fixed, env_get, file_id, is_valid_edge_kind, parse_scip_symbol, repo_id, service_id,
     split_file_id, symbol_join_key, symbol_package_key, Edge, EpistemicCoverage, Gap,
-    LinchpinError, Operation, Result,
+    LinchpinError, Operation, PackageVersionsMap, Result,
 };
 use crate::repos::RepoDirectory;
-use crate::store::{PackageVersionsMap, SQLiteStore, Store};
+use crate::store::{SQLiteStore, Store};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -1044,28 +1044,20 @@ impl<'a> Investigation<'a> {
         }
     }
 
-    /// Roaring-bitmap-accelerated lookup for inbound `references` edges matching `symbol`'s
-    /// versionless join key, always followed by full join-key byte post-check and `checked`.
+    /// Every reference to `symbol`, in any version.
     pub fn take_symbol_refs(
         &mut self,
         symbol: &str,
         count: Option<usize>,
     ) -> Result<Vec<(String, Edge)>> {
-        let cand = self
-            .store
-            .candidate_ref_batches(&self.scip_batches, symbol)?;
-        if cand.is_empty() {
-            return Ok(Vec::new());
-        }
-        let want_key = symbol_join_key(symbol);
-        let nodes = vec![symbol.to_string()];
-        let rows = self.take(&nodes, true, Some(&["references"]), Some(&cand), count)?;
-        // Explicit full-join-key post-check against hash collisions.
-        let exact = rows
-            .into_iter()
-            .filter(|(_, e)| symbol_join_key(&e.dst) == want_key)
-            .collect();
-        Ok(exact)
+        let batches = self.scip_batches.clone();
+        self.take(
+            &[symbol.to_string()],
+            true,
+            Some(&["references"]),
+            Some(&batches),
+            count,
+        )
     }
 
     pub fn resolve(&mut self, symbols: &BTreeSet<String>) -> Result<()> {
@@ -2411,12 +2403,8 @@ impl<'a> Investigation<'a> {
         max_refs: usize,
         max_files: usize,
     ) -> Result<Vec<String>> {
-        let cand = self.store.candidate_ref_batches(&self.scip_batches, sym)?;
-        if cand.is_empty() {
-            return Ok(Vec::new());
-        }
         let raw = self.store.lookup(
-            &cand,
+            &self.scip_batches,
             &[sym.to_string()],
             true,
             Some(&["references"]),

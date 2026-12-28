@@ -574,6 +574,13 @@ fn sys_sigkill_during_ingest_leaves_old_or_complete_new_view() {
             sqlite_integrity_ok(&db_path),
             "SQLite integrity failed after SIGKILL at {delay_ms}ms"
         );
+        let conn = Connection::open(&db_path).unwrap();
+        let mut stmt = conn.prepare("SELECT facts_sha256 FROM batches").unwrap();
+        for sha in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            let sha = sha.unwrap();
+            let bytes = fs::read(format!("{db}.blobs/sha256/{sha}.lpf"));
+            assert_eq!(sha256_hex(&bytes.unwrap()), sha, "SIGKILL at {delay_ms}ms");
+        }
         let (code, v, err) = run_json(cli_cmd(db).args(["view", "demo"]));
         assert_eq!(code, 0, "view failed after SIGKILL at {delay_ms}ms: {err}");
         let got = v["targets"].as_array().unwrap().len();

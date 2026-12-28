@@ -340,6 +340,12 @@ impl IngestedMidRequest<'_> {
 }
 
 impl Store for IngestedMidRequest<'_> {
+    fn facts(
+        &self,
+        batch_id: &str,
+    ) -> linchpin::model::Result<std::sync::Arc<linchpin::facts::FactFile>> {
+        self.inner.facts(batch_id)
+    }
     fn view(&self, name: &str) -> Result<Value> {
         self.then_ingest(self.inner.view(name))
     }
