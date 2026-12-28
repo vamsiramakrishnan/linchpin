@@ -123,7 +123,7 @@ impl Writer {
 
 /// A length-prefixed list of `u32` values, read in place. Values of one field sit together, which
 /// is what lets zstd work, and nothing is copied when a file is opened.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Column {
     buf: Arc<Vec<u8>>,
     start: usize,
@@ -161,14 +161,8 @@ impl PartialEq for Column {
 }
 impl Eq for Column {}
 
-impl std::fmt::Debug for Column {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
-    }
-}
-
 /// A list of strings, stored as their lengths plus one run of text.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Strings {
     text: Arc<String>,
     start: usize,
@@ -215,12 +209,6 @@ impl PartialEq for Strings {
     }
 }
 impl Eq for Strings {}
-
-impl std::fmt::Debug for Strings {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
-    }
-}
 
 /// Reads a section front to back. Columns keep a handle on the section instead of a copy.
 struct Reader {
@@ -564,16 +552,15 @@ impl Occurrences {
 
 /// The first of `n` positions for which `before` is false. It must be true up to there only.
 fn partition(n: usize, before: impl Fn(usize) -> bool) -> usize {
-    let (mut low, mut high) = (0, n);
-    while low < high {
-        let mid = low + (high - low) / 2;
-        if before(mid) {
-            low = mid + 1;
-        } else {
-            high = mid;
+    // Take the largest steps first. Each power of two is tried once, so this always ends.
+    let mut start = 0;
+    for bit in (0..=n.checked_ilog2().unwrap_or(0)).rev() {
+        let next = start + (1 << bit);
+        if next <= n && before(next - 1) {
+            start = next;
         }
     }
-    low
+    start
 }
 
 /// Symbol metadata, one column per field and one row per symbol that has any.
@@ -1099,10 +1086,11 @@ impl FactFile {
         let row = partition(self.metas.len(), |row| {
             self.metas.symbol.get(row) < ids.start
         });
-        if row < self.metas.len() && ids.contains(&self.metas.symbol.get(row)) {
-            return self.meta(row).map(Some);
-        }
-        Ok(None)
+        let found = (row..self.metas.len()).next();
+        found
+            .filter(|row| ids.contains(&self.metas.symbol.get(*row)))
+            .map(|row| self.meta(row))
+            .transpose()
     }
 
     pub fn symbol_metas_by_method(&self, name: &str) -> Result<Vec<SymbolMeta>> {
@@ -1774,7 +1762,13 @@ mod tests {
         let good = facts();
         assert_eq!(reread(&good).unwrap(), good);
         type Damage = fn(&mut FactFile);
-        let breaks: [(&str, Damage); 23] = [
+        let breaks: [(&str, Damage); 25] = [
+            ("embedded types that go backwards", |f| {
+                edit(&mut f.metas.embedded_ends, |v| v[0] = 9);
+            }),
+            ("embedded types left out", |f| {
+                edit(&mut f.metas.embedded_ends, |v| v[1] = 1);
+            }),
             ("missing reference", |f| {
                 edit(&mut f.occurrences_of.items, |v| v.truncate(v.len() - 1));
                 edit(&mut f.occurrences_of.ends, |v| *v.last_mut().unwrap() -= 1);
@@ -1867,6 +1861,50 @@ mod tests {
             damage(&mut bad);
             assert!(reread(&bad).is_err(), "{what}");
         }
+    }
+
+    #[test]
+    fn partition_finds_every_boundary() {
+        for n in 0..20 {
+            for boundary in 0..=n {
+                assert_eq!(
+                    partition(n, |i| i < boundary),
+                    boundary,
+                    "{boundary} of {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_split_at_another_place_is_not_equal() {
+        let strings = |items: [&'static str; 2]| Strings::new(items).unwrap();
+        assert_eq!(strings(["ab", "c"]), strings(["ab", "c"]));
+        assert_ne!(strings(["ab", "c"]), strings(["a", "bc"]));
+    }
+
+    #[test]
+    fn metadata_is_found_for_exactly_the_symbols_that_have_it() {
+        let f = facts();
+        for (symbol, method) in [
+            ("scip:t go p v1 A#", ""),
+            ("scip:t go p v1 A#Run().", "Run"),
+        ] {
+            let meta = f.symbol_meta(symbol).unwrap().unwrap();
+            assert_eq!(
+                (meta.symbol.as_str(), meta.method_name.as_str()),
+                (symbol, method)
+            );
+            assert_eq!(meta.embedded_types, ["e"], "{symbol}");
+        }
+        // `B#` sorts after every symbol with metadata. Then drop the metadata of the first symbol.
+        assert_eq!(f.symbol_meta("scip:t go p v1 B#").unwrap(), None);
+        let mut without_first = f.clone();
+        without_first.metas.symbol = Column::new([1, 2]);
+        assert_eq!(
+            without_first.symbol_meta("scip:t go p v1 A#").unwrap(),
+            None
+        );
     }
 
     #[test]
