@@ -1,107 +1,95 @@
-# Linchpin 0.6.0 (Rust)
+# Linchpin
 
-Cross-repository symbol, build-pin, and delivery verification engine with epistemic gap tracking, zero-oracle authorization, isolated mutation testing, and signed 3-axis release receipts.
+Linchpin finds out who uses your code before you change it, across all the repositories you give it. If there is a repository or a file it couldn't check, it tells you which one.
 
-## Build & Verify
+It is a free, open-source command-line tool that you run yourself.
+
+## Why use it
+
+Say you own a function called `quote()` and three other repositories use it. You want to add a parameter. A text search finds every line that says "quote", including functions that only share the name. It also can't tell you that one repository still uses last year's version.
+
+Linchpin lists the exact places that use your function. Then it ends in one of two ways:
+
+- **Complete (exit code 0).** Everything it was given has been checked.
+- **Not complete (exit code 3).** Something couldn't be checked, and Linchpin names it. Your build can stop here.
+
+## Try the demo
+
+You need Git and Rust.
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-cargo build --release
-bash ci/rebuild.sh
-```
+git clone https://github.com/vamsiramakrishnan/linchpin
+cd linchpin && cargo build --release
 
-The release binary is compiled to `target/release/linchpin` with **`#![forbid(unsafe_code)]`** (0 `unsafe` blocks), zero `protoc` dependency (pure-Rust `prost` decoders), a pooled WAL SQLite catalog (`r2d2_sqlite`) + immutable fact files, `tree-sitter` AST analysis (TS/JS/TSX/Rust/Python/Go), `cap-std` confinement, `petgraph` wave/bisect graphs, `governor` rate limiting, `prometheus-client` metrics, `process-wrap` process groups, `schemars` MCP schemas, `serde_jcs`, `packageurl`, `subtle`, `tower-http`, `url`, and `serde_yaml_ng`.
-
-## Quickstart
-
-The facts live in a folder next to the database, here `/tmp/linchpin.sqlite.blobs`. Move or copy the two together.
-
-```bash
 export LINCHPIN_DB=/tmp/linchpin.sqlite
-
-# Ingest immutable fixture views
 ./target/release/linchpin ingest examples/demo.json
-./target/release/linchpin ingest examples/head.json --base demo
 
-# Pin-verified symbol references (exit 0: complete, 5 exact spans)
 ./target/release/linchpin refs --view demo --repo demo/shop \
   --file checkout.ts --line 4 --column 10 --encoding utf-16 --require-complete
-
-# Cross-repo PR impact across an older indexed pin (exit 0: indexed_scope, demo/shop in upgrade_impact)
-./target/release/linchpin diff demo head demo/pricing --brief --require-complete
-
-# Token-budgeted context capsule
-./target/release/linchpin capsule --view demo --focus demo/pricing/index.ts#quote
-
-# Atomic view pointer CAS & rollback
-./target/release/linchpin pointer set prod demo
-./target/release/linchpin pointer set prod head --expect demo
-./target/release/linchpin pointer rollback prod
-
-# Protected checks, presubmit, and signed 3-axis receipt / replay (HMAC fail-closed)
-export LINCHPIN_HMAC_KEY=dev-secret
-./target/release/linchpin check fmt lint unit
-./target/release/linchpin presubmit demo head demo/pricing --policy presubmit.toml --plan quality.toml --run
-./target/release/linchpin verify-pr demo demo demo/pricing --policy presubmit.toml --plan quality.toml --run
-./target/release/linchpin replay <receipt_id> --policy presubmit.toml --plan quality.toml
-
-# Changed-line mutation oracle (B4)
-./target/release/linchpin oracle --work-dir <dir> --target pricing/index.ts --base-file examples/pricing/index.ts -- node shop/checkout.mjs
-
-# Argo CD single-source rollout & B8 digest continuity gate (requires LINCHPIN_HMAC_KEY unless --allow-unsigned-local)
-./target/release/linchpin verify-rollout --project core --name pricing-prod --revision <40-hex-sha> --image <repo@sha256:...> --envelope <receipt.json> --app-file <argo.json>
 ```
 
-## Repo names
+The last command asks who uses the function on line 4 of `checkout.ts`. You should see five places: four in `checkout.ts` and one in `preview.ts`. The answer says `"coverage":"indexed_scope"`, which means the list is complete.
 
-Repos are named `host/path`, for example `github.com/acme/api` or `gitlab.com/group/sub/api`. A name without a host is local: `demo/shop` is `local/demo/shop`. Version 2 manifests set the host:
+Next: [use it on your own code](docs/getting-started.md).
 
-```json
-{
-  "version": 2,
-  "view": "main",
-  "host": "github.com",
-  "targets": [
-    {
-      "repo": "acme/web",
-      "host_repo_id": "123456789",
-      "target": "web",
-      "commit": "<40-hex>",
-      "pins": {"github.com/acme/api": "<40-hex>"}
-    }
-  ]
-}
-```
+## What you can do with it
 
-`host_repo_id` is the host's own ID for the repo, as a string. With it, a renamed repo keeps its history. Node IDs look like `repo:github.com/acme/web` and `file:github.com/acme/web//src/index.ts`.
+| You want to | Command |
+| --- | --- |
+| See who uses a function, type or field | `refs` |
+| Find a function by name | `search` |
+| See what a change affects in other repositories | `diff` |
+| Learn what to merge first when a change spans repositories | `wave` |
+| Find tests that still pass when your changed lines are broken | `oracle` |
+| Run the checks you choose, and sign the result | `verify-pr` |
+| Refuse an Argo CD deployment that doesn't match the signed result | `verify-rollout` |
+| Let a coding agent ask these questions | `mcp` |
 
-## Exit Codes
+Every command and exit code is in the [reference](docs/reference.md).
 
-| Code | Meaning |
-|------|---------|
-| `0` | Success (or complete `indexed_scope` when `--require-complete` is set, including verified older indexed pins reported in `upgrade_impact`) |
-| `1` | Execution failure, check/oracle failure, non-isomorphic replay, or I/O/storage error |
-| `2` | Invalid usage, schema/signature violation, missing HMAC key, path escape, or B8 rollout rejection |
-| `3` | Incomplete evidence (`partial`, `unindexed`, unindexed pinned commit `PIN_MISMATCH`, `UNPINNED_RANGE`, `MISSING_IMPLEMENTATION_LINK`, `SKIPPED_FILE_MATCH`) or presubmit fallback |
+## Use it with a coding agent
 
-## Warm Stdio MCP Server
-
-Configure an MCP client to spawn `linchpin mcp` against a read-only SQLite URI (`9` read-only tools: `view`, `query`, `diff`, `search`, `refs`, `linchpin_capsule`, `linchpin_overlay`, `linchpin_wave`, `linchpin_bisect`). Set `--workspace-root` or `LINCHPIN_WORKSPACE_ROOT` to enable `linchpin_overlay`:
+Linchpin works with agents that support MCP, such as Claude Code, Cursor and Antigravity. Add this to the agent's MCP settings, with your own paths:
 
 ```json
 {
   "mcpServers": {
     "linchpin": {
       "command": "/path/to/linchpin",
-      "args": ["mcp", "--workspace-root", "/path/to/workspace"],
-      "env": {
-        "LINCHPIN_DB": "file:/path/to/linchpin.sqlite?mode=ro"
-      }
+      "args": ["mcp"],
+      "env": { "LINCHPIN_DB": "file:/path/to/linchpin.sqlite?mode=ro" }
     }
   }
 }
 ```
 
-See [docs/designs/linchpin-0.3.0-architecture.md](docs/designs/linchpin-0.3.0-architecture.md) for invariants B1–B8 and Gates 1–4.
+The agent can ask questions, but it can't change anything through Linchpin.
+
+Does it help? We gave an agent 20 questions, with and without Linchpin. It found every place in 19 of 20 with it and 18 of 20 without, which is too close to call. The agent had all the code on its machine and could search it. We haven't yet tested an agent that has only one of the repositories. [Read the trials](docs/agent-trial.md).
+
+## How accurate is it?
+
+We asked for every use of 200 names in each of two open-source projects, and compared the lists with what code editors find.
+
+| Project | Complete lists | Of those, with something missing | Marked "not complete" | Usual answer time |
+| --- | --- | --- | --- | --- |
+| Prometheus (Go) | 171 | 0 | 29 | 48 ms (40 to 320) |
+| TypeORM (TypeScript) | 168 | 0 | 32 | 46 ms (39 to 514) |
+
+Names that are used widely get "not complete" more often. It was 5 of the 10 names in our [first agent trial](docs/agent-trial.md), and most often Go interfaces.
+
+Each question started a new Linchpin process on a 4-core cloud machine. Most of the time goes to opening the data file.
+
+## What it doesn't do yet
+
+- It shows what a change affects, but it can't yet tell you which of those projects will stop working. [We tried it](docs/agent-trial.md#a-harder-question-what-breaks).
+- It doesn't watch your repositories. You prepare the data and load it yourself.
+- It has been tested on large projects only in Go and TypeScript.
+- It keeps its data in one SQLite database on one machine.
+- It has no web page to search from, and no ready-made program to download.
+
+The plan is in [docs/plans/release-1.md](docs/plans/release-1.md).
+
+## Licence
+
+Apache 2.0. To work on Linchpin itself, start with [AGENTS.md](AGENTS.md) and [docs/DESIGN.md](docs/DESIGN.md).
