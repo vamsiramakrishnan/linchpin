@@ -327,7 +327,6 @@ impl Workshop<'_> {
             if let Some(branch) = branch {
                 self.git(&mirror, &["symbolic-ref", "HEAD", &branch])?;
             }
-            self.git(&mirror, &["worktree", "prune"])?;
         } else {
             // Rename it once it is whole, so that a stopped run leaves no half copy.
             let part = mirror.with_extension("part");
@@ -392,16 +391,19 @@ impl Workshop<'_> {
         }
         let part = dir.with_extension("part");
         clear(&part)?;
-        if let Some(parent) = part.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let to = part.to_string_lossy();
-        let args = [
-            "worktree", "add", "--quiet", "--force", "--detach", &to, commit,
-        ];
-        self.git(&self.mirror(source), &args)?;
-        // Without this link the folder holds plain files, and Go does not look for Git.
-        fs::remove_file(part.join(".git")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&part).map_err(|e| e.to_string())?;
+        // Two commits of one repository are written out at the same time, so each needs its own
+        // index. `git worktree add` shares files between them, and then one of the two can fail.
+        let index = part.join(".git");
+        let git_dir = format!("--git-dir={}", self.mirror(source).display());
+        let to = format!("--work-tree={}", part.display());
+        let hooks = "core.hooksPath=/dev/null";
+        let git = ["git", "-c", hooks, git_dir.as_str(), to.as_str()];
+        let read_tree = ["read-tree", "-u", "--reset", commit];
+        let own_index = [("GIT_INDEX_FILE", &*index.to_string_lossy())];
+        self.run(&[&git[..], &read_tree[..]].concat(), None, &own_index)?;
+        // Now the folder holds plain files, and Go does not look for Git.
+        fs::remove_file(&index).map_err(|e| e.to_string())?;
         fs::rename(&part, &dir).map_err(|e| e.to_string())?;
         Ok(dir)
     }
