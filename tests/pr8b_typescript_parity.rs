@@ -1274,6 +1274,7 @@ fn only_other_declarations_of_the_same_symbol_are_listed_as_overloads() {
     let save = "scip:scip-typescript npm @acme/app 1.0.0 `Repo.ts`/Repo#save().";
     let other_version = "scip:scip-typescript npm @acme/app 2.0.0 `Repo.ts`/Repo#save().";
     let once = "scip:scip-typescript npm @acme/app 1.0.0 `Repo.ts`/once().";
+    let init = "scip:scip-go gomod example.org/app v1.0.0 `example.org/app`/init().";
     let define = |symbol: &str, line: u32| {
         Edge::new(
             symbol,
@@ -1287,6 +1288,9 @@ fn only_other_declarations_of_the_same_symbol_are_listed_as_overloads() {
         define(save, 1),
         define(other_version, 2),
         define(once, 3),
+        // A Go file may declare `init` several times. Those are not overloads.
+        define(init, 5),
+        define(init, 6),
         Edge::new(
             file,
             "references",
@@ -1326,4 +1330,5 @@ fn only_other_declarations_of_the_same_symbol_are_listed_as_overloads() {
         overloads(5).is_empty(),
         "a call to a function declared once"
     );
+    assert!(overloads(6).is_empty(), "a Go init function");
 }

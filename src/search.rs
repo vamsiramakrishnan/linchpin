@@ -204,6 +204,21 @@ pub fn resolve_refs(
     resolve_refs_paged(work, bids, repo, file, line, column, encoding, None, "", "")
 }
 
+/// Whether the range in `proof` holds the zero-based `(line, column)`. An unreadable number counts as
+/// -1: a bad start still matches, and a bad end never does.
+fn range_holds(proof: &Value, cursor: (i64, i64)) -> bool {
+    let Some(range) = proof.get("range").and_then(Value::as_array) else {
+        return false;
+    };
+    let numbers: Vec<i64> = range.iter().map(|v| v.as_i64().unwrap_or(-1)).collect();
+    match numbers[..] {
+        [line, column, end_line, end_column] => {
+            (line, column) <= cursor && cursor < (end_line, end_column)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_refs_paged(
     work: &mut Investigation<'_>,
@@ -286,15 +301,7 @@ pub fn resolve_refs_paged(
     let mut anchors = Vec::new();
     let mut symbols = BTreeSet::new();
     for (bid, edge) in facts {
-        let Some(r) = edge.proof.get("range").and_then(Value::as_array) else {
-            continue;
-        };
-        if r.len() != 4 {
-            continue;
-        }
-        let start = (r[0].as_i64().unwrap_or(-1), r[1].as_i64().unwrap_or(-1));
-        let end = (r[2].as_i64().unwrap_or(-1), r[3].as_i64().unwrap_or(-1));
-        if start <= cursor && cursor < end {
+        if range_holds(&edge.proof, cursor) {
             let sym = if edge.kind == "defined_in" {
                 edge.src.clone()
             } else {
@@ -365,16 +372,8 @@ pub fn resolve_refs_paged(
                 .collect();
             if same_file_defs.len() > 1 {
                 for (b, e) in same_file_defs {
-                    if let Some(arr) = e.proof.get("range").and_then(Value::as_array) {
-                        if arr.len() == 4 {
-                            let start =
-                                (arr[0].as_i64().unwrap_or(-1), arr[1].as_i64().unwrap_or(-1));
-                            let end =
-                                (arr[2].as_i64().unwrap_or(-1), arr[3].as_i64().unwrap_or(-1));
-                            if start <= cursor && cursor < end {
-                                continue;
-                            }
-                        }
+                    if range_holds(&e.proof, cursor) {
+                        continue;
                     }
                     let rkey = e
                         .proof
