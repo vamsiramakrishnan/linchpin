@@ -32,7 +32,6 @@ quick-xml = "0.43"
 r2d2 = "0.8"
 r2d2_sqlite = "0.38"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 schemars = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -58,5 +57,6 @@ zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 http-body-util = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 proptest = "1"
 tower = { version = "0.5", features = ["util"] }

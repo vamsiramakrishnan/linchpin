@@ -21,7 +21,7 @@ use linchpin::ratchet;
 use linchpin::release::{
     replay, verify_argo_rollout, verify_pr, ArgoRolloutOptions, ReplayOptions, VerifyPrOptions,
 };
-use linchpin::search::{run_refs, run_search, run_zoekt_search, RefsRequest};
+use linchpin::search::{run_refs, search, RefsRequest, SearchMode, SearchRequest};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::PathBuf;
@@ -70,15 +70,18 @@ enum PointerAction {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Discover SCIP definition candidates or Zoekt text matches
+    /// Find definitions by name, or lines of any file by text or regular expression
     Search {
         text: String,
         #[arg(long)]
         view: String,
         #[arg(long)]
         repo: Option<String>,
+        #[arg(long, value_enum, default_value_t)]
+        mode: SearchMode,
+        /// Look only in files whose path contains this. For the modes text and regex
         #[arg(long)]
-        zoekt: bool,
+        path: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
         #[arg(long)]
@@ -445,18 +448,22 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
             text,
             view,
             repo,
-            zoekt,
+            mode,
+            path,
             limit,
             require_complete,
         } => {
             strict = require_complete;
             let store = open_store()?;
-            if zoekt {
-                run_zoekt_search(store.as_ref(), &view, &text, repo.as_deref(), limit, scope)
-                    .await?
-            } else {
-                run_search(store.as_ref(), &view, &text, repo.as_deref(), limit, scope)?
-            }
+            let request = SearchRequest {
+                view: &view,
+                text: &text,
+                mode,
+                repo: repo.as_deref(),
+                path: path.as_deref(),
+                limit,
+            };
+            search(store.as_ref(), &request, scope)?
         }
         Commands::Refs {
             view,

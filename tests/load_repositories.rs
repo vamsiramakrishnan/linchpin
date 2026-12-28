@@ -2,6 +2,7 @@
 //! `scip-go`: each module holds its map ready-made, and the stand-in fills in the commit.
 #![cfg(unix)]
 
+use linchpin::store::{SQLiteStore, Store};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
@@ -366,6 +367,30 @@ fn it_loads_repositories_with_the_older_versions_they_use() {
     let kept = world.checkouts();
     assert!(kept.contains(&app2) && kept.contains(&new) && kept.len() == 4);
     assert!(!kept.contains(&app1) && !kept.contains(&old));
+}
+
+#[test]
+fn the_text_of_what_it_loads_can_be_searched() {
+    let world = World::new();
+    write_file(&world.path("a/lib"), "docs/notes.md", "old notes");
+    world.commit("a/lib", &[lib(&["Calc"])]);
+    world.git("a/lib", &["tag", "v1.0.0"]);
+    write_file(&world.path("a/lib"), "docs/notes.md", "new notes");
+    world.save("a/lib");
+    world.commit("a/app", &[app(&[("ex.org/lib", "v1.0.0", "Calc")])]);
+    world.load(&["./a/lib", "./a/app"]);
+    let find = |view: &str| {
+        let out = world.linchpin(&["search", "notes", "--view", view, "--mode", "text"]);
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["gaps"], json!([]));
+        assert_eq!(answer["results"].as_array().unwrap().len(), 1);
+        answer["results"][0]["text"].as_str().unwrap().to_string()
+    };
+    assert_eq!(find("main"), "new notes");
+    let store = SQLiteStore::open(world.path("db.sqlite").to_str().unwrap()).unwrap();
+    let views = store.list_views().unwrap();
+    let older = views.iter().find(|v| v.starts_with("main-used-"));
+    assert_eq!(find(older.unwrap()), "old notes");
 }
 
 #[test]

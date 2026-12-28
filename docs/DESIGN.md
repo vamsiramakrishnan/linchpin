@@ -20,7 +20,6 @@ Search and navigation must be good enough to replace a basic Sourcegraph install
 
 **Out of scope**
 
-- A new text search engine. Linchpin uses Zoekt (run as a companion Go binary / sidecar, never compiled into Rust).
 - A new code-indexing format. Linchpin uses SCIP.
 - A hosted chat model. Users bring their own agent or model key.
 
@@ -86,7 +85,7 @@ Single sign-on, permission sync and audit logs stay in the open-source version (
 | `SKIPPED_FILE_MATCH` *(PR 5, new)* | Skipped source file mentions symbol, imports defining pkg in TS, or fails Go clearance | Yes |
 | `UNINDEXED_MENTION` *(PR 20, new)* | Unindexed repo mentions library/alias/re-exporter | Yes |
 | `UNCHECKABLE_REEXPORTER` *(PR 20, new)* | Re-exporting package cannot be inspected (unmirrored, unreadable, syntax error, dynamic import, or depth cap reached) | Yes |
-| `STALE_TEXT` *(PR 19, new)* | Zoekt shard commit does not match snapshot commit or timed out/errored | Yes |
+| `INCOMPLETE_TEXT` | Text of a repository was not loaded, a file is over 10 MiB, or the search ran out of time | Yes |
 | `HISTORY_TRUNCATED` *(PR 16, new)* | Shallow/imported repo stops before original history; never claim symbol originated there | Info / non-blocking for `refs`/`diff` |
 | `INTERNAL_LOCK_POISONED` | Poisoned lock guard on `ArtifactStore` (`src/store.rs`) | Yes |
 | `file_mismatch` / `unaccounted_files` / `invalid_provenance` *(job failure classes)* | Ingest/CI check rejects index before publishing | Target stays `UNINDEXED` (exit `3`) |
@@ -145,7 +144,7 @@ Linchpin may call an answer complete only after checking every place that could 
 
 - **Skipped files — Go (`PR 5`):** Check import of the defining package, exported vs unexported visibility, `reflect` / `go:generate` / `import "C"` usage, and embedded types. Under the currently locked rule, an embedded type that **is indexed** does not require a gap in a skipped file; emit `SKIPPED_FILE_MATCH` when the skipped file mentions the symbol name, embeds an unindexed type, or uses uncheckable reflection/codegen. *(Locked per **C-6**: add a Go rule only when backed by a compiler-proven miss, keeping partial answers `< 20%` in `verify-linchpin`.)*
 - **Skipped files — TypeScript (`PR 5`):** Keep `SKIPPED_FILE_MATCH` when a skipped file imports the defining package (or a known re-exporter), covering default imports (`import calc from '@acme/pricing'`) and structural object literals (`{ amount: 100 }`). Per **C-6**, when a TS interface gains or loses a member, follow references to its other members (`scip-typescript` records these at object literals).
-- **Unindexed repos — iterative re-export search (`PR 20`, no `NO_LOCKFILE` gap):** Never emit a gap solely for lacking a lockfile. Search the **exact snapshot commit tree in the Git mirror** (never Zoekt branch shards and never Sourcegraph) for the library's canonical alias set (package/module/distribution/import names from `package.json`, `go.mod`, `pyproject.toml`, npm aliases, `go.mod` `replace` targets), then iteratively search for every package that re-exports it (bounded cycle-safe worklist via `petgraph`) until nothing new appears. Emit `UNCHECKABLE_REEXPORTER` if a re-exporter is unmirrored, unreadable, has a syntax error, uses dynamic `import()`/`require()`, exceeds iteration cap, or if a checked file is oversized/binary/submodule.
+- **Unindexed repos — iterative re-export search (`PR 20`, no `NO_LOCKFILE` gap):** Never emit a gap solely for lacking a lockfile. Search the **exact snapshot commit tree in the Git mirror** (never Sourcegraph) for the library's canonical alias set (package/module/distribution/import names from `package.json`, `go.mod`, `pyproject.toml`, npm aliases, `go.mod` `replace` targets), then iteratively search for every package that re-exports it (bounded cycle-safe worklist via `petgraph`) until nothing new appears. Emit `UNCHECKABLE_REEXPORTER` if a re-exporter is unmirrored, unreadable, has a syntax error, uses dynamic `import()`/`require()`, exceeds iteration cap, or if a checked file is oversized/binary/submodule.
 
 Empirical motivation:
 - Prometheus (`e358251872`) defines 22,020 symbols; 89.5% never appear in its 38 skipped Go files (94.5% with Go import/visibility rules). Building for 7 more platforms would index only 21 of the 38 files.
@@ -204,7 +203,7 @@ flowchart TD
   web["Web UI (1d)"] --> query["Authorization & sync query engine"]
   mcp["MCP (stdio)"] --> query
   cli["CLI / CI"] --> query
-  query --> search["Zoekt companion / Sourcegraph (R3)"]
+  query --> search["Built-in text search / Sourcegraph (R3)"]
   query --> catalog["Async Catalog<br/>SQLite or Postgres"]
   query --> verify["Verification (checks, presubmit, receipts)"]
   verify --> catalog
@@ -234,11 +233,11 @@ Module map for Release 1 (`1b–1d`):
 - `src/catalog/{mod,sqlite,postgres}.rs` (async `Catalog` trait)
 - `src/blobs/{mod,local,s3}.rs` (async `BlobStore` trait)
 - `src/ingestion.rs`, `src/scip.rs`, `src/supply.rs`, `src/runtime.rs`, `src/import.rs`, `src/provenance.rs`
-- `src/engine.rs`, `src/search.rs`, `src/primitives.rs`, `src/syntax.rs`, `src/history.rs`, `src/mirror.rs`, `src/zoekt.rs`
+- `src/engine.rs`, `src/search.rs`, `src/primitives.rs`, `src/syntax.rs`, `src/history.rs`, `src/mirror.rs`, `src/text.rs`
 - `src/checks.rs`, `src/oracle.rs`, `src/presubmit.rs`, `src/ratchet.rs`, `src/release.rs`
 - `src/hosts/{mod,github,gitlab}.rs`, `src/api.rs`, `src/mcp.rs`, `src/web/`, `src/main.rs`
 
-*(Release 2 crate-split prerequisites recorded now: extract `changed_lines` & `AuthorizedScope` into leaf `core`; remove `From<rusqlite::Error>` from `src/model.rs:76`; move `open_store*` from `src/engine.rs:17` to `app`; move async `query_zoekt` out of sync `search.rs:265,445`; place `syntax.rs` & `ratchet.rs`; update `fuzz/Cargo.toml:15`, `.github/workflows/ci.yml:103`, and `ci/affected-fuzz-targets.sh:27-48`.)*
+*(Release 2 crate-split prerequisites recorded now: extract `changed_lines` & `AuthorizedScope` into leaf `core`; remove `From<rusqlite::Error>` from `src/model.rs:76`; move `open_store*` from `src/engine.rs:17` to `app`; place `syntax.rs` & `ratchet.rs`; update `fuzz/Cargo.toml:15`, `.github/workflows/ci.yml:103`, and `ci/affected-fuzz-targets.sh:27-48`.)*
 
 ### Async boundary, synchronous query engine (`1b`)
 
@@ -281,8 +280,8 @@ pub trait BlobStore: Send + Sync {
 
 ### Deployment topology (single-machine vs team install)
 
-- **Single-machine:** One `linchpin` binary (SQLite catalog, local disk `.lpf` blobs, local bare Git mirrors) + companion `zoekt-webserver` / `zoekt-git-index` binary (started by `docker compose` or spawned subprocess).
-- **Team install (`1b–1d`):** Multiple stateless `linchpin` server replicas share Postgres + S3/GCS `.lpf` blobs. Bare Git mirrors and Zoekt shards run either on a shared read-write-many volume or as a dedicated internal mirror+Zoekt service (or per-server local rebuild from hosts).
+- **Single-machine:** One `linchpin` binary (SQLite catalog, local disk `.lpf` blobs, local bare Git mirrors).
+- **Team install (`1b–1d`):** Multiple stateless `linchpin` server replicas share Postgres + S3/GCS `.lpf` blobs. Bare Git mirrors run either on a shared read-write-many volume or as a dedicated internal mirror service (or per-server local rebuild from hosts).
 
 ### Reuse / Remove plan (`Cargo.toml`, `deny.toml` `ignore = []`)
 
@@ -323,7 +322,7 @@ Three rounds on two cores, data in memory; all returned identical rows for ~3,00
 | Compressed source SCIP archives (for future format rebuilds) | Async `BlobStore` (`scip/sha256/<hex>.scip.zst`), tracked in `fact_blobs(kind='scip_source')` — **excluded** from the `< 10 MB` `.lpf` target limit |
 | Definitions for every past file version (`1c`) | Async `BlobStore` (`history/blob/<git_blob_id>.lpf`), retained via GC roots |
 | Commits, trees, and file contents | Bare Git mirrors (keep-refs `refs/linchpin/pinned/<repo_key>/<sha>`) |
-| Text index (`1c`) | Zoekt shards (companion binary) |
+| Text index (`1c`) | Compressed `.text` files next to the `.lpf` files, with a small index in the catalog |
 
 ### Byte-level `.lpf` v1 fact-file format (no deltas, no `mmap`)
 
@@ -738,10 +737,11 @@ linchpin import index.scip [index-no-tests.scip ...] \
 
 Hashes matching files (rejects dirty working tree or HEAD mismatch), computes `inputs_sha256` and sorted `scip_sha256s[]`, extracts lockfile pins, merges multiple SCIP files deterministically, and emits a Manifest v2 JSON. **Only post-merge protected-branch provenance verified via separate-job Sigstore (or scoped offline team key) marks the target `exact`.** PR builds remain `approximate` / unverified.
 
-### Text search (`Zoekt` in `PR 19`, `Sourcegraph` in `R3`)
+### Text search (built in, `Sourcegraph` in `R3`)
 
-- **Zoekt ACL fix (closes `F4`):** Parse user queries into an AST wrapped with an immutable chunked `repo:` allowlist filter (preventing `foo) or (repo:acme/secret` breakout and regex length blowup at 3,000+ repos), strip global `FileCount`, `Crashes`, and `FilesSkippedDueToCancellation`, truncate strictly post-filter, and return `STALE_TEXT` on shard commit mismatch or timeout/error.
-- **Sourcegraph (`R3`, optional; CI runs without it):** Always `approximate`, never used for negative clearance, caller's own token, never cross-user cached, timeout/error returns gap. *(Per **C-9**, the `TextSearch` trait is deferred to Release 3; Release 1 calls Zoekt directly.)*
+- **Built in (`src/text.rs`, closes `F4`):** Replaces the Zoekt companion server that this design first chose. A second server had to be installed, kept in step with every loaded commit, and trusted to hide repositories. Text now belongs to a commit in the catalog, so a search reads exactly the commits of its view, and only those that the caller may see. Files are packed in path order into compressed pieces of about 1 MiB. Each piece has a 32 KiB index of its three-letter groups, and only pieces that can match are opened. A piece ends at a file whose path decides it, so commits share most pieces. Results never count as evidence: coverage is `discovery_only` at best.
+- **Measured** on 69,045 files (1.7 GB on disk, 1,849 pieces, 189 MB stored) with 4 cores, seven runs each. Text that is nowhere took 39 to 208 ms for twelve different words, and 46 ms for the middle one. A word made of common letter groups takes longest, because more pieces may hold it and have to be opened. A regular expression that no index can narrow took 824 ms (809 to 881). Reading the index of every piece is the limit for text, and unpacking all pieces is the limit for regular expressions.
+- **Sourcegraph (`R3`, optional; CI runs without it):** Always `approximate`, never used for negative clearance, caller's own token, never cross-user cached, timeout/error returns gap. *(Per **C-9**, a `TextSearch` trait is deferred to Release 3.)*
 
 ## Security
 
@@ -765,8 +765,8 @@ Executed strictly in order (**1a → 1b → 1c → 1d**); full PR 0–22 tables,
 | --- | --- | --- |
 | **1a** | Cross-version SCIP symbol fix + correctness fixes on current single-crate codebase (no crate split) | **PR 0**, **PRs 1–8** (PR 1 finishes relative-manifest `parent()` fix; PR 7 carries Decision A2 after PRs 3–5) |
 | **1b** | Break `ArtifactStore` cycle (no 7-crate split — **PR 9 skipped**), host-aware identity (`//` + `host_repo_id`), complete immutable `.lpf` v1 (no deltas/tombstones — **PR 13 deferred**), async `Catalog` (SQLite + Postgres) & async `BlobStore` (local + S3/GCS) with sync query engine | **PRs 10–12** |
-| **1c** | Target inheritance, heads/freshness, Git mirrors + history, Zoekt text search, iterative re-export clearance, `linchpin import` + post-merge separate-job provenance | **PRs 14, 15, 16, 19, 20, 21** |
-| **1d** | GitHub (GraphQL poll + Check runs), GitLab (`git ls-remote` + commit status/MR comment), Web UI + minimal sequential mirror/Zoekt sync for `docker compose up` | **PRs 17, 18, 22** |
+| **1c** | Target inheritance, heads/freshness, Git mirrors + history, built-in text search, iterative re-export clearance, `linchpin import` + post-merge separate-job provenance | **PRs 14, 15, 16, 19, 20, 21** |
+| **1d** | GitHub (GraphQL poll + Check runs), GitLab (`git ls-remote` + commit status/MR comment), Web UI + minimal sequential mirror sync for `docker compose up` | **PRs 17, 18, 22** |
 
 Later releases: **R2** (7-crate split, scheduler, workers, recipes, agent build repair, coverage page), **R3** (server PR checks, link rules, Sourcegraph, breaking-change benchmark), **R4** (`wave` + `multi-gitter` + consumer trials), **R5** (Bitbucket, Java/Rust/.NET/C++, alerts, trends, Sourcegraph migration).
 
@@ -802,7 +802,6 @@ Later releases: **R2** (7-crate split, scheduler, workers, recipes, agent build 
 | New indexer version drops refs or links | Compare against `gopls`/`tsserver` on pinned repos before accepting a new version |
 | `.lpf` format changes | Retain compressed source SCIP archives (`scip/sha256/<hex>.scip.zst`) for offline rebuilds |
 | Agent-written rule adds false links | Require precision target (e.g., ≥95% on 50-item sample), keep `approximate`, drop below target |
-| Sourcegraph changes Zoekt direction | Pin Zoekt version and wrap behind companion boundary |
 | R1 scope (incl. Postgres + object storage) slips | Stage `1a → 1b → 1c → 1d` with green CI gates; PR 9 & PR 13 already deferred |
 
 ## Decisions
@@ -828,7 +827,7 @@ Later releases: **R2** (7-crate split, scheduler, workers, recipes, agent build 
 - [x] **C-6 (`F19`):** Add Go rules only with compiler-proven misses, keeping `verify-linchpin` partial `< 20%`; TS interface member add/remove follows references to its other members.
 - [x] **C-7 (`F20`):** No blanket TS inferred-return rule (`documentation[0]` holds it); body edits with truncated signatures count as possible impact; compare access modifiers via Tree-sitter.
 - [x] **C-8 (`F23`, `F37`):** Drop dependency interface hashes from R1 `inputs` hash, keeping same-repo dependency files; keep both `INPUTS_CHANGED` (normal change) and `INPUTS_MISMATCH` (wrong manifest claim).
-- [x] **C-9 (`F29`):** Defer `HostAdapter::publish` and `TextSearch` trait to R3 (call Zoekt directly); remove untested Antigravity SDK 0.1.24 Python snippet.
+- [x] **C-9 (`F29`):** Defer `HostAdapter::publish` and `TextSearch` trait to R3; remove untested Antigravity SDK 0.1.24 Python snippet.
 - [x] **C-10 (`F32`):** Keep fixed configurable 10-minute `heads` staleness window and return `last_checked_at` / `observed_at`.
 - [x] **C-11 (`release-1.md` setup step 3):** Add the 5 guidelines to `AGENTS.md` in the `verify-linchpin` PR.
 - [x] **C-12 (`F35`):** Server rejects v1 manifests and self-declared `verified: true` by default (local CLI only); Ed25519 receipts land in `1c`, removing HMAC in the same PR.

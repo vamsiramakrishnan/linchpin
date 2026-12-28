@@ -7,7 +7,7 @@ use crate::model::{ConfinedDir, LinchpinError, Operation, Result};
 use crate::primitives::{
     bisect, capsule, overlay, wave, CapsuleOptions, OverlayOptions, WaveOptions,
 };
-use crate::search::{run_refs, run_search, run_zoekt_search, RefsRequest};
+use crate::search::{run_refs, search, RefsRequest, SearchMode, SearchRequest};
 use crate::store::Store;
 use schemars::{schema_for, JsonSchema};
 use serde::Deserialize;
@@ -77,7 +77,10 @@ struct SearchArgs {
     #[serde(default)]
     repo: Option<String>,
     #[serde(default)]
-    zoekt: bool,
+    mode: SearchMode,
+    /// Look only in files whose path contains this. For `mode` text and regex.
+    #[serde(default)]
+    path: Option<String>,
     #[serde(default = "def_n::<20>")]
     #[schemars(range(min = 1, max = 200))]
     limit: usize,
@@ -187,7 +190,7 @@ pub fn tool_definitions() -> Value {
         ),
         tool_def::<SearchArgs>(
             "search",
-            "Discover SCIP definition candidates or Zoekt file matches inside a pinned view.",
+            "Find code in every loaded repository: definitions by name, or lines of any file by text or regular expression.",
         ),
         tool_def::<RefsArgs>(
             "refs",
@@ -217,7 +220,7 @@ fn parse_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T> {
         .map_err(|e| LinchpinError::Usage(format!("invalid tool arguments: {e}")))
 }
 
-async fn dispatch_tool(
+fn dispatch_tool(
     store: &dyn Store,
     name: &str,
     args: &Value,
@@ -260,11 +263,15 @@ async fn dispatch_tool(
         "search" => {
             let a: SearchArgs = parse_args(args)?;
             check_range("limit", a.limit, 1, 200)?;
-            if a.zoekt {
-                run_zoekt_search(store, &a.view, &a.text, a.repo.as_deref(), a.limit, scope).await
-            } else {
-                run_search(store, &a.view, &a.text, a.repo.as_deref(), a.limit, scope)
-            }
+            let request = SearchRequest {
+                view: &a.view,
+                text: &a.text,
+                mode: a.mode,
+                repo: a.repo.as_deref(),
+                path: a.path.as_deref(),
+                limit: a.limit,
+            };
+            search(store, &request, scope)
         }
         "refs" => {
             let a: RefsArgs = parse_args(args)?;
@@ -453,7 +460,7 @@ pub async fn run_mcp_io<R: BufRead, W: Write>(
                 let p = &req["params"];
                 let tname = p.get("name").and_then(Value::as_str).unwrap_or("");
                 let targs = p.get("arguments").unwrap_or(&Value::Null);
-                let res = match dispatch_tool(store, tname, targs, scope, workspace_root).await {
+                let res = match dispatch_tool(store, tname, targs, scope, workspace_root) {
                     Ok(val) => {
                         json!({"content": [{"type": "text", "text": serde_json::to_string(&val)?}], "structuredContent": val, "isError": false})
                     }

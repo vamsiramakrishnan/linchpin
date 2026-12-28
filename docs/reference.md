@@ -27,6 +27,7 @@ New here? Start with the [README](../README.md) and [Use Linchpin on your own co
 | Code | What it means | What to do |
 | --- | --- | --- |
 | `UNINDEXED` | A repository or file wasn't loaded. | Make its map again from the same commit, and load it. |
+| `INCOMPLETE_TEXT` | A text search didn't look everywhere: a repository's text wasn't loaded, a file is over 10 MiB, or the search ran out of time. | Load the repository with `linchpin load`, or name a repository or path to search. |
 | `PIN_MISMATCH` | A repository uses a version that isn't loaded. | Load that version, or correct `pins` in the manifest. |
 | `UNVERIFIED_BINDING` | The manifest doesn't say which version is used. | Add it to `pins`. |
 | `UNMATCHED_PACKAGE_REFERENCE` | Someone uses a name from a compiled file of this npm package, such as `dist/index.d.ts`. It is probably the name you asked about, but the maps don't prove it. | Look at the named file. |
@@ -213,6 +214,23 @@ Two fields on a repository's entry in `targets` join these to your code: `purl` 
 `blast` finds everything that depends on a name, however many steps away. `deps` goes the other way, and `path` finds the links between two names.
 
 These answers have only been tried on small examples.
+
+## Search for text
+
+```bash
+linchpin search --view main "retry_limit" --mode text
+```
+
+| Option | What it does |
+| --- | --- |
+| `--mode text` | Finds lines that hold this text. If you type no capital letter, it finds capitals too. |
+| `--mode regex` | Finds lines that match a regular expression, in the [syntax of Rust's `regex`](https://docs.rs/regex/latest/regex/#syntax). |
+| `--path` | Looks only in files whose path contains this. |
+| `--repo` | Looks only in this repository. |
+
+Without `--mode`, `search` looks for functions, types and other definitions by name. The same options work over MCP and HTTP.
+
+Text comes from repositories loaded with `linchpin load`, at the commit that was loaded. Files that aren't text are passed over. A search stops after 10 seconds, and says so.
 
 ## MCP server
 

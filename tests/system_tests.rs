@@ -25,7 +25,6 @@ const ENV_CLEAR: &[&str] = &[
     "LINCHPIN_WORKLOAD",
     "LINCHPIN_LANE",
     "LINCHPIN_WORKSPACE_ROOT",
-    "LINCHPIN_ZOEKT",
     "LINCHPIN_HMAC_KEY",
     "LINCHPIN_RUNS",
     "LINCHPIN_RECEIPTS_DIR",
@@ -36,7 +35,6 @@ const ENV_CLEAR: &[&str] = &[
     "DEPWALK_WORKLOAD",
     "DEPWALK_LANE",
     "DEPWALK_WORKSPACE_ROOT",
-    "DEPWALK_ZOEKT",
     "DEPWALK_HMAC_KEY",
     "DEPWALK_RUNS",
     "DEPWALK_RECEIPTS_DIR",
@@ -728,7 +726,8 @@ fn sys_locked_readonly_corrupt_and_full_disk_databases() {
     let ts_bytes = fs::read(repo_root().join("examples/pricing/index.ts")).unwrap();
     let ts_sha = sha256_hex(&ts_bytes);
     let mut big_targets = Vec::new();
-    for i in 0..25 {
+    // Enough to need more room than the database has now.
+    for i in 0..100 {
         let sub = big_dir.join(format!("r{i}"));
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join("index.scip"), &scip_bytes).unwrap();

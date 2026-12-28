@@ -1,19 +1,61 @@
-//! Search discovery (SCIP definitions or optional Zoekt) and exact cursor reference resolution.
+//! Search discovery for definitions and exact cursor reference resolution.
 
 use crate::auth::AuthorizedScope;
 use crate::engine::Investigation;
-use crate::model::{canonical, env_get, file_id, repo_id, Edge, Gap, LinchpinError, Result};
+use crate::model::{canonical, file_id, repo_id, Edge, Gap, LinchpinError, Result};
 use crate::store::Store;
+use crate::text::run_text_search;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use clap::ValueEnum;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::time::Duration;
+
+/// What a search looks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    /// Functions, types and other definitions with this name
+    #[default]
+    Definitions,
+    /// Lines that hold this text, in any file. Without a capital letter, case doesn't matter
+    Text,
+    /// Lines that match this regular expression
+    Regex,
+}
+
+pub struct SearchRequest<'a> {
+    pub view: &'a str,
+    pub text: &'a str,
+    pub mode: SearchMode,
+    pub repo: Option<&'a str>,
+    /// Look only in files whose path contains this. Not for definitions.
+    pub path: Option<&'a str>,
+    pub limit: usize,
+}
+
+pub fn search(
+    store: &dyn Store,
+    request: &SearchRequest<'_>,
+    scope: &AuthorizedScope,
+) -> Result<Value> {
+    if request.mode != SearchMode::Definitions {
+        return run_text_search(store, request, scope);
+    }
+    if request.path.is_some() {
+        let message = "`path` works only when `mode` is text or regex";
+        return Err(LinchpinError::Usage(message.to_string()));
+    }
+    let SearchRequest {
+        view, text, repo, ..
+    } = *request;
+    run_search(store, view, text, repo, request.limit, scope)
+}
 
 const SCAN_BUDGET: usize = 10_000;
 const REFS_SCAN_BUDGET: usize = 500_000;
-const MAX_ZOEKT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RefsCursorKey {
@@ -527,108 +569,10 @@ pub fn resolve_refs_paged(
     })))
 }
 
-async fn query_zoekt(
-    work: &mut Investigation<'_>,
-    targets: &[Value],
-    text: &str,
-) -> Result<Vec<Value>> {
-    let zerr = || LinchpinError::Io("Zoekt search failed, check the service and query".to_string());
-    let bad = || LinchpinError::Usage("unexpected Zoekt response".to_string());
-    let base = env_get("ZOEKT").unwrap_or_else(|| "http://127.0.0.1:6070".to_string());
-    let url = format!("{}/api/search", base.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| LinchpinError::Io(format!("Zoekt client error: {e}")))?;
-    let resp = client
-        .post(&url)
-        .json(&json!({"Q": text, "Opts": {"MaxDocDisplayCount": work.limit + 1}}))
-        .send()
-        .await
-        .map_err(|_| zerr())?;
-    if !resp.status().is_success() {
-        return Err(zerr());
-    }
-    let bytes = resp.bytes().await.map_err(|_| zerr())?;
-    if bytes.len() > MAX_ZOEKT_BYTES {
-        return Err(LinchpinError::Usage(
-            "Zoekt reply exceeds 2 MiB, narrow the query".to_string(),
-        ));
-    }
-    let body: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
-    let result = body.get("Result").ok_or_else(bad)?;
-    let files = result
-        .get("Files")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if result.get("FileCount").and_then(Value::as_u64).unwrap_or(0) as usize > work.limit
-        || files.len() > work.limit
-    {
-        work.truncated = true;
-    }
-    if result.get("Crashes").and_then(Value::as_i64).unwrap_or(0) > 0
-        || result
-            .get("FilesSkippedDueToCancellation")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            > 0
-    {
-        work.gaps.insert(Gap::new(
-            "INCOMPLETE_TEXT",
-            work.name.clone(),
-            "Zoekt reported a crash or cancellation",
-        ));
-    }
-    let wanted: std::collections::BTreeMap<String, String> = targets
-        .iter()
-        .filter_map(|r| {
-            Some((
-                work.names.name(r.get("repo")?.as_str()?),
-                r.get("commit")?.as_str()?.to_string(),
-            ))
-        })
-        .collect();
-    let mut hits = Vec::new();
-    for f in files {
-        let (Some(repo), Some(want_sha)) = (
-            f.get("Repository").and_then(Value::as_str),
-            f.get("Repository")
-                .and_then(Value::as_str)
-                .and_then(|r| wanted.get(r)),
-        ) else {
-            continue;
-        };
-        if f.get("Version").and_then(Value::as_str) != Some(want_sha.as_str()) {
-            work.gaps.insert(Gap::new(
-                "STALE_TEXT",
-                repo,
-                "Zoekt revision differs from selected commit",
-            ));
-            continue;
-        }
-        let line = f
-            .get("LineMatches")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|m| m.get("FileName").and_then(Value::as_bool) != Some(true))
-            .filter_map(|m| m.get("LineNumber").and_then(Value::as_i64))
-            .min();
-        hits.push(json!({"repo": work.names.key(repo), "commit": want_sha, "file": f.get("FileName").and_then(Value::as_str).unwrap_or(""), "line": line}));
-    }
-    hits.truncate(work.limit);
-    Ok(hits)
-}
-
-fn finalize_summary(work: &mut Investigation<'_>, zoekt: bool, mode: &str, data: Value) -> Value {
+fn finalize_summary(work: &mut Investigation<'_>, mode: &str, data: Value) -> Value {
     let mut out = work.summary();
     if let Some(obj) = out.as_object_mut() {
         obj.remove("execution");
-        if zoekt && obj.get("coverage").and_then(Value::as_str) == Some("indexed_scope") {
-            obj.insert("coverage".to_string(), json!("discovery_only"));
-        }
         if let Some(gaps) = obj.get_mut("gaps").and_then(Value::as_array_mut) {
             if gaps.len() > 10 {
                 let omitted = gaps.len() - 10;
@@ -717,44 +661,7 @@ pub fn run_search(
     work.check_pins_reaching(&reached_repos)?;
     Ok(finalize_summary(
         &mut work,
-        false,
         "definitions",
-        json!({"results": results}),
-    ))
-}
-
-pub async fn run_zoekt_search(
-    store: &dyn Store,
-    view: &str,
-    text: &str,
-    repo: Option<&str>,
-    limit: usize,
-    scope: &AuthorizedScope,
-) -> Result<Value> {
-    let (mut work, repo, targets) = prepare_search(store, view, text, repo, limit, scope)?;
-    let results = if targets.is_empty() {
-        Vec::new()
-    } else {
-        query_zoekt(&mut work, &targets, text).await?
-    };
-    let mut reached_repos: BTreeSet<String> = BTreeSet::new();
-    if let Some(r) = repo {
-        if work.repos.contains_key(&repo_id(&r)?) {
-            reached_repos.insert(r);
-        }
-    }
-    for hit in &results {
-        if let Some(rname) = hit.get("repo").and_then(Value::as_str) {
-            if !rname.starts_with('@') {
-                reached_repos.insert(rname.to_string());
-            }
-        }
-    }
-    work.check_pins_reaching(&reached_repos)?;
-    Ok(finalize_summary(
-        &mut work,
-        true,
-        "zoekt",
         json!({"results": results}),
     ))
 }
@@ -829,5 +736,5 @@ pub fn run_refs(
         )?
         .unwrap_or_else(|| json!({"symbols": [], "results": [], "next_cursor": Value::Null}))
     };
-    Ok(finalize_summary(&mut work, false, "references", data))
+    Ok(finalize_summary(&mut work, "references", data))
 }
