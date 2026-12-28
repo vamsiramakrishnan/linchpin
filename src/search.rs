@@ -204,12 +204,15 @@ pub fn resolve_refs(
     resolve_refs_paged(work, bids, repo, file, line, column, encoding, None, "", "")
 }
 
-/// Whether the range in `proof` holds the zero-based `(line, column)`. A malformed range does not.
+/// Whether the range in `proof` holds the zero-based `(line, column)`. An unreadable number counts as
+/// -1: a bad start still matches, and a bad end never does.
 fn range_holds(proof: &Value, cursor: (i64, i64)) -> bool {
-    let numbers = proof.get("range").and_then(Value::as_array);
-    let numbers: Option<Vec<i64>> = numbers.and_then(|r| r.iter().map(Value::as_i64).collect());
-    match numbers.as_deref() {
-        Some(&[line, column, end_line, end_column]) => {
+    let Some(range) = proof.get("range").and_then(Value::as_array) else {
+        return false;
+    };
+    let numbers: Vec<i64> = range.iter().map(|v| v.as_i64().unwrap_or(-1)).collect();
+    match numbers[..] {
+        [line, column, end_line, end_column] => {
             (line, column) <= cursor && cursor < (end_line, end_column)
         }
         _ => false,
