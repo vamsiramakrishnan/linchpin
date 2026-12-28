@@ -178,6 +178,34 @@ impl Drop for RestorePerms {
     }
 }
 
+/// `cli_cmd`, but bound by file modes even when the tests run as root, as they do in most
+/// containers. Root's bypass is a capability, so drop every capability instead of changing user.
+fn cli_cmd_bound_by_modes(db: &str, read_only_dir: &std::path::Path) -> Command {
+    let probe = read_only_dir.join("probe");
+    if fs::write(&probe, b"").is_err() {
+        return cli_cmd(db);
+    }
+    fs::remove_file(&probe).unwrap();
+    let mut cmd = Command::new("setpriv");
+    cmd.args(["--bounding-set=-all", "--inh-caps=-all", BIN]);
+    for k in ENV_CLEAR {
+        cmd.env_remove(k);
+    }
+    cmd.env("LINCHPIN_DB", db);
+    cmd
+}
+
+/// True while `pid` is executing. A zombie has exited and only waits for its parent to reap it,
+/// but `kill -0` still succeeds on it.
+fn is_running(pid: &str) -> bool {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
 struct KillChildOnDrop(Option<Child>);
 
 impl Drop for KillChildOnDrop {
@@ -620,21 +648,26 @@ fn sys_locked_readonly_corrupt_and_full_disk_databases() {
         file: ro_db.clone(),
     };
     let ro_plain_uri = format!("file:{}?mode=ro", ro_db.display());
-    let (code, _, _) = run_json(cli_cmd(&ro_plain_uri).args(["view", "demo"]));
+    let (code, _, _) =
+        run_json(cli_cmd_bound_by_modes(&ro_plain_uri, &ro_dir).args(["view", "demo"]));
     assert_ne!(
         code, 0,
         "plain mode=ro without -shm in 0555 dir must fail cleanly"
     );
     let ro_uri = format!("file:{}?mode=ro&immutable=1", ro_db.display());
-    let (code, _, err) = run_json(cli_cmd(&ro_uri).args(["view", "demo"]));
+    let (code, _, err) = run_json(cli_cmd_bound_by_modes(&ro_uri, &ro_dir).args(["view", "demo"]));
     assert_eq!(code, 0, "read-only immutable URI view failed: {err}");
-    let (code, _, _) =
-        run_json(cli_cmd(ro_db.to_str().unwrap()).args(["pointer", "set", "live", "demo"]));
+    let (code, _, _) = run_json(
+        cli_cmd_bound_by_modes(ro_db.to_str().unwrap(), &ro_dir)
+            .args(["pointer", "set", "live", "demo"]),
+    );
     assert_ne!(code, 0, "read-only pointer set must fail");
-    let (code, _, _) = run_json(cli_cmd(ro_db.to_str().unwrap()).args([
-        "ingest",
-        repo_root().join("examples/demo.json").to_str().unwrap(),
-    ]));
+    let (code, _, _) = run_json(
+        cli_cmd_bound_by_modes(ro_db.to_str().unwrap(), &ro_dir).args([
+            "ingest",
+            repo_root().join("examples/demo.json").to_str().unwrap(),
+        ]),
+    );
     assert_ne!(code, 0, "read-only ingest must fail");
     drop(_guard);
 
@@ -783,13 +816,7 @@ fn sys_check_timeout_kills_whole_process_group_including_grandchildren() {
     assert_eq!(rec["checks"][0]["status"], "timeout");
     let gpid: String = fs::read_to_string(&pidfile).unwrap().trim().to_string();
     thread::sleep(Duration::from_millis(300));
-    let alive = Command::new("kill")
-        .args(["-0", &gpid])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success();
+    let alive = is_running(&gpid);
     assert!(
         !alive,
         "grandchild PID {gpid} survived process-group timeout"

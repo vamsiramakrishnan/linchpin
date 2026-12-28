@@ -242,9 +242,10 @@
 git clone https://github.com/vamsiramakrishnan/linchpin
 cd linchpin &amp;&amp; cargo build --release
 
-# Ingest a manifest describing repos, commits, and SCIP files
+# Ingest two manifests describing repos, commits, and SCIP files
 export LINCHPIN_DB=/tmp/linchpin.sqlite
 ./target/release/linchpin ingest examples/demo.json
+./target/release/linchpin ingest examples/head.json --base demo
 
 # Query callers in snapshot "demo" (UTF-16 column = SCIP/LSP offset)
 ./target/release/linchpin refs --view demo --repo demo/shop \
@@ -273,7 +274,7 @@ export LINCHPIN_DB=/tmp/linchpin.sqlite
     }
   }
 }</code></pre>
-                <p class="panel-note">9 read-only tools: <code>view</code>, <code>query</code>, <code>diff</code>, <code>search</code>, <code>refs</code>, <code>capsule</code>, <code>overlay</code>, <code>wave</code>, <code>bisect</code>.</p>
+                <p class="panel-note">9 read-only tools: <code>view</code>, <code>query</code>, <code>diff</code>, <code>search</code>, <code>refs</code>, <code>linchpin_capsule</code>, <code>linchpin_overlay</code>, <code>linchpin_wave</code>, <code>linchpin_bisect</code>.</p>
               </div>
             </div>
             <div role="tabpanel" id="panel-http" aria-labelledby="tab-http" hidden="until-found">
@@ -282,7 +283,10 @@ export LINCHPIN_DB=/tmp/linchpin.sqlite
                   <span>Query from CI over HTTP</span>
                   <button type="button" class="copy-btn" data-copy="code-http">Copy</button>
                 </div>
-                <pre class="code-block" id="code-http" tabindex="0"><code>curl -sS -X POST http://127.0.0.1:8080/v1/refs \
+                <pre class="code-block" id="code-http" tabindex="0"><code># Start the read-only server (uses LINCHPIN_DB, port 8765 by default)
+./target/release/linchpin serve &amp;
+
+curl -sS -X POST http://127.0.0.1:8765/v1/refs \
   -H 'content-type: application/json' \
   -H 'x-linchpin-user: ci' \
   -d '{
