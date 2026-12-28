@@ -2703,7 +2703,9 @@ impl<'a> Investigation<'a> {
             "scope_restricted": !self.scope.is_unrestricted(),
             "gaps": gaps,
         });
-        if let Some(exec) = self.store.execution_stats() {
+        if let Some(mut exec) = self.store.execution_stats() {
+            exec.decoded_targets
+                .retain(|[repo, _]| self.scope.allows_repo(repo));
             obj["execution"] = json!(exec);
         }
         obj
