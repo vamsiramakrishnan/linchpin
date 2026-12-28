@@ -20,6 +20,9 @@ const SHA_A: &str = "1111111111111111111111111111111111111111";
 struct StubStore;
 
 impl Store for StubStore {
+    fn facts(&self, _: &str) -> linchpin::model::Result<std::sync::Arc<linchpin::facts::FactFile>> {
+        Ok(Default::default())
+    }
     fn publish(&self, _: &str, _: &Value, _: &BTreeMap<String, Batch>) -> Result<()> {
         Ok(())
     }
@@ -64,17 +67,14 @@ impl Store for StubStore {
 #[test]
 fn store_trait_default_methods_contract() {
     let stub = StubStore;
-    assert_eq!(
-        stub.candidate_ref_batches(&["b1".to_string()], "sym")
-            .unwrap(),
-        vec!["b1".to_string()]
-    );
+    let ids = ["b2", "b1", "b2"].map(String::from);
+    assert_eq!(stub.candidates(&ids, &[], false).unwrap(), ["b1", "b2"]);
     assert!(stub.extra_gaps().is_empty());
     assert!(stub.execution_stats().is_none());
 }
 
 #[test]
-fn roaring_candidate_ref_batches_distinguishes_distinct_symbols() {
+fn candidates_are_the_batches_that_hold_the_symbol_on_that_side() {
     let store = SQLiteStore::open_memory().unwrap();
     let manifest = json!({
         "version": 1,
@@ -113,13 +113,20 @@ fn roaring_candidate_ref_batches_distinguishes_distinct_symbols() {
         .unwrap();
 
     let sel = vec!["b1".to_string(), "b2".to_string()];
+    let find = |node: &str, reverse| {
+        store
+            .candidates(&sel, &[node.to_string()], reverse)
+            .unwrap()
+    };
+    assert_eq!(find("scip:sym_a", true), ["b1"]);
+    assert_eq!(find("scip:sym_b", true), ["b2"]);
+    assert_eq!(find("file:demo/a//a.ts", false), ["b1"]);
+    assert!(find("scip:sym_a", false).is_empty());
     assert_eq!(
-        store.candidate_ref_batches(&sel, "scip:sym_a").unwrap(),
-        vec!["b1".to_string()]
-    );
-    assert_eq!(
-        store.candidate_ref_batches(&sel, "scip:sym_b").unwrap(),
-        vec!["b2".to_string()]
+        store
+            .candidates(&sel[1..], &["scip:sym_a".into()], true)
+            .unwrap(),
+        [""; 0]
     );
 }
 
@@ -426,4 +433,46 @@ fn artifact_store_reads_supply_runtime_layers_filters_prefixes_and_reports_extra
         !gap_store.extra_gaps().is_empty(),
         "expected unresolved_package gap from ArtifactStore::extra_gaps()"
     );
+}
+
+/// A batch whose facts are gone must fail the query. An empty answer would look complete.
+#[test]
+fn a_lost_or_damaged_fact_file_fails_the_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let edge = Edge::new("pkg:npm/a@1", "depends_on", "pkg:npm/b@1", json!({}));
+    let row = json!({"repo": "@supply", "target": "s", "status": "evidence", "batch": "b1"});
+    let batch = Batch {
+        edges: vec![edge.clone()],
+        ..Default::default()
+    };
+    let store = SQLiteStore::open(db.to_str().unwrap()).unwrap();
+    let batches = BTreeMap::from([("b1".to_string(), batch)]);
+    store
+        .publish("v", &json!({"targets": [row]}), &batches)
+        .unwrap();
+    let find = |store: &SQLiteStore, batch: &str| {
+        store.lookup(
+            &[batch.into()],
+            std::slice::from_ref(&edge.src),
+            false,
+            None,
+            10,
+        )
+    };
+    let expected = vec![("b1".to_string(), edge.clone())];
+    // Through any spelling of the path, with no trace in the new store's memory.
+    let uri = format!("file:{}?mode=ro", db.display());
+    let reopen = || SQLiteStore::open(&uri).unwrap();
+    assert_eq!(find(&reopen(), "b1").unwrap(), expected);
+
+    let blobs = dir.path().join("db.sqlite.blobs/sha256");
+    let files: Vec<_> = std::fs::read_dir(&blobs).unwrap().collect();
+    assert_eq!(files.len(), 1);
+    let file = files[0].as_ref().unwrap().path();
+    std::fs::write(&file, b"damaged").unwrap();
+    assert!(find(&reopen(), "b1").is_err());
+    std::fs::remove_file(&file).unwrap();
+    assert!(find(&reopen(), "b1").is_err());
+    assert!(store.facts("never published").is_err());
 }

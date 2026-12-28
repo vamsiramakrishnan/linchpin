@@ -70,6 +70,9 @@ struct NoopMemStore<'a> {
 }
 
 impl Store for NoopMemStore<'_> {
+    fn facts(&self, _: &str) -> linchpin::model::Result<std::sync::Arc<linchpin::facts::FactFile>> {
+        Ok(Default::default())
+    }
     fn publish(
         &self,
         name: &str,

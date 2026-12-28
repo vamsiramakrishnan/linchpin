@@ -62,7 +62,6 @@ Metrics measured with `complexity.py` against the Phase 1 baseline (`complexity-
 | `r2d2_sqlite` | `"0.38"` | `store.rs` | Phase 6 upgrade aligned with `rusqlite 0.43` |
 | `regex` | `"1"` | `checks.rs`, `primitives.rs`, `release.rs`, `syntax.rs` | Secret redaction, ID/revision validation, and extraction |
 | `reqwest` | `0.12` (`default-features = false`, `json`, `rustls-tls`) | `search.rs` | Optional Zoekt HTTP client with rustls (no OpenSSL) |
-| `roaring` | `"0.10"` | `store.rs` | Compressed inverted posting bitmaps |
 | `rusqlite` | `0.43` (`bundled`) | `model.rs`, `store.rs` | Phase 6 upgrade fixing `RUSTSEC-2026-0459` / `CVE-2026-119375` |
 | `schemars` | `1` (`derive`) | `mcp.rs`, `model.rs` | MCP JSON Schema generation |
 | `serde` | `1` (`derive`) | 10 modules | Serialization framework |

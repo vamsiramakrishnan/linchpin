@@ -183,6 +183,12 @@ fn gap_allowed_strips_raw_denied_repo_names_in_evidence_and_extra_gaps() {
         inner: &'a dyn Store,
     }
     impl Store for ExtraGapStore<'_> {
+        fn facts(
+            &self,
+            batch_id: &str,
+        ) -> linchpin::model::Result<std::sync::Arc<linchpin::facts::FactFile>> {
+            self.inner.facts(batch_id)
+        }
         fn publish(
             &self,
             n: &str,
@@ -424,6 +430,13 @@ fn b5_blocks_percent_encoded_raw_at_unencoded_contract_and_delimiter_leaks() {
                         "service:prod/ns/pricing",
                         json!({}),
                     ),
+                    // Publishing does not validate edges, so this malformed ID reaches queries.
+                    Edge::new(
+                        "contract:service:prod/ns/shop/GetPrice",
+                        "implemented_by",
+                        "service:prod/ns/pricing",
+                        json!({}),
+                    ),
                     Edge::new(
                         "service:prod/ns/@shop",
                         "observed_rpc",
@@ -437,20 +450,6 @@ fn b5_blocks_percent_encoded_raw_at_unencoded_contract_and_delimiter_leaks() {
         ),
     ]);
     store.publish("v1", &manifest, &batches).unwrap();
-    // Insert unencoded malformed contract edge directly as in the auditor's repro.
-    let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute(
-        "INSERT INTO facts (batch, src, kind, dst, proof) VALUES (?1, ?2, ?3, ?4, ?5)",
-        rusqlite::params![
-            "b-rt",
-            "contract:service:prod/ns/shop/GetPrice",
-            "implemented_by",
-            "service:prod/ns/pricing",
-            "{}"
-        ],
-    )
-    .unwrap();
-    drop(conn);
 
     let q = query(
         &store,

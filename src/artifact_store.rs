@@ -1,20 +1,18 @@
 //! Read-only `Store` over a manifest and its artifacts, decoding each target on first use.
 //! It depends on ingestion, so it lives outside `store`, which ingestion depends on.
 
+use crate::facts::{FactFile, FactSource};
 use crate::ingestion::{build_target, validate_targets};
-use crate::model::{
-    canonical, digest, parent_or_dot, parse_scip_symbol, part, symbol_join_key, symbol_package_key,
-    Batch, Edge, Gap, LinchpinError, Result,
-};
+use crate::model::{digest, parent_or_dot, part, Batch, Gap, LinchpinError, Result};
 use crate::repos::{identify, IdentifiedManifest, RepoDirectory};
 use crate::runtime::read_runtime;
-use crate::store::{ExecutionStats, PackageVersionsMap, PointerInfo, Store};
+use crate::store::{ExecutionStats, PointerInfo, Store};
 use crate::supply::read_supply;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Read-only on-demand manifest store (via `LINCHPIN_MANIFEST`). Never writes to SQLite.
 pub struct ArtifactStore {
@@ -23,7 +21,7 @@ pub struct ArtifactStore {
     repos: RepoDirectory,
     info: Vec<Value>,
     pending: BTreeMap<String, (String, Value)>,
-    materialized: Mutex<BTreeMap<String, Batch>>,
+    materialized: Mutex<BTreeMap<String, Arc<FactFile>>>,
     gaps: Mutex<BTreeSet<Gap>>,
 }
 
@@ -47,7 +45,8 @@ impl ArtifactStore {
         for raw in &targets {
             let (row, batch) = build_target(raw, &root, false)?;
             let bid = row["batch"].as_str().unwrap_or("").to_string();
-            materialized.insert(bid.clone(), batch);
+            let facts = FactFile::build(&FactSource::from_row(&row, &batch)?)?;
+            materialized.insert(bid.clone(), Arc::new(facts));
             pending.insert(bid, ("static".to_string(), raw.clone()));
             info.push(row);
         }
@@ -80,35 +79,11 @@ impl ArtifactStore {
             gaps: Mutex::new(BTreeSet::new()),
         })
     }
-
-    fn read_batch(&self, bid: &str) -> Result<Batch> {
-        let mut mat = self
-            .materialized
-            .lock()
-            .map_err(|_| LinchpinError::Storage("artifact store lock poisoned".to_string()))?;
-        if let Some(b) = mat.get(bid) {
-            return Ok(b.clone());
-        }
-        let Some((layer, raw)) = self.pending.get(bid) else {
-            return Ok(Batch::default());
-        };
-        let batch = match layer.as_str() {
-            "runtime" => read_runtime(raw, &self.root)?,
-            "supply" => read_supply(raw, &self.root)?,
-            _ => build_target(raw, &self.root, false)?.1,
-        };
-        self.gaps
-            .lock()
-            .map_err(|_| LinchpinError::Storage("artifact store lock poisoned".to_string()))?
-            .extend(batch.gaps.iter().cloned());
-        mat.insert(bid.to_string(), batch.clone());
-        Ok(batch)
-    }
 }
 
 fn layer_accepts_prefixes(layer: &str, prefixes: &BTreeSet<&str>) -> bool {
     let allowed: &[&str] = match layer {
-        "static" => &["repo", "file", "scip", "pkg", "service"],
+        "static" => &["repo", "file", "scip", "scip-join", "pkg", "service"],
         "supply" => &["pkg", "sbom", "advisory", "build"],
         "runtime" => &["service", "contract"],
         _ => return false,
@@ -167,168 +142,43 @@ impl Store for ArtifactStore {
         ))
     }
 
-    fn lookup(
+    fn facts(&self, bid: &str) -> Result<Arc<FactFile>> {
+        let poisoned = |_| LinchpinError::Storage("artifact store lock poisoned".to_string());
+        let mut open = self.materialized.lock().map_err(poisoned)?;
+        if let Some(facts) = open.get(bid) {
+            return Ok(facts.clone());
+        }
+        let evidence = self.pending.get(bid);
+        let row = self.info.iter().find(|row| row["batch"] == bid);
+        let (Some((layer, raw)), Some(row)) = (evidence, row) else {
+            return Err(LinchpinError::Storage(format!("unknown batch {bid}")));
+        };
+        let batch = match layer.as_str() {
+            "runtime" => read_runtime(raw, &self.root)?,
+            _ => read_supply(raw, &self.root)?,
+        };
+        let facts = Arc::new(FactFile::build(&FactSource::from_row(row, &batch)?)?);
+        let gaps = self.gaps.lock();
+        gaps.map_err(|_| LinchpinError::Storage("artifact store lock poisoned".to_string()))?
+            .extend(batch.gaps);
+        open.insert(bid.to_string(), facts.clone());
+        Ok(facts)
+    }
+
+    /// Supply and runtime evidence is read only for a node it can hold.
+    fn candidates(
         &self,
         batch_ids: &[String],
         nodes: &[String],
-        reverse: bool,
-        kinds: Option<&[&str]>,
-        limit: usize,
-    ) -> Result<Vec<(String, Edge)>> {
-        if kinds == Some(&[]) || limit == 0 {
-            return Ok(Vec::new());
-        }
-        let wanted: BTreeSet<&str> = nodes.iter().map(String::as_str).collect();
-        let wanted_keys: BTreeSet<String> = nodes
-            .iter()
-            .filter(|n| n.starts_with("scip:"))
-            .map(|n| symbol_join_key(n))
-            .collect();
-        let prefixes: BTreeSet<&str> = wanted.iter().filter_map(|n| n.split(':').next()).collect();
-        let mut matches = Vec::new();
-        for bid in batch_ids {
-            let Some((layer, _)) = self.pending.get(bid) else {
-                continue;
-            };
-            if !layer_accepts_prefixes(layer, &prefixes) {
-                continue;
-            }
-            for e in self.read_batch(bid)?.edges {
-                let side = if reverse {
-                    e.dst.as_str()
-                } else {
-                    e.src.as_str()
-                };
-                let hit = wanted.contains(side)
-                    || (side.starts_with("scip:") && wanted_keys.contains(&symbol_join_key(side)));
-                if hit && kinds.is_none_or(|ks| ks.contains(&e.kind.as_str())) {
-                    matches.push((bid.clone(), e));
-                }
-            }
-        }
-        matches.sort_by(|a, b| {
-            (&a.1.src, &a.1.kind, &a.1.dst, canonical(&a.1.proof), &a.0).cmp(&(
-                &b.1.src,
-                &b.1.kind,
-                &b.1.dst,
-                canonical(&b.1.proof),
-                &b.0,
-            ))
-        });
-        matches.truncate(limit);
-        Ok(matches)
-    }
-
-    fn batch_package_versions(&self, batch_id: &str) -> Result<PackageVersionsMap> {
-        let mut out = PackageVersionsMap::new();
-        for e in self.read_batch(batch_id)?.edges {
-            if e.kind == "references" {
-                if let (Some(pk), Some(parsed)) =
-                    (symbol_package_key(&e.dst), parse_scip_symbol(&e.dst))
-                {
-                    out.entry(pk)
-                        .or_default()
-                        .insert(parsed.version.to_string());
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn symbol_meta_by_join_keys(
-        &self,
-        batch_ids: &[String],
-        join_keys: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        let wanted: BTreeSet<&str> = join_keys.iter().map(String::as_str).collect();
-        let mut out = Vec::new();
-        for bid in batch_ids {
-            for m in self.read_batch(bid)?.symbol_meta {
-                if wanted.contains(m.join_key.as_str()) {
-                    out.push((bid.clone(), m));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn symbol_meta_by_enclosing(
-        &self,
-        batch_ids: &[String],
-        enclosing_types: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        let wanted: BTreeSet<&str> = enclosing_types.iter().map(String::as_str).collect();
-        let mut out = Vec::new();
-        for bid in batch_ids {
-            for m in self.read_batch(bid)?.symbol_meta {
-                if wanted.contains(m.enclosing_type.as_str()) {
-                    out.push((bid.clone(), m));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn symbol_meta_by_method_names(
-        &self,
-        batch_ids: &[String],
-        method_names: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        let wanted: BTreeSet<&str> = method_names.iter().map(String::as_str).collect();
-        let mut out = Vec::new();
-        for bid in batch_ids {
-            for m in self.read_batch(bid)?.symbol_meta {
-                if wanted.contains(m.method_name.as_str()) {
-                    out.push((bid.clone(), m));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn symbol_meta_with_embeds(
-        &self,
-        batch_ids: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        let mut out = Vec::new();
-        for bid in batch_ids {
-            for m in self.read_batch(bid)?.symbol_meta {
-                if !m.embedded_types.is_empty() {
-                    out.push((bid.clone(), m));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn symbol_meta_by_files(
-        &self,
-        batch_ids: &[String],
-        file_nodes: &[String],
-    ) -> Result<Vec<(String, crate::model::SymbolMeta)>> {
-        let wanted: BTreeSet<&str> = file_nodes.iter().map(String::as_str).collect();
-        let mut out = Vec::new();
-        for bid in batch_ids {
-            for m in self.read_batch(bid)?.symbol_meta {
-                if wanted.contains(m.def_file.as_str()) {
-                    out.push((bid.clone(), m));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn skipped_files_for_batches(
-        &self,
-        batch_ids: &[String],
-    ) -> Result<Vec<(String, crate::model::SkippedFileRecord)>> {
-        let mut out = Vec::new();
-        for bid in batch_ids {
-            for sf in self.read_batch(bid)?.skipped_files {
-                out.push((bid.clone(), sf));
-            }
-        }
-        Ok(out)
+        _reverse: bool,
+    ) -> Result<Vec<String>> {
+        let prefixes: BTreeSet<&str> = nodes.iter().filter_map(|n| n.split(':').next()).collect();
+        let ids: BTreeSet<&String> = batch_ids.iter().collect();
+        let accepts = |id: &&String| {
+            let layer = self.pending.get(*id);
+            layer.is_none_or(|(layer, _)| layer_accepts_prefixes(layer, &prefixes))
+        };
+        Ok(ids.into_iter().filter(accepts).cloned().collect())
     }
 
     fn find_indexed_targets_for_commit(&self, repo: &str, commit: &str) -> Result<Vec<Value>> {
@@ -416,7 +266,7 @@ mod tests {
             .join()
         });
         assert!(matches!(
-            store.read_batch("b-missing"),
+            store.facts("b-missing"),
             Err(LinchpinError::Storage(_))
         ));
         assert!(store.execution_stats().is_none());

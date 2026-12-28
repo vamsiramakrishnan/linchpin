@@ -72,6 +72,9 @@ impl MemSearchStore {
 }
 
 impl Store for MemSearchStore {
+    fn facts(&self, _: &str) -> linchpin::model::Result<std::sync::Arc<linchpin::facts::FactFile>> {
+        Ok(Default::default())
+    }
     fn publish(&self, _: &str, _: &Value, _: &BTreeMap<String, Batch>) -> Result<()> {
         Ok(())
     }

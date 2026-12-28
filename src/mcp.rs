@@ -179,7 +179,7 @@ pub fn tool_definitions() -> Value {
         ),
         tool_def::<QueryArgs>(
             "query",
-            "Traverse a pinned cross-repository graph using Roaring bitmap postings and exact SCIP descriptors.",
+            "Traverse a pinned cross-repository graph using exact SCIP descriptors.",
         ),
         tool_def::<DiffArgs>(
             "diff",

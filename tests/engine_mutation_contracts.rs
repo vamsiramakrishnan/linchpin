@@ -52,6 +52,12 @@ struct CountingStore {
 }
 
 impl Store for CountingStore {
+    fn facts(
+        &self,
+        batch_id: &str,
+    ) -> linchpin::model::Result<std::sync::Arc<linchpin::facts::FactFile>> {
+        self.inner.facts(batch_id)
+    }
     fn publish(
         &self,
         name: &str,
@@ -100,13 +106,6 @@ impl Store for CountingStore {
     ) -> linchpin::model::Result<Vec<(String, Edge)>> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
         self.inner.lookup(batch_ids, nodes, reverse, kinds, limit)
-    }
-    fn candidate_ref_batches(
-        &self,
-        selected_batches: &[String],
-        symbol: &str,
-    ) -> linchpin::model::Result<Vec<String>> {
-        self.inner.candidate_ref_batches(selected_batches, symbol)
     }
 }
 

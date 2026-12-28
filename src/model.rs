@@ -3,10 +3,13 @@
 //! and epistemic coverage model (Invariants B1, B2).
 
 use cap_std::fs::Dir as CapDir;
-use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{
+    percent_decode_str, utf8_percent_encode, AsciiSet, PercentEncode, NON_ALPHANUMERIC,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -283,6 +286,10 @@ pub struct SkippedFileRecord {
     pub flags: Vec<String>,
 }
 
+/// `(scheme, manager, package name)`.
+pub type PackageKey = (String, String, String);
+pub type PackageVersionsMap = BTreeMap<PackageKey, BTreeSet<String>>;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Batch {
     pub edges: Vec<Edge>,
@@ -328,6 +335,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Validates and percent-encodes one canonical identifier segment.
 pub fn part(s: &str) -> Result<String> {
+    Ok(encoded_part(s)?.to_string())
+}
+
+fn encoded_part(s: &str) -> Result<PercentEncode<'_>> {
     if s.trim().is_empty()
         || s == "."
         || s == ".."
@@ -337,7 +348,7 @@ pub fn part(s: &str) -> Result<String> {
             "invalid identifier component: {s:?}"
         )));
     }
-    Ok(utf8_percent_encode(s, UNRESERVED_ENCODE_SET).to_string())
+    Ok(utf8_percent_encode(s, UNRESERVED_ENCODE_SET))
 }
 
 /// Validates and percent-encodes a canonical POSIX relative path.
@@ -347,10 +358,14 @@ pub fn relative(s: &str) -> Result<String> {
             "invalid relative path: {s:?}"
         )));
     }
-    s.split('/')
-        .map(part)
-        .collect::<Result<Vec<_>>>()
-        .map(|parts| parts.join("/"))
+    let mut out = String::with_capacity(s.len());
+    for (i, segment) in s.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.extend(encoded_part(segment)?);
+    }
+    Ok(out)
 }
 
 pub fn repo_id(repo: &str) -> Result<String> {
@@ -553,6 +568,29 @@ pub(crate) fn write_join_key(node: &str, out: &mut String) {
         out.push(' ');
     }
     out.push_str(p.descriptor);
+}
+
+/// Which entry of a store's directory covers `node`: its package for a symbol, its repo for a
+/// file, else the node itself. It depends only on the join key, so every version of a symbol, and
+/// the join key itself, share one entry.
+pub fn directory_key(node: &str) -> String {
+    let mut key = symbol_join_key(node);
+    if key.starts_with("scip-join:") {
+        // A doubled space is part of a name. The third single one ends the package.
+        let (mut at, mut fields) = (0, 0);
+        while let Some(space) = key[at..].find(' ').map(|i| at + i) {
+            let doubled = key[space + 1..].starts_with(' ');
+            at = space + 1 + usize::from(doubled);
+            fields += usize::from(!doubled);
+            if fields == 3 {
+                key.truncate(at);
+                break;
+            }
+        }
+    } else if let Some((repo, _)) = key.strip_prefix("file:").and_then(|k| k.split_once("//")) {
+        key = format!("repo:{repo}");
+    }
+    key
 }
 
 pub fn symbol_package_key(node: &str) -> Option<(String, String, String)> {
