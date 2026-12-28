@@ -9,7 +9,7 @@ We asked an agent 20 questions, each once with Linchpin and once without, on 28 
 | One repository, 10 questions | 8 | 9 |
 | Twelve repositories, 10 questions | 10 | 10 |
 
-We then tried a harder question: [which projects break if they move to the newest version of the library?](#a-harder-question-what-breaks) Linchpin doesn't answer that well yet.
+We then tried a harder question: [which projects break if they move to the newest version of the library?](#a-harder-question-what-breaks) That trial exposed a gap in the original version of `diff`.
 
 ## First trial: one repository
 
@@ -127,10 +127,10 @@ A list of uses doesn't tell you which projects will stop working. So we moved ea
 | | Projects it pointed to | Was haproxy_exporter one of them? |
 | --- | --- | --- |
 | The Go compiler | 1 | yes |
-| `linchpin diff` today | 5 | yes, but not in its list of builds that may break |
+| Original `linchpin diff` | 5 | yes, but not in its list of builds that may break |
 | Names a project uses that are gone from the new version, from the same maps | 2 | yes |
 
-Linchpin's maps already hold what is needed: a list of removed names pointed to two projects. The other one, alertmanager, still compiles, because its name had moved and the old name still works. `linchpin diff` doesn't use this yet. It lists every project that uses something that changed, and it marked these answers as not complete.
+A scan for removed names also pointed to alertmanager. Its code still compiles because the old name survives as a Go alias. The original diff listed projects that used changed code and marked the results incomplete. [The updated diff](reference.md#which-consumers-might-stop-compiling) compares each consumer's own pin with the proposed version and follows aliases.
 
 This was one library and one move for each project, so it shows a gap in Linchpin and not how often it happens. We couldn't fully compile one part of snmp_exporter, because it needs a C library that our machine didn't have.
 

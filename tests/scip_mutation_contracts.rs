@@ -218,4 +218,13 @@ fn declarations_sharing_one_symbol_merge_the_same_in_any_order() {
         assert_eq!(meta[0].doc_sig, "other wide struct");
         assert!(meta[0].sig_truncated, "order {order:?}");
     }
+
+    // Dots in a comment say nothing about the signature.
+    let dir = TempDir::new().unwrap();
+    let path = write_index(&dir, "scip-go", Vec::new());
+    let mut index = Index::decode(std::fs::read(&path).unwrap().as_slice()).unwrap();
+    index.documents[0].symbols = vec![declared(17, "func New()", "New opens { ... } for you.")];
+    std::fs::write(&path, index.encode_to_vec()).unwrap();
+    let meta = read_scip(&path, "example/app").unwrap().symbol_meta;
+    assert!(!meta[0].sig_truncated);
 }

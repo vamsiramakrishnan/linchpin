@@ -482,7 +482,7 @@ fn collect_symbol_meta(
                 }
             }
         }
-        let sig_truncated = is_signature_truncated(&signature) || is_signature_truncated(&doc_sig);
+        let sig_truncated = is_signature_truncated(&signature);
         // One symbol can name several declarations: every blank identifier (`var _ I = T{}`) in a Go
         // package shares one, and scip-go lists them in a different order on each run. Merge them
         // field by field so the stored row does not depend on that order.

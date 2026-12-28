@@ -5,6 +5,7 @@ pub mod api;
 pub mod artifact_store;
 pub mod auth;
 pub mod blobs;
+pub mod breaks;
 pub mod checks;
 pub mod engine;
 pub mod facts;

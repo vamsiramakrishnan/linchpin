@@ -314,6 +314,21 @@ fn brief_diff(result: &Value) -> Value {
     let (imm_imp, imm_count) = take20("immediate_impact");
     let (upg_imp, upg_count) = take20("upgrade_impact");
     let (upg_pins, _) = take20("upgrade_pins");
+    let mut compatibility = json!({"commit":result["compatibility"]["commit"]});
+    for key in [
+        "breaks",
+        "may_break",
+        "not_checked",
+        "no_break_found",
+        "immediate",
+        "up_to_date",
+    ] {
+        if let Some(rows) = result["compatibility"][key].as_array() {
+            compatibility[key] =
+                json!(rows.iter().take(20).map(|r| &r["repo"]).collect::<Vec<_>>());
+            compatibility[format!("{key}_count")] = json!(rows.len());
+        }
+    }
     let side_brief = |side: &str| {
         let gaps = result[side]["gaps"].as_array().cloned().unwrap_or_default();
         let gc = gaps.len();
@@ -331,6 +346,7 @@ fn brief_diff(result: &Value) -> Value {
         "truncated": result["truncated"],
         "changed": changed,
         "changed_count": changed_count,
+        "compatibility":compatibility,
         "build_impact": build_imp,
         "build_impact_count": build_count,
         "behavioral_impact": behav_imp,
