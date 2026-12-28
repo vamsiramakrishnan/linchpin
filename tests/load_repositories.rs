@@ -106,6 +106,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 if [ -f broken ]; then echo "cannot map this"; exit 1; fi
+echo "$PWD" >> "$(dirname "$0")/maps"
 LC_ALL=C sed "s/COMMITCOMMIT/$version/g" map.scip > "$output"
 "#;
 
@@ -629,6 +630,24 @@ fn a_problem_that_go_finds_is_reported_and_tried_again() {
         BTreeSet::from(["SKIPPED_FILE_MATCH"]),
         "{answer}"
     );
+
+    // While the problem stays, the map is used again. A new problem needs a new map.
+    let maps = || {
+        fs::read_to_string(world.path("bin/maps"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let made = maps();
+    assert_eq!(world.load(&args)["changed"], false);
+    assert_eq!(maps(), made);
+    fs::write(&problem, "another missing module").unwrap();
+    let report = world.load(&args);
+    assert_eq!(
+        report["partly_loaded"][0]["reason"],
+        "another missing module"
+    );
+    assert_eq!(maps(), made + 1);
 
     // The same commit, but now Go finds the module.
     fs::remove_file(problem).unwrap();

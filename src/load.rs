@@ -455,11 +455,10 @@ impl Workshop<'_> {
             folder,
             self.tools
         ]));
-        let file = format!("maps/{key}.scip");
-        let path = self.work.join(&file);
-        if path.exists() {
+        let whole = format!("maps/{key}.scip");
+        if self.work.join(&whole).exists() {
             return Ok(Map {
-                file,
+                file: whole,
                 ..Map::default()
             });
         }
@@ -476,31 +475,36 @@ impl Workshop<'_> {
         let env = [("GOWORK", go_work.as_deref().unwrap_or("off"))];
         let report = self.run(&check, Some(&module_dir), &env)?;
         let (partial_files, problem) = partial_files(&report, dir)?;
-        let part = path.with_extension("part");
-        let out = part.to_string_lossy();
-        let argv = [
-            &*self.scip_go,
-            "index",
-            "--quiet",
-            "--module-version",
-            &commit[..12],
-            "--repository-remote",
-            &source.name,
-            "--output",
-            &*out,
-        ];
-        self.run(&argv, Some(&module_dir), &env)?;
-        if workspace.is_some() {
-            name_workspace_modules(&part, &commit[..12]).map_err(|e| e.to_string())?;
-        }
-        // A missing dependency may be there next time, so keep only whole maps for later runs.
-        let file = if partial_files.is_empty() {
-            file
+        // A missing library may be there next time. Use a map with holes again only while Go
+        // reports the same problems.
+        let file = if problem.is_none() {
+            whole
         } else {
-            format!("maps/{key}.partial.scip")
+            let problems = report.lines().filter(|l| l.starts_with("problem\t"));
+            let problems = digest(&json!(problems.collect::<Vec<_>>()));
+            format!("maps/{key}.{}.scip", &problems[..12])
         };
-        fs::rename(&part, self.work.join(&file))
-            .map_err(|e| format!("scip-go made no map: {e}"))?;
+        let map = self.work.join(&file);
+        if !map.exists() {
+            let part = map.with_extension("part");
+            let out = part.to_string_lossy();
+            let argv = [
+                &*self.scip_go,
+                "index",
+                "--quiet",
+                "--module-version",
+                &commit[..12],
+                "--repository-remote",
+                &source.name,
+                "--output",
+                &*out,
+            ];
+            self.run(&argv, Some(&module_dir), &env)?;
+            if workspace.is_some() {
+                name_workspace_modules(&part, &commit[..12]).map_err(|e| e.to_string())?;
+            }
+            fs::rename(&part, &map).map_err(|e| format!("scip-go made no map: {e}"))?;
+        }
         Ok(Map {
             file,
             partial_files,
