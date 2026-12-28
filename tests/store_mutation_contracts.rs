@@ -71,6 +71,11 @@ fn store_trait_default_methods_contract() {
     assert_eq!(stub.candidates(&ids, &[], false).unwrap(), ["b1", "b2"]);
     assert!(stub.extra_gaps().is_empty());
     assert!(stub.execution_stats().is_none());
+    // A store that keeps no text says so, and never passes for one with nothing to find.
+    assert!(stub.put_text("r", SHA_A, Path::new(".")).is_err());
+    assert_eq!(stub.text("r", SHA_A).unwrap(), None);
+    assert!(stub.text_candidates("r", SHA_A, &[]).unwrap().is_empty());
+    assert!(stub.text_piece(SHA_A).is_err());
 }
 
 #[test]
