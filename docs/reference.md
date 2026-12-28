@@ -159,6 +159,16 @@ Repos are named `host/path`, for example `github.com/acme/api` or `gitlab.com/gr
 
 `host_repo_id` is the host's own ID for the repo, as a string. With it, a renamed repo keeps its history. Node IDs look like `repo:github.com/acme/web` and `file:github.com/acme/web//src/index.ts`.
 
+## Several modules in one repository
+
+Give each Go module or TypeScript project its own target. If one lives in a folder, name the folder in `root`:
+
+```json
+{"repo": "github.com/acme/tools", "target": "cli", "root": "cmd/cli", "scip": "cli.scip", "sources": "tools"}
+```
+
+A map names its files from the folder it was made in, and `root` puts the rest of the path back. `sources` and `checksums` still start at the top of the repository.
+
 ## Packages, security notices and services
 
 A manifest can also name files about your packages and running services. `examples/demo.json` uses all of these except `bazel`. Paths are relative to the manifest.

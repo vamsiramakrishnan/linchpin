@@ -2337,7 +2337,9 @@ impl<'a> Investigation<'a> {
                         .is_ok()
             };
             let reason_detail = if sf.language == "go" && parsed.manager == "gomod" {
-                let sf_dir = match sf.path.rsplit_once('/') {
+                let root = row.get("root").and_then(Value::as_str).unwrap_or("");
+                let in_module = sf.path.strip_prefix(root).unwrap_or(&sf.path);
+                let sf_dir = match in_module.trim_start_matches('/').rsplit_once('/') {
                     Some((d, _)) => d,
                     None => "",
                 };

@@ -5,6 +5,7 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 ## [Unreleased]
 
+- Added `root` to manifest targets: the folder in the repository that the map was made in. Maps name their files from that folder, so a repository with several Go modules or TypeScript projects can now be loaded with the right file names.
 - Fixed answers that were called complete although a file could not be read, because it is over 2 MB or is not text. Any name that such a file could use now gets a `SKIPPED_FILE_MATCH` gap that names the file. Load your maps again to get this for TypeScript, Python and Rust files that are not text.
 
 ## [0.6.0] - 2026-12-28

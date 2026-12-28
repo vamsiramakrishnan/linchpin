@@ -586,12 +586,19 @@ fn push_implements_edges(
 }
 
 /// Decode raw SCIP protobuf bytes once into both the evidence batch and sorted document list.
+/// `root` is the folder in the repo that the index was made in. An index names its files from there.
 pub fn read_scip_bytes_with_docs(
     bytes: &[u8],
     path: &Path,
     repo: &str,
+    root: Option<&str>,
 ) -> Result<(Batch, Vec<String>)> {
-    let index = load_index_bytes(bytes, path)?;
+    let mut index = load_index_bytes(bytes, path)?;
+    if let Some(root) = root {
+        for doc in &mut index.documents {
+            doc.relative_path = format!("{root}/{}", doc.relative_path);
+        }
+    }
     extract_batch_and_docs(&index, repo)
 }
 
@@ -609,7 +616,7 @@ pub fn read_scip(path: &Path, repo: &str) -> Result<Batch> {
         });
     }
     let bytes = fs::read(path)?;
-    Ok(read_scip_bytes_with_docs(&bytes, path, repo)?.0)
+    Ok(read_scip_bytes_with_docs(&bytes, path, repo, None)?.0)
 }
 
 /// Convert a 0-based UTF-16 code-unit column into a UTF-8 byte offset within `line_bytes`.
