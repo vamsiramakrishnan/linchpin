@@ -78,7 +78,7 @@ pub trait Store: Send + Sync {
         kinds: Option<&[&str]>,
         limit: usize,
     ) -> Result<Vec<(String, Edge)>> {
-        if batch_ids.is_empty() || nodes.is_empty() || kinds == Some(&[]) || limit == 0 {
+        if nodes.is_empty() || kinds == Some(&[]) || limit == 0 {
             return Ok(Vec::new());
         }
         let mut found = Vec::new();
@@ -200,17 +200,12 @@ fn first_edges(mut edges: Vec<(String, Edge)>, limit: usize) -> Vec<(String, Edg
     }
     edges.sort_unstable_by(|a, b| ends(a).cmp(&ends(b)));
     // Comparing proofs is slow, so only edges with equal ends that may be returned pay for it.
-    let mut start = 0;
-    while start < edges.len().min(limit) {
-        let same = edges[start..]
-            .iter()
-            .take_while(|e| ends(e) == ends(&edges[start]))
-            .count();
-        if same > 1 {
-            edges[start..start + same]
-                .sort_by_cached_key(|(id, e)| (canonical(&e.proof), id.clone()));
-        }
-        start += same;
+    let last = limit.checked_sub(1).and_then(|i| edges.get(i));
+    if let Some(end) = last.map(|last| edges.partition_point(|e| ends(e) <= ends(last))) {
+        edges.truncate(end);
+    }
+    for same in edges.chunk_by_mut(|a, b| ends(a) == ends(b)) {
+        same.sort_by_cached_key(|(id, e)| (canonical(&e.proof), id.clone()));
     }
     edges.truncate(limit);
     edges

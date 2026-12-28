@@ -476,3 +476,40 @@ fn a_lost_or_damaged_fact_file_fails_the_query() {
     assert!(find(&reopen(), "b1").is_err());
     assert!(store.facts("never published").is_err());
 }
+
+/// Edges that differ only in their proof or batch come back in one order, at every limit.
+#[test]
+fn a_limit_keeps_the_first_edges_in_order() {
+    let edge = |dst: &str, n: u32| Edge::new("pkg:npm/a@1", "depends_on", dst, json!({"n": n}));
+    let batch = |edges: Vec<Edge>| Batch {
+        edges,
+        ..Default::default()
+    };
+    let (b, c) = ("pkg:npm/b@1", "pkg:npm/c@1");
+    let batches = BTreeMap::from([
+        (
+            "b1".to_string(),
+            batch(vec![edge(c, 1), edge(b, 3), edge(b, 1)]),
+        ),
+        ("b2".to_string(), batch(vec![edge(b, 2), edge(b, 1)])),
+    ]);
+    let row =
+        |id: &str| json!({"repo": "@supply", "target": id, "status": "evidence", "batch": id});
+    let store = SQLiteStore::open_memory().unwrap();
+    store
+        .publish("v", &json!({"targets": [row("b1"), row("b2")]}), &batches)
+        .unwrap();
+    let expected = [
+        ("b1", edge(b, 1)),
+        ("b2", edge(b, 1)),
+        ("b2", edge(b, 2)),
+        ("b1", edge(b, 3)),
+        ("b1", edge(c, 1)),
+    ]
+    .map(|(id, e)| (id.to_string(), e));
+    let ids = ["b1".to_string(), "b2".to_string()];
+    for limit in 0..=6 {
+        let found = store.lookup(&ids, &["pkg:npm/a@1".into()], false, None, limit);
+        assert_eq!(found.unwrap(), expected[..limit.min(5)], "limit {limit}");
+    }
+}

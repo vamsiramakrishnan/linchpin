@@ -5,8 +5,8 @@
 use linchpin::facts::{Directory, FactFile, FactSource, Section, FOOTER_LEN};
 use linchpin::ingestion::ingest;
 use linchpin::model::{
-    canonical, file_id, parse_scip_symbol, sha256_hex, symbol_join_key, symbol_package_key, Batch,
-    Edge, Result, SymbolMeta,
+    canonical, directory_key, file_id, parse_scip_symbol, sha256_hex, symbol_join_key,
+    symbol_package_key, Batch, Edge, Result, SymbolMeta,
 };
 use linchpin::store::{PointerInfo, SQLiteStore, Store};
 use serde_json::{json, Value};
@@ -601,4 +601,24 @@ fn paths_that_file_ids_escape_are_stored_and_found() {
         .lookup(std::slice::from_ref(&file), false, None)
         .unwrap();
     assert_eq!(sorted(from), sorted([edges[1].clone()]));
+}
+
+/// The directory finds the files to open, so every spelling of a symbol must share one entry.
+#[test]
+fn every_version_of_a_symbol_shares_one_directory_entry() {
+    let v1 = "scip:scip-go gomod example.org/a v1 `example.org/a/b c`/Run().";
+    let v2 = "scip:scip-go gomod example.org/a v2 `example.org/a/b c`/Run().";
+    let package = "scip-join:scip-go gomod example.org/a ";
+    for node in [v1, v2, symbol_join_key(v1).as_str()] {
+        assert_eq!(directory_key(node), package, "{node}");
+    }
+    // SCIP writes a space inside a name as two.
+    let spaced = "scip:tool npm my  pkg 1 `a.ts`/f().";
+    assert_eq!(directory_key(spaced), "scip-join:tool npm my  pkg ");
+    assert_eq!(
+        directory_key(&symbol_join_key(spaced)),
+        directory_key(spaced)
+    );
+    assert_eq!(directory_key("file:acme/api//src/a.ts"), "repo:acme/api");
+    assert_eq!(directory_key("pkg:npm/a@1"), "pkg:npm/a@1");
 }

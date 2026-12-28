@@ -15,32 +15,25 @@ fn storage(why: impl std::fmt::Display) -> LinchpinError {
     LinchpinError::Storage(why.to_string())
 }
 
+/// Name, contents and compressed size of each decoded file, the least recently used first.
 #[derive(Default)]
-struct Open {
-    /// Decoded file, compressed size, and when it was last used.
-    files: HashMap<String, (Arc<FactFile>, usize, u64)>,
-    clock: u64,
-}
+struct Open(Vec<(String, Arc<FactFile>, usize)>);
 
 impl Open {
     fn get(&mut self, sha256: &str) -> Option<Arc<FactFile>> {
-        self.clock += 1;
-        let (file, _, used) = self.files.get_mut(sha256)?;
-        *used = self.clock;
-        Some(file.clone())
+        let at = self.0.iter().position(|f| f.0 == sha256)?;
+        let entry = self.0.remove(at);
+        let file = entry.1.clone();
+        self.0.push(entry);
+        Some(file)
     }
 
     /// Keep a file, and drop the least recently used ones that no longer fit.
     fn keep(&mut self, sha256: &str, file: Arc<FactFile>, size: usize, max: usize) {
-        self.clock += 1;
-        self.files
-            .insert(sha256.to_string(), (file, size, self.clock));
-        while self.files.len() > 1 && self.files.values().map(|f| f.1).sum::<usize>() > max {
-            let oldest = self.files.iter().min_by_key(|(_, f)| f.2);
-            let Some(oldest) = oldest.map(|(sha, _)| sha.clone()) else {
-                break;
-            };
-            self.files.remove(&oldest);
+        self.0.retain(|f| f.0 != sha256);
+        self.0.push((sha256.to_string(), file, size));
+        while self.0.len() > 1 && self.0.iter().map(|f| f.2).sum::<usize>() > max {
+            self.0.remove(0);
         }
     }
 }
@@ -122,6 +115,9 @@ impl FactFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::facts::FactSource;
+    use crate::model::Batch;
+    use std::collections::BTreeSet;
 
     #[test]
     fn the_least_recently_used_files_are_dropped_first() {
@@ -132,14 +128,34 @@ mod tests {
         assert!(open.get("a").is_some());
         open.keep("d", Arc::default(), 10, 30);
         let kept = |open: &Open| {
-            let mut names: Vec<String> = open.files.keys().cloned().collect();
-            names.sort();
+            let names: Vec<&str> = open.0.iter().map(|f| f.0.as_str()).collect();
             names.concat()
         };
-        assert_eq!(kept(&open), "acd");
+        assert_eq!(kept(&open), "cad");
+        open.keep("c", Arc::default(), 10, 30);
+        assert_eq!(kept(&open), "adc");
         // A file that is too large on its own is still kept, alone.
         open.keep("e", Arc::default(), 99, 30);
         assert_eq!(kept(&open), "e");
+    }
+
+    #[test]
+    fn files_stay_open_between_reads() {
+        let files = FactFiles::new(None);
+        let row =
+            |target: &str| serde_json::json!({"repo": "o/r", "target": target, "commit": "c"});
+        let batch = Batch::default();
+        let names = ["a", "b"].map(|target| {
+            let row = row(target);
+            let source = FactSource::from_row(&row, &batch).unwrap();
+            let facts = FactFile::build(&source).unwrap().encode().unwrap();
+            files.put(&facts).unwrap();
+            facts.sha256
+        });
+        assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 2);
+        let open = || names.each_ref().map(|name| files.get(name).unwrap());
+        let (first, second) = (open(), open());
+        assert!(first.iter().zip(&second).all(|(a, b)| Arc::ptr_eq(a, b)));
     }
 
     #[test]

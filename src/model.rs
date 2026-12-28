@@ -576,15 +576,18 @@ pub(crate) fn write_join_key(node: &str, out: &mut String) {
 pub fn directory_key(node: &str) -> String {
     let mut key = symbol_join_key(node);
     if key.starts_with("scip-join:") {
-        // A doubled space is part of a name. The third single one ends the package.
-        let (mut at, mut fields) = (0, 0);
-        while let Some(space) = key[at..].find(' ').map(|i| at + i) {
-            let doubled = key[space + 1..].starts_with(' ');
-            at = space + 1 + usize::from(doubled);
-            fields += usize::from(!doubled);
-            if fields == 3 {
-                key.truncate(at);
-                break;
+        // Spaces inside a name are doubled, so an odd run of them ends a field. The third field
+        // ends the package.
+        let (mut odd, mut fields) = (false, 0);
+        for (at, byte) in key.bytes().enumerate() {
+            if byte == b' ' {
+                odd = !odd;
+            } else if std::mem::take(&mut odd) {
+                fields += 1;
+                if fields == 3 {
+                    key.truncate(at);
+                    break;
+                }
             }
         }
     } else if let Some((repo, _)) = key.strip_prefix("file:").and_then(|k| k.split_once("//")) {
