@@ -215,6 +215,8 @@ All paths use the single `linchpin` crate under `src/` (PR 9 crate split is defe
 | 21 | Add `linchpin import` (multi-SCIP merge, `Manifest v2`), separate-job **post-merge-only** Sigstore / per-repo offline team key provenance (PR indexes drive PR checks only; receipt marked unverified, never approves release or becomes base view), and CI impact check | 7, 14 | `src/main.rs`, `src/import.rs`, `src/provenance.rs`, `src/release.rs` |
 | 22 | Add the web UI: search, file view, freshness (plus minimal sequential mirror+Zoekt sync for `docker compose up`) | 19 | `src/web/`, `src/api.rs` |
 
+PR 12 ships as five pull requests, in this order: a fast fact file reader, queries from fact files (removes the `facts` table), ingest limits, Postgres and object storage, garbage collection.
+
 PR 0 and PRs 1 to 8 share files, so land them one at a time. These pairs touch different files, so two agents can build them at once: 10 and 11, 14 and 15, 17 and 19, 21 and 22.
 
 ### Checks
