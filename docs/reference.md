@@ -29,6 +29,7 @@ New here? Start with the [README](../README.md) and [Use Linchpin on your own co
 | `UNINDEXED` | A repository or file wasn't loaded. | Make its map again from the same commit, and load it. |
 | `PIN_MISMATCH` | A repository uses a version that isn't loaded. | Load that version, or correct `pins` in the manifest. |
 | `UNVERIFIED_BINDING` | The manifest doesn't say which version is used. | Add it to `pins`. |
+| `UNMATCHED_PACKAGE_REFERENCE` | Someone uses a name from a compiled file of this npm package, such as `dist/index.d.ts`. It is probably the name you asked about, but the maps don't prove it. | Look at the named file. |
 | `SKIPPED_FILE_MATCH` | A file that wasn't read, such as a Windows-only one, mentions the name. | Look at the named file. |
 | `MISSING_IMPLEMENTATION_LINK` | A type may follow the interface, but the map doesn't say so. | Look at the named types. |
 
