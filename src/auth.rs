@@ -74,10 +74,8 @@ impl AuthorizedScope {
             text.match_indices(denied.as_str()).any(|(at, _)| {
                 let end = at + denied.len();
                 !self.allowed_spellings.iter().any(|ok| {
-                    ok.len() > denied.len()
-                        && text
-                            .match_indices(ok.as_str())
-                            .any(|(from, _)| from <= at && end <= from + ok.len())
+                    text.match_indices(ok.as_str())
+                        .any(|(from, _)| from <= at && end <= from + ok.len())
                 })
             })
         })

@@ -1266,3 +1266,64 @@ fn pr8b_ts_structural_gaps_does_not_falsely_truncate_high_ref_types() {
     assert_eq!(res["coverage"], "indexed_scope", "{res}");
     assert!(res["gaps"].as_array().unwrap().is_empty(), "{res}");
 }
+
+#[test]
+fn only_other_declarations_of_the_same_symbol_are_listed_as_overloads() {
+    let store = SQLiteStore::open_memory().unwrap();
+    let file = "file:acme/app//Repo.ts";
+    let save = "scip:scip-typescript npm @acme/app 1.0.0 `Repo.ts`/Repo#save().";
+    let other_version = "scip:scip-typescript npm @acme/app 2.0.0 `Repo.ts`/Repo#save().";
+    let once = "scip:scip-typescript npm @acme/app 1.0.0 `Repo.ts`/once().";
+    let define = |symbol: &str, line: u32| {
+        Edge::new(
+            symbol,
+            "defined_in",
+            file,
+            json!({"path": "Repo.ts", "range": [line, 0, line, 4], "position_encoding": 2, "roles": 1}),
+        )
+    };
+    let edges = vec![
+        define(save, 0),
+        define(save, 1),
+        define(other_version, 2),
+        define(once, 3),
+        Edge::new(
+            file,
+            "references",
+            once,
+            json!({"path": "Repo.ts", "range": [4, 0, 4, 4], "position_encoding": 2, "roles": 0}),
+        ),
+    ];
+    let batch = Batch {
+        edges,
+        ..Default::default()
+    };
+    let doc = json!({
+        "version": 1,
+        "view": "v",
+        "targets": [{
+            "repo": "acme/app", "target": "ts", "commit": C1, "status": "indexed",
+            "verified": true, "batch": "b", "files": {file: FSHA}, "gaps": []
+        }]
+    });
+    let batches = BTreeMap::from([("b".to_string(), batch)]);
+    store.publish("v", &doc, &batches).unwrap();
+
+    let overloads = |line: usize| -> Vec<Value> {
+        let scope = AuthorizedScope::unrestricted_local();
+        let request = refs_req("v", "acme/app", "Repo.ts", line, 1);
+        let answer = run_refs(&store, &request, &scope).unwrap();
+        assert_eq!(answer["symbols"].as_array().unwrap().len(), 1, "{answer}");
+        let rows = answer["results"].as_array().unwrap();
+        rows.iter()
+            .filter(|r| r["relation"] == "overload")
+            .map(|r| r["line"].clone())
+            .collect()
+    };
+    assert_eq!(overloads(1), [json!(2)]);
+    assert!(overloads(4).is_empty());
+    assert!(
+        overloads(5).is_empty(),
+        "a call to a function declared once"
+    );
+}

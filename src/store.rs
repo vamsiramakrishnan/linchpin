@@ -1247,6 +1247,24 @@ mod tests {
     }
 
     #[test]
+    fn a_first_lookup_does_not_load_every_posting() {
+        let store = SQLiteStore::open_memory().unwrap();
+        let sym = "scip:test pkg 1.0 a().";
+        let batch = Batch {
+            edges: vec![Edge::new("file:demo/a//a.ts", "references", sym, json!({}))],
+            ..Default::default()
+        };
+        let manifest = json!({"targets": [{"batch": "b1", "repo": "demo/a", "target": "ts"}]});
+        let batches = BTreeMap::from([("b1".to_string(), batch)]);
+        store.publish("v1", &manifest, &batches).unwrap();
+        *store.postings.write().unwrap() = Default::default();
+
+        let got = store.candidate_ref_batches(&["b1".to_string()], sym);
+        assert_eq!(got.unwrap(), ["b1"]);
+        assert!(store.postings.read().unwrap().loaded_batches.is_empty());
+    }
+
+    #[test]
     fn jiff_timestamp_formats_rfc3339_micros_utc() {
         let ts = format!("{:.6}", Timestamp::now());
         assert_eq!(ts.len(), 27, "ts={ts}");

@@ -1388,4 +1388,25 @@ mod tests {
         assert!(SCIP_PARAM_RE.is_match("price().(amount)"));
         assert!(SCIP_FN_RE.is_match("price()."));
     }
+
+    #[test]
+    fn mapped_checks_are_the_mandatory_ones_and_those_of_the_given_repos() {
+        let mut names = RepoDirectory::default();
+        for (key, name) in [("rk_shop", "acme/shop"), ("rk_api", "acme/api")] {
+            let name = crate::repos::RepoName::parse(name).unwrap();
+            names.add_alias(key, name, true, true);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("policy.toml");
+        let text = "mandatory = [\"unit\"]\n[repos]\n\"acme/shop\" = [\"e2e\", \"unit\"]\n\"acme/api\" = [\"api\"]\n";
+        fs::write(&policy, text).unwrap();
+        let checks = |repos: &[&str]| {
+            let repos: Vec<String> = repos.iter().map(|r| r.to_string()).collect();
+            mapped_checks(Some(&policy), &names, &repos)
+        };
+        assert_eq!(checks(&["rk_shop"]), ["unit", "e2e"]);
+        assert_eq!(checks(&["rk_api"]), ["unit", "api"]);
+        assert_eq!(checks(&[]), ["unit"]);
+        assert!(mapped_checks(None, &names, &[]).is_empty());
+    }
 }
