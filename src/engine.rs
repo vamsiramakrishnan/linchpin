@@ -2978,13 +2978,11 @@ fn is_skipped_diff_symbol(m: &crate::model::SymbolMeta) -> bool {
     m.kind == 16 || m.kind == 37 || m.symbol.ends_with('/') || m.join_key.ends_with('/')
 }
 
-fn normalized_effective_sig(m: &crate::model::SymbolMeta) -> String {
-    let raw = if !m.doc_sig.is_empty() {
-        m.doc_sig.as_str()
-    } else {
-        m.signature.as_str()
-    };
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+/// `doc_sig` is not used here: scip-go puts the comment above a name in it. `signature` already
+/// falls back to it for indexers that have nothing better.
+fn normalized_sig(m: &crate::model::SymbolMeta) -> String {
+    let words: Vec<&str> = m.signature.split_whitespace().collect();
+    words.join(" ")
 }
 
 fn ast_hash_for_file<'a>(w: &'a Investigation<'_>, rid: &str, fnode: &str) -> Option<&'a str> {
@@ -3257,8 +3255,8 @@ pub fn diff(
                             }));
                         }
                         (Some(bm), Some(hm)) => {
-                            let sig_b = normalized_effective_sig(bm);
-                            let sig_h = normalized_effective_sig(hm);
+                            let sig_b = normalized_sig(bm);
+                            let sig_h = normalized_sig(hm);
                             let access_changed = !bm.access_modifier.is_empty()
                                 && !hm.access_modifier.is_empty()
                                 && bm.access_modifier != hm.access_modifier;

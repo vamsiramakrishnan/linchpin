@@ -3,6 +3,10 @@
 All notable changes to `linchpin` are documented in this file.
 CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/receipt schemas are preserved across `0.3.0` → `0.4.0`.
 
+## [Unreleased]
+
+- Fixed `diff` for Go names that have a comment. It compared the comments, so it listed a changed signature under `behavioral_impact` instead of `build_impact`, and a reworded comment under `build_impact`.
+
 ## [0.6.0] - 2026-12-28
 
 - **Breaking:** repos are now identified by host and full path, at any depth, such as `gitlab.com/group/sub/api`. File IDs use `//` after the repo: `file:demo/shop//checkout.ts`. Databases from 0.5.0 and earlier are refused with a message to ingest again.
