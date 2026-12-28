@@ -382,6 +382,11 @@ fn two_older_versions_of_one_repository_can_be_in_use() {
     world.commit("a/web", &[Module { name, ..app(calls) }]);
     let report = world.load(&["./a/lib", "./a/app", "./a/web"]);
     let older = report["older_versions"].as_array().unwrap();
+    // They are unpacked at the same time, so they must not share files of Git.
+    assert!(older.iter().all(|o| o["problem"].is_null()), "{report}");
+    for repo in fs::read_dir(world.path("db.sqlite.work/git")).unwrap() {
+        assert!(!repo.unwrap().path().join("worktrees").exists());
+    }
     let older: Vec<&Value> = older.iter().map(|o| &o["commit"]).collect();
     assert!(older.len() == 2 && commits[..2].iter().all(|c| older.contains(&&json!(c))));
     let answer = world.refs("a/lib", "a.go", "3");
