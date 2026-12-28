@@ -65,7 +65,7 @@ Linchpin works with agents that support MCP, such as Claude Code, Cursor and Ant
 
 The agent can ask questions, but it can't change anything through Linchpin.
 
-We gave an agent the same 10 questions with and without Linchpin. It found every place in 9 of 10 with it and 8 of 10 without, which is too close to call. Each question was about one repository that the agent could search itself. We haven't yet tested questions that span several repositories. [Read the trial](docs/agent-trial.md).
+Does it help? We gave an agent 20 questions, with and without Linchpin. It found every place in 19 of 20 with it and 18 of 20 without, which is too close to call. The agent had all the code on its machine and could search it. We haven't yet tested an agent that has only one of the repositories. [Read the trials](docs/agent-trial.md).
 
 ## How accurate is it?
 
@@ -76,12 +76,13 @@ We asked for every use of 200 names in each of two open-source projects, and com
 | Prometheus (Go) | 171 | 0 | 29 | 48 ms (40 to 320) |
 | TypeORM (TypeScript) | 168 | 0 | 32 | 46 ms (39 to 514) |
 
-Names that are used widely get "not complete" more often. It was 5 of the 10 names in our [agent trial](docs/agent-trial.md), and most often Go interfaces.
+Names that are used widely get "not complete" more often. It was 5 of the 10 names in our [first agent trial](docs/agent-trial.md), and most often Go interfaces.
 
 Each question started a new Linchpin process on a 4-core cloud machine. Most of the time goes to opening the data file.
 
 ## What it doesn't do yet
 
+- It shows what a change affects, but it can't yet tell you which of those projects will stop working. [We tried it](docs/agent-trial.md#a-harder-question-what-breaks).
 - It doesn't watch your repositories. You prepare the data and load it yourself.
 - It has been tested on large projects only in Go and TypeScript.
 - It keeps its data in one SQLite database on one machine.
