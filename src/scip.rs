@@ -483,32 +483,20 @@ fn collect_symbol_meta(
             }
         }
         let sig_truncated = is_signature_truncated(&signature) || is_signature_truncated(&doc_sig);
+        // One symbol can name several declarations: every blank identifier (`var _ I = T{}`) in a Go
+        // package shares one, and scip-go lists them in a different order on each run. Merge them
+        // field by field so the stored row does not depend on that order.
         let entry = out.entry(join_key.clone()).or_insert_with(|| SymbolMeta {
-            symbol: node,
             join_key,
-            kind: info.kind,
-            signature: signature.clone(),
-            doc_sig: doc_sig.clone(),
-            enclosing_type,
-            method_name,
-            embedded_types: Vec::new(),
-            def_file: String::new(),
-            ast_hash: String::new(),
-            access_modifier: String::new(),
-            sig_truncated,
+            ..Default::default()
         });
-        if entry.signature.is_empty() && !signature.is_empty() {
-            entry.signature = signature;
-        }
-        if entry.doc_sig.is_empty() && !doc_sig.is_empty() {
-            entry.doc_sig = doc_sig;
-        }
-        if sig_truncated {
-            entry.sig_truncated = true;
-        }
-        if entry.kind == 0 && info.kind != 0 {
-            entry.kind = info.kind;
-        }
+        merge_declared(&mut entry.symbol, node);
+        merge_declared(&mut entry.kind, info.kind);
+        merge_declared(&mut entry.signature, signature);
+        merge_declared(&mut entry.doc_sig, doc_sig);
+        merge_declared(&mut entry.enclosing_type, enclosing_type);
+        merge_declared(&mut entry.method_name, method_name);
+        entry.sig_truncated |= sig_truncated;
         if !embedded_ifaces.is_empty() {
             let mut merged: BTreeSet<String> = entry.embedded_types.iter().cloned().collect();
             merged.extend(embedded_ifaces);
@@ -516,6 +504,15 @@ fn collect_symbol_meta(
         }
     }
     Ok(())
+}
+
+/// Keeps the smaller of the values that are set, so merging gives the same result in any order.
+fn merge_declared<T: Ord + Default>(current: &mut T, other: T) {
+    *current = [std::mem::take(current), other]
+        .into_iter()
+        .filter(|value| *value != T::default())
+        .min()
+        .unwrap_or_default();
 }
 
 fn is_signature_truncated(sig: &str) -> bool {

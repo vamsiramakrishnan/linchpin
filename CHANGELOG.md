@@ -3,6 +3,10 @@
 All notable changes to `linchpin` are documented in this file.
 CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/receipt schemas are preserved across `0.3.0` → `0.4.0`.
 
+## [Unreleased]
+
+- Fixed symbol metadata that changed between `scip-go` runs on one commit. Declarations that share a symbol, such as Go blank identifiers, now merge the same way in any order, so `diff` can no longer report a `signature_changed` caused only by that order.
+
 ## [0.5.0] - 2026-12-27
 
 ### Correctness & SCIP Coverage (PRs 0–6)
