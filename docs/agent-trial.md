@@ -116,7 +116,7 @@ We also asked Linchpin alone about all 131 names in the library's newest version
 | Complete | 107 | 0 |
 | Not complete, though nothing was missing | 24 | 0 |
 
-Most of the 24 were marked because of files for other systems, such as Windows or AIX, which weren't in the maps. Our check covered Linux only, so it can't tell whether those files use the name.
+Of the 24, 19 were marked only because of files that a normal build on our Linux machine leaves out, such as files for an older version of Go or for macOS. They aren't in the maps. They aren't in our check either, so it can't tell whether those files use the name.
 
 ## A harder question: what breaks?
 
