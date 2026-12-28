@@ -77,6 +77,65 @@ export LINCHPIN_HMAC_KEY=dev-secret
 
 `quality.toml` lists the checks and `presubmit.toml` says when to run them. The ones in this repository check Linchpin itself, so write your own. Replace the parts in `<angle brackets>`. `verify-pr`, `replay` and `verify-rollout` need `LINCHPIN_HMAC_KEY` unless you pass `--allow-unsigned-local`.
 
+## Which consumers might stop compiling?
+
+Run `linchpin diff BASE HEAD PROVIDER`. Put the proposed provider and its consumers in
+`HEAD`. For each exact consumer pin, ingest the provider at that commit in any view
+in the same catalog. No compiler runs during a query. Consumers can pin different
+versions, including versions older than `BASE`.
+
+`impacted_repos` includes callers reached by the ordinary change walk.
+`build_impact` highlights build risks. For an older indexed pin, Linchpin compares
+that version's definitions with the head provider and checks actual consumer
+references and implementation links. It can find a removed import even when
+`BASE` no longer contains it. A warning on an older pin stays in `upgrade_impact`.
+The existing walk still determines immediate impact. If the provider moves and
+an unchanged consumer already pinned the destination in both views, the walk
+can still list that caller without raising a build warning.
+
+Read `compatibility` for the evidence per consumer target. The full result includes
+the provider commit, the older commit in `uses_commit`, and, for warnings, the
+original SCIP symbols, change reasons and up to five example locations per name.
+Lines start at one. `--brief` gives target counts and up to 20 repository names per list.
+
+| List | Interpretation |
+| --- | --- |
+| `breaks` | A referenced Go package or package-level declaration disappeared from the indexed build. |
+| `may_break` | A signature, member, type dependency or implementation requirement changed, or evidence of removal is inconclusive. Compile to decide. |
+| `not_checked` | Insufficient evidence. Inspect `head.gaps` for missing pins, ambiguous versions or skipped files. |
+| `no_break_found` | No incompatible use found in the compared maps. |
+| `up_to_date` | The exact pin already matches the head commit. |
+| `immediate` | A workspace, branch or local replacement follows the normal change walk. |
+
+A Go alias can preserve access to a moved type and its methods. Linchpin follows
+the target reference at the alias declaration and compares the resulting types.
+A changed comment cannot mask a changed signature. Neither successful comparison
+nor a clean build establishes runtime compatibility. Transitive dependencies,
+unkeyed struct literals and other build configurations need separate validation.
+A concrete warning can coexist with partial coverage. `--require-complete` still
+exits 3 on gaps or truncation.
+
+### Check predictions against Go
+
+[quality/upgrade.py](../quality/upgrade.py) uses the Go build tool as an independent
+oracle. Prepare a local catalog, a head manifest with one target per Go consumer,
+and the corresponding source directories and cached dependencies. Use local
+copies of the original consumer modules. The script edits temporary module files,
+builds each consumer before and after a local provider replacement, and never
+executes consumer binaries. Setup failures and failed baselines are unscored.
+
+```bash
+export LINCHPIN_DB=/path/to/trial.sqlite
+python3 quality/upgrade.py /path/to/head.json base prometheus/common \
+  /path/to/baseline /path/to/candidate --runs 9 --limit 500
+```
+
+The positive prediction is membership in `build_impact`. Inspect `groups` for
+abstentions and `false_clear` for failures labeled `no_break_found`. Precision or
+recall is null when its denominator is zero. The timing includes a new CLI
+process, opening the database and writing full JSON. It excludes indexing,
+compilation and one warmup per binary.
+
 ## Repository names
 
 Repos are named `host/path`, for example `github.com/acme/api` or `gitlab.com/group/sub/api`. A name without a host is local: `demo/shop` is `local/demo/shop`. Version 2 manifests set the host:
