@@ -406,7 +406,7 @@ pub struct Investigation<'a> {
     pub(crate) kept_rows: Vec<Value>,
     historical_cache: BTreeMap<(String, String), Vec<Value>>,
     pub upgrade_consumers: BTreeMap<(String, String), String>,
-    checked_pin_pairs: BTreeSet<(String, String)>,
+    checked_pins: BTreeSet<(String, String, String)>,
 }
 
 pub(crate) fn go_pkg_of(join_key_or_sym: &str) -> String {
@@ -497,6 +497,82 @@ pub(crate) fn scip_symbol_ident_and_role(sym: &str) -> (String, bool, bool) {
         .trim_matches('`')
         .to_string();
     (ident, is_member, false)
+}
+
+/// The file of a TypeScript symbol, and the names below it: `K.m` for `` src/`a.ts`/K#m(). ``. Compiling a
+/// file changes its path, not these names. Two exceptions are undone here: a constructor
+/// parameter that is also a property, and the count in `typeLiteral3:`. A file has no names.
+fn ts_name_path(sym: &str) -> (&str, Vec<String>) {
+    let Some(parsed) = parse_scip_symbol(sym) else {
+        return ("", Vec::new());
+    };
+    // The last quoted part that ends in `/` is the file.
+    let (file, below) = match parsed.descriptor.rfind("`/") {
+        Some(at) => parsed.descriptor.split_at(at + 2),
+        None => ("", parsed.descriptor),
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut quoted = false;
+    let mut start = true;
+    for c in below.chars() {
+        match c {
+            '`' => quoted = !quoted,
+            '#' | '.' | ':' | '/' | '(' | ')' if !quoted => start = true,
+            _ => {
+                if start {
+                    names.push(String::new());
+                }
+                start = false;
+                if let Some(name) = names.last_mut() {
+                    name.push(c);
+                }
+            }
+        }
+    }
+    if let Some(at) = names.iter().position(|n| n == "<constructor>") {
+        if at + 1 < names.len() {
+            names.remove(at);
+        }
+    }
+    for name in &mut names {
+        let literal = name.strip_prefix("typeLiteral");
+        if literal.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            *name = "typeLiteral".to_string();
+        }
+    }
+    (file, names)
+}
+
+/// `name` without the `$1` or `_2` that tools which merge files add to a name that would
+/// otherwise appear twice.
+fn without_count(name: &str) -> &str {
+    match name.rsplit_once(['$', '_']) {
+        Some((start, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => start,
+        _ => name,
+    }
+}
+
+/// Whether `file`, as [`ts_name_path`] gives it, can come out of a TypeScript compiler. It can't be
+/// an imported `.json` file.
+fn is_ts_code(file: &str) -> bool {
+    let name = file.trim_end_matches("`/");
+    [".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+}
+
+/// Whether `used`, a name from a package's compiled files, may be `source`, one from its source.
+fn may_be_compiled_from(used: &[String], source: &[String]) -> bool {
+    let same = |used: &String, source: &String| used == source || without_count(used) == source;
+    let unnamed = |path: &[String]| path.iter().any(|n| n == "typeLiteral");
+    if unnamed(used) || unnamed(source) {
+        // An unnamed type can move to another owner, so only the last name counts.
+        return match (used.last(), source.last()) {
+            (Some(u), Some(s)) => same(u, s),
+            _ => false,
+        };
+    }
+    used.len() == source.len() && used.iter().zip(source).all(|(u, s)| same(u, s))
 }
 
 fn strip_ts_ext_and_index(path: &str) -> &str {
@@ -1031,7 +1107,7 @@ impl<'a> Investigation<'a> {
             kept_rows: kept,
             historical_cache: BTreeMap::new(),
             upgrade_consumers: BTreeMap::new(),
-            checked_pin_pairs: BTreeSet::new(),
+            checked_pins: BTreeSet::new(),
         })
     }
 
@@ -1076,8 +1152,28 @@ impl<'a> Investigation<'a> {
         }
     }
 
-    /// Every reference to `symbol`, in any version.
+    /// Every reference to `symbol`, in any version. Adds a gap for each use that may exist but
+    /// that the indexes can't prove.
     pub fn take_symbol_refs(
+        &mut self,
+        symbol: &str,
+        count: Option<usize>,
+    ) -> Result<Vec<(String, Edge)>> {
+        self.compiled_package_gaps(&BTreeSet::from([symbol.to_string()]))?;
+        self.skipped_file_gaps(symbol)?;
+        self.linked_symbol_refs(symbol, count)
+    }
+
+    /// Checks that are too slow for every symbol of a deep answer, so they run only for the symbols
+    /// that the caller asked about.
+    pub(crate) fn asked_symbol_gaps(&mut self, symbol: &str) -> Result<()> {
+        self.ts_structural_gaps(symbol)?;
+        let (implementers, interfaces) = self.related_implements(symbol)?;
+        let linked = implementers.iter().chain(&interfaces);
+        self.missing_impl_gaps(symbol, &linked.map(|s| symbol_join_key(s)).collect())
+    }
+
+    fn linked_symbol_refs(
         &mut self,
         symbol: &str,
         count: Option<usize>,
@@ -1243,13 +1339,25 @@ impl<'a> Investigation<'a> {
         None
     }
 
+    /// The pin that says which commit of `provider` the code in `source` uses. A target always uses
+    /// its own code. Another target of the same repo may be a module that is used by release.
+    fn pin_between(source: &Value, provider: &Value) -> Option<(String, String)> {
+        let repo = provider.get("repo").and_then(Value::as_str)?;
+        let same_target =
+            source["repo"] == provider["repo"] && source["target"] == provider["target"];
+        if same_target {
+            return None;
+        }
+        Self::find_pin_key_for_provider(source, repo)
+    }
+
     pub(crate) fn check_pin_binding(
         &mut self,
         src_repo: &str,
         prov_key: &str,
         raw_val: Option<&str>,
     ) -> Result<PinBindingStatus> {
-        if src_repo == prov_key {
+        if src_repo == prov_key && raw_val.is_none() {
             return Ok(PinBindingStatus::Immediate);
         }
         if !self.scope.allows_repo(prov_key) {
@@ -1364,10 +1472,11 @@ impl<'a> Investigation<'a> {
                 if !reached_repos.contains(eff_prov) && !reached_repos.contains(src_repo) {
                     continue;
                 }
-                if !self
-                    .checked_pin_pairs
-                    .insert((src_repo.to_string(), prov_key.clone()))
-                {
+                if !self.checked_pins.insert((
+                    src_repo.to_string(),
+                    prov_key.clone(),
+                    raw.to_string(),
+                )) {
                     continue;
                 }
                 to_check.push((src_repo.to_string(), prov_key.clone(), raw.to_string()));
@@ -1455,14 +1564,10 @@ impl<'a> Investigation<'a> {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let pe = if sr != pr {
-                        Self::find_pin_key_for_provider(source, &pr)
-                    } else {
-                        None
-                    };
+                    let pe = Self::pin_between(source, provider);
                     (sr, pr, pc, pe)
                 };
-                if src_repo != prov_repo {
+                if src_repo != prov_repo || pin_entry.is_some() {
                     let (pk, pv) = match pin_entry.as_ref() {
                         Some((k, v)) => (k.as_str(), Some(v.as_str())),
                         None => (prov_repo.as_str(), None),
@@ -1527,11 +1632,7 @@ impl<'a> Investigation<'a> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let pe = if sr != pr {
-                Self::find_pin_key_for_provider(source, &pr)
-            } else {
-                None
-            };
+            let pe = Self::pin_between(source, provider);
             (sr, pr, pc, pe)
         };
         if let (Some(ref_parsed), Some(def_parsed), Some(pkg_key)) = (
@@ -1566,7 +1667,7 @@ impl<'a> Investigation<'a> {
                 }
             }
         }
-        if src_repo != prov_repo {
+        if src_repo != prov_repo || pin_entry.is_some() {
             let (pk, pv) = match pin_entry.as_ref() {
                 Some((k, v)) => (k.as_str(), Some(v.as_str())),
                 None => (prov_repo.as_str(), None),
@@ -2337,7 +2438,9 @@ impl<'a> Investigation<'a> {
                         .is_ok()
             };
             let reason_detail = if sf.language == "go" && parsed.manager == "gomod" {
-                let sf_dir = match sf.path.rsplit_once('/') {
+                let root = row.get("root").and_then(Value::as_str).unwrap_or("");
+                let in_module = sf.path.strip_prefix(root).unwrap_or(&sf.path);
+                let sf_dir = match in_module.trim_start_matches('/').rsplit_once('/') {
                     Some((d, _)) => d,
                     None => "",
                 };
@@ -2601,6 +2704,96 @@ impl<'a> Investigation<'a> {
         Ok(out)
     }
 
+    /// References to `package` from anywhere in the view whose symbol no loaded target defines.
+    /// `wanted` picks the symbols worth looking up.
+    fn undefined_package_refs(
+        &mut self,
+        package: &(String, String, String),
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, Edge)>> {
+        let field = |s: &str| s.replace(' ', "  ");
+        let (scheme, manager, name) = package;
+        let prefix = format!("scip:{} {} {} ", field(scheme), field(manager), field(name));
+        // The store finds targets by package, so any symbol of the package will do.
+        let any = format!("{prefix}. x.");
+        let users = self.store.candidates(&self.scip_batches, &[any], true)?;
+        let mut symbols = BTreeSet::new();
+        for bid in &users {
+            let facts = self.store.facts(bid)?;
+            let used = facts.symbols().filter(|s| s.starts_with(&prefix));
+            symbols.extend(used.filter(|s| wanted(s)).map(String::from));
+        }
+        if symbols.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: Vec<String> = symbols.into_iter().collect();
+        let defined = Some(&["defined_in"][..]);
+        let defined = self
+            .store
+            .lookup(&self.scip_batches, &names, false, defined, usize::MAX)?;
+        let defined: BTreeSet<String> = defined
+            .iter()
+            .map(|(_, e)| symbol_join_key(&e.src))
+            .collect();
+        let missing: Vec<String> = names
+            .into_iter()
+            .filter(|s| !defined.contains(&symbol_join_key(s)))
+            .collect();
+        self.take(&missing, true, Some(&["references"]), Some(&users), None)
+    }
+
+    /// A TypeScript library usually ships compiled files, so its users' indexes name
+    /// `dist/index.d.ts` where its own index names `src/index.ts`. Nothing in an index proves that
+    /// two such names are the same function, so report each use whose name matches one in `symbols`.
+    fn compiled_package_gaps(&mut self, symbols: &BTreeSet<String>) -> Result<()> {
+        // The names of each package by their last part, with the file of each.
+        type Names<'s> = BTreeMap<String, Vec<(&'s str, Vec<String>)>>;
+        let mut by_package: BTreeMap<_, Names<'_>> = BTreeMap::new();
+        for sym in symbols {
+            if let Some(package) = symbol_package_key(sym).filter(|p| p.1 == "npm") {
+                let (file, path) = ts_name_path(sym);
+                let last = path.last().cloned().unwrap_or_default();
+                let names = by_package.entry(package).or_default();
+                names.entry(last).or_default().push((file, path));
+            }
+        }
+        for (package, names) in by_package {
+            let found = self.undefined_package_refs(&package, |sym| {
+                let (used_file, used) = ts_name_path(sym);
+                if !is_ts_code(used_file) {
+                    return false;
+                }
+                let last = used.last().map_or("", String::as_str);
+                let same_last = [names.get(last), names.get(without_count(last))];
+                same_last
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|(file, source)| *file != used_file && may_be_compiled_from(&used, source))
+            })?;
+            let mut uses: BTreeMap<(String, String), usize> = BTreeMap::new();
+            for (_, e) in found {
+                *uses.entry((e.src, e.dst)).or_default() += 1;
+            }
+            for ((file, sym), count) in uses {
+                let times = if count == 1 { "once" } else { "more than once" };
+                let used = parse_scip_symbol(&sym)
+                    .map_or("", |p| p.descriptor)
+                    .replace('`', "");
+                self.gaps.insert(Gap::new(
+                    "UNMATCHED_PACKAGE_REFERENCE",
+                    file,
+                    format!(
+                        "uses {used} from {} {times}, and no loaded file of that package defines it. \
+                         It may be the compiled form of a name in this answer",
+                        package.2
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn project(&mut self, nodes: &BTreeSet<String>, reverse: bool) -> Result<Vec<(String, Edge)>> {
         let mut files = BTreeSet::new();
         let mut selected = Vec::new();
@@ -2625,12 +2818,14 @@ impl<'a> Investigation<'a> {
             }
         }
         let fvec: Vec<String> = files.into_iter().collect();
+        let mut packages = BTreeSet::new();
         let refs = if reverse {
             let defs = self.take(&fvec, true, Some(&["defined_in"]), Some(&selected), None)?;
             let symbols: BTreeSet<String> = defs.into_iter().map(|(_, e)| e.src).collect();
+            packages.extend(symbols.iter().filter_map(|s| symbol_package_key(s)));
             let mut gathered = Vec::new();
             for sym in symbols {
-                gathered.extend(self.take_symbol_refs(&sym, None)?);
+                gathered.extend(self.linked_symbol_refs(&sym, None)?);
             }
             gathered
         } else {
@@ -2662,6 +2857,39 @@ impl<'a> Investigation<'a> {
                         Edge::new(dep_repo, "repo_depends_on", prov_repo, proof),
                     )
                 });
+        }
+        // A name that the provider no longer has, or has only in its compiled form, still shows
+        // which package its user depends on. The user's pin shows which repo that package is.
+        for package in packages {
+            for (bid, e) in self.undefined_package_refs(&package, |_| true)? {
+                let user = self.rows[&bid].clone();
+                let user_repo = user["repo"].as_str().unwrap_or("").to_string();
+                let dep_repo = repo_id(&user_repo)?;
+                for prov_repo in nodes {
+                    let provider = prov_repo.strip_prefix("repo:").unwrap_or(prov_repo);
+                    let pair = (dep_repo.clone(), prov_repo.clone());
+                    if &dep_repo == prov_repo || pairs.contains_key(&pair) {
+                        continue;
+                    }
+                    let pin = Self::find_pin_key_for_provider(&user, provider);
+                    let (key, value) = match &pin {
+                        Some((k, v)) => (k.as_str(), Some(v.as_str())),
+                        None => (provider, None),
+                    };
+                    let bound = self.check_pin_binding(&user_repo, key, value)?;
+                    if matches!(bound, PinBindingStatus::Unverified { .. }) {
+                        continue;
+                    }
+                    let proof = json!({
+                        "symbol": e.dst,
+                        "reference": e.proof,
+                        "definition": null,
+                        "provider_commit": self.owners.get(provider),
+                    });
+                    let edge = Edge::new(&dep_repo, "repo_depends_on", prov_repo, proof);
+                    pairs.insert(pair, (bid.clone(), edge));
+                }
+            }
         }
         Ok(pairs.into_values().collect())
     }
@@ -2856,6 +3084,17 @@ impl<'a> Investigation<'a> {
         }
         if !roots.is_empty() && !reached_repos.is_empty() {
             self.check_pins_reaching(&reached_repos)?;
+        }
+        if opts.reverse && opts.kinds.is_none_or(|ks| ks.contains(&"references")) {
+            let symbols = found.keys().filter(|n| n.starts_with("scip:"));
+            let symbols: BTreeSet<String> = symbols.cloned().collect();
+            self.compiled_package_gaps(&symbols)?;
+            for sym in &symbols {
+                self.skipped_file_gaps(sym)?;
+            }
+            for sym in symbols.iter().filter(|s| roots.contains(s)) {
+                self.asked_symbol_gaps(sym)?;
+            }
         }
         let mut path: Option<Vec<String>> = None;
         if let Some(dest) = opts.to {

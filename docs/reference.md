@@ -29,8 +29,9 @@ New here? Start with the [README](../README.md) and [Use Linchpin on your own co
 | `UNINDEXED` | A repository or file wasn't loaded. | Make its map again from the same commit, and load it. |
 | `PIN_MISMATCH` | A repository uses a version that isn't loaded. | Load that version, or correct `pins` in the manifest. |
 | `UNVERIFIED_BINDING` | The manifest doesn't say which version is used. | Add it to `pins`. |
+| `UNMATCHED_PACKAGE_REFERENCE` | Someone uses a name from a compiled file of this npm package, such as `dist/index.d.ts`. It is probably the name you asked about, but the maps don't prove it. | Look at the named file. |
 | `SKIPPED_FILE_MATCH` | A file that wasn't read, such as a Windows-only one, mentions the name. | Look at the named file. |
-| `MISSING_IMPLEMENTATION_LINK` | A type may follow the interface, but the map doesn't say so. | Look at the named types. |
+| `MISSING_IMPLEMENTATION_LINK` | A type may follow the interface, but the map doesn't say so. Checked for the name you ask about, not for every name a deep `query` reaches. | Look at the named types. |
 
 [DESIGN.md](DESIGN.md) lists all of them.
 
@@ -159,13 +160,29 @@ Repos are named `host/path`, for example `github.com/acme/api` or `gitlab.com/gr
 
 `host_repo_id` is the host's own ID for the repo, as a string. With it, a renamed repo keeps its history. Node IDs look like `repo:github.com/acme/web` and `file:github.com/acme/web//src/index.ts`.
 
+## Several modules in one repository
+
+Give each Go module or TypeScript project its own target. If one lives in a folder, name the folder in `root`:
+
+```json
+{"repo": "github.com/acme/tools", "target": "cli", "root": "cmd/cli", "scip": "cli.scip", "sources": "tools"}
+```
+
+A map names its files from the folder it was made in, and `root` puts the rest of the path back. `sources` and `checksums` still start at the top of the repository.
+
+Linchpin assumes that the modules of one repository use each other as they are now. If one uses an older release of another, pin the repository in its own target: `"pins": {"github.com/acme/tools": "<commit of that release>"}`.
+
+## Files that a map covers only in part
+
+If a dependency can't be fetched or a file doesn't compile, `scip-go` leaves out the names it can't work out, and doesn't say so. List those files in the target as `"partial_files": ["cmd/main.go"]`. Linchpin then treats them like files that no map covers: if one mentions the name you asked about, the answer says so and isn't called complete. The target needs `sources`.
+
 ## Packages, security notices and services
 
 A manifest can also name files about your packages and running services. `examples/demo.json` uses all of these except `bazel`. Paths are relative to the manifest.
 
 | Key in the manifest | File | What it adds |
 | --- | --- | --- |
-| `supply.npm` | The output of `npm ls --all --json --long`. Without `--long`, packages are left out with no warning | Which npm package depends on which |
+| `supply.npm` | The output of `npm ls --all --json --long`. Without `--long`, npm leaves out the names of packages that come from a folder or from Git, and those become gaps | Which npm package depends on which |
 | `supply.sbom` | SPDX 2.3 or CycloneDX 1.5 files, as JSON | The packages in a build, and what they depend on |
 | `supply.osv` | The JSON output of `osv-scanner` | Security notices, and the packages they are about |
 | `supply.guac` | A GUAC query result | A second source for the links in the SBOM files |

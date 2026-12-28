@@ -1,8 +1,8 @@
 //! Immutable view ingestion from trusted CI manifests with explicit UNINDEXED tombstones.
 
 use crate::model::{
-    canonical, digest, file_id, parent_or_dot, part, repo_id, safe_join, service_id, sha256_hex,
-    validate_edge_signature, validate_sha, Batch, Edge, Gap, LinchpinError, Result,
+    canonical, digest, file_id, parent_or_dot, part, relative, repo_id, safe_join, service_id,
+    sha256_hex, validate_edge_signature, validate_sha, Batch, Edge, Gap, LinchpinError, Result,
     SkippedFileRecord,
 };
 use crate::repos::{identify, IdentifiedManifest};
@@ -109,6 +109,28 @@ fn unindexed_target(
     Ok((row, batch))
 }
 
+/// The files that a target's map covers only in part. They are read like files it leaves out, so
+/// they need `sources`.
+fn partial_files(raw: &Value) -> Result<BTreeSet<String>> {
+    let Some(list) = raw.get("partial_files") else {
+        return Ok(BTreeSet::new());
+    };
+    let usage = |why: &str| LinchpinError::Usage(why.to_string());
+    if !raw.get("sources").is_some_and(Value::is_string) {
+        return Err(usage("`partial_files` needs `sources`"));
+    }
+    let list = list.as_array();
+    let list = list.ok_or_else(|| usage("`partial_files` must be a list of files"))?;
+    list.iter()
+        .map(|file| {
+            let file = file.as_str();
+            let file = file.ok_or_else(|| usage("`partial_files` must be a list of files"))?;
+            relative(file)?;
+            Ok(file.to_string())
+        })
+        .collect()
+}
+
 /// Build one target. [`crate::repos::identify`] has already replaced repo names with keys.
 pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(Value, Batch)> {
     let repo = raw
@@ -128,6 +150,18 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
     if let Some(inputs) = raw.get("inputs").and_then(Value::as_str) {
         validate_sha(inputs, false)?;
     }
+    let module_root = match raw.get("root") {
+        None => None,
+        Some(Value::String(folder)) => {
+            relative(folder)?;
+            Some(folder.as_str())
+        }
+        Some(_) => {
+            let message = "`root` must be a folder in the repo";
+            return Err(LinchpinError::Usage(message.to_string()));
+        }
+    };
+    let partial = partial_files(raw)?;
     if let Some(pins) = raw.get("pins").and_then(Value::as_object) {
         for (name, rev) in pins {
             repo_id(name)?;
@@ -136,7 +170,7 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
     }
     let mut row_map = Map::new();
     for key in [
-        "repo", "commit", "target", "indexer", "inputs", "purl", "service", "pins",
+        "repo", "commit", "target", "indexer", "inputs", "purl", "service", "pins", "root",
     ] {
         if let Some(v) = raw.get(key) {
             row_map.insert(key.to_string(), v.clone());
@@ -193,10 +227,11 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
     if actual_sha != expected_sha {
         return unindexed_target(row, repo, target, "SCIP digest mismatch");
     }
-    let (mut batch, docs) = match read_scip_bytes_with_docs(&scip_bytes, &scip_path, repo) {
-        Ok(res) => res,
-        Err(e) => return unindexed_target(row, repo, target, e.to_string()),
-    };
+    let (mut batch, docs) =
+        match read_scip_bytes_with_docs(&scip_bytes, &scip_path, repo, module_root) {
+            Ok(res) => res,
+            Err(e) => return unindexed_target(row, repo, target, e.to_string()),
+        };
     if docs.is_empty() {
         return unindexed_target(
             row,
@@ -446,11 +481,28 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
     if let Some(sources_rel) = raw.get("sources").and_then(Value::as_str) {
         let src_dir = safe_join(root, sources_rel)?;
         if indexer == "scip-go" {
-            if let Some(go_mod) = read_go_module_path(&src_dir) {
+            let module_dir = match module_root {
+                Some(folder) => safe_join(&src_dir, folder)?,
+                None => src_dir.clone(),
+            };
+            if let Some(go_mod) = read_go_module_path(&module_dir) {
                 row["go_module"] = json!(go_mod);
             }
         }
-        let skipped = collect_skipped_files(&src_dir, indexer, &doc_set)?;
+        let whole: BTreeSet<String> = doc_set.difference(&partial).cloned().collect();
+        let mut skipped = collect_skipped_files(&src_dir, module_root, indexer, &whole)?;
+        for file in &mut skipped {
+            if doc_set.contains(&file.path) {
+                file.reason = "partial_map".to_string();
+            }
+        }
+        if let Some(file) = partial
+            .iter()
+            .find(|f| !skipped.iter().any(|s| s.path == **f))
+        {
+            let message = format!("`partial_files` names {file}, which is not a source file here");
+            return Err(LinchpinError::Usage(message));
+        }
         if !skipped.is_empty() {
             let summary: Vec<Value> = skipped
                 .iter()
@@ -482,6 +534,15 @@ const SKIP_DIRS: &[&str] = &[
     "build",
     "target",
 ];
+
+/// Whether an indexer passes over folders with this name.
+pub(crate) fn skips_folder(indexer: &str, name: &str) -> bool {
+    if indexer == "scip-go" {
+        return name.starts_with(['.', '_'])
+            || ["vendor", "testdata", "node_modules"].contains(&name);
+    }
+    SKIP_DIRS.contains(&name)
+}
 
 fn read_go_module_path(src_dir: &Path) -> Option<String> {
     let gomod = safe_join(src_dir, "go.mod").ok()?;
@@ -527,20 +588,23 @@ fn unread_file(path: String, language: &str) -> SkippedFileRecord {
 
 fn collect_skipped_files(
     src_dir: &Path,
+    root: Option<&str>,
     indexer: &str,
     doc_set: &BTreeSet<String>,
 ) -> Result<Vec<SkippedFileRecord>> {
     let Some(language) = indexed_language(indexer) else {
         return Ok(Vec::new());
     };
-    let mut stack = vec![String::new()];
+    let top = root.unwrap_or_default();
+    let mut stack = vec![top.to_string()];
     let mut out = Vec::new();
     while let Some(rel_dir) = stack.pop() {
         let abs_dir = if rel_dir.is_empty() {
             src_dir.to_path_buf()
         } else {
             let candidate = safe_join(src_dir, &rel_dir)?;
-            if indexer == "scip-go" && candidate.join("go.mod").is_file() {
+            // A folder with its own `go.mod` is another module, which has its own target.
+            if rel_dir != top && indexer == "scip-go" && candidate.join("go.mod").is_file() {
                 continue;
             }
             candidate
@@ -567,7 +631,7 @@ fn collect_skipped_files(
                 format!("{rel_dir}/{name}")
             };
             if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name) {
+                if !skips_folder(indexer, name) {
                     stack.push(rel);
                 }
                 continue;
