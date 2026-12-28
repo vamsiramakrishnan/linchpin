@@ -283,10 +283,10 @@ impl Workshop<'_> {
         let done = run_isolated_command_with(&argv, cwd, self.opts.timeout_secs, NETWORK_ENV, &set)
             .map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&done.output).into_owned();
-        match done.status.as_str() {
-            "pass" if done.truncated => Err("it printed too much to read".to_string()),
-            "pass" => Ok(text),
-            "timeout" => Err(format!("stopped after {} seconds", self.opts.timeout_secs)),
+        match (done.status.as_str(), done.truncated) {
+            ("pass", false) => Ok(text),
+            ("timeout", _) => Err(format!("stopped after {} seconds", self.opts.timeout_secs)),
+            ("pass", true) => Err("it printed too much to read".to_string()),
             _ => Err(reason(&text)),
         }
     }

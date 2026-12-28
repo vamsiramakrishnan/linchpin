@@ -369,6 +369,44 @@ fn it_loads_repositories_with_the_older_versions_they_use() {
 }
 
 #[test]
+fn two_older_versions_of_one_repository_can_be_in_use() {
+    let world = World::new();
+    let mut commits = Vec::new();
+    for version in ["v1.0.0", "v1.1.0", "v1.2.0"] {
+        commits.push(world.commit("a/lib", &[lib(&["Calc"])]));
+        world.git("a/lib", &["tag", version]);
+    }
+    world.commit("a/app", &[app(&[("ex.org/lib", "v1.0.0", "Calc")])]);
+    let calls = &[("ex.org/lib", "v1.1.0", "Calc")][..];
+    let name = "ex.org/web";
+    world.commit("a/web", &[Module { name, ..app(calls) }]);
+    let report = world.load(&["./a/lib", "./a/app", "./a/web"]);
+    let older = report["older_versions"].as_array().unwrap();
+    let older: Vec<&Value> = older.iter().map(|o| &o["commit"]).collect();
+    assert!(older.len() == 2 && commits[..2].iter().all(|c| older.contains(&&json!(c))));
+    let answer = world.refs("a/lib", "a.go", "3");
+    assert_eq!(users(&answer), ["a/app/a.go", "a/web/a.go"], "{answer}");
+    assert_eq!(answer["coverage"], "indexed_scope", "{answer}");
+}
+
+#[test]
+fn a_program_that_prints_too_much_or_never_ends_is_stopped() {
+    let world = World::new();
+    world.commit("a/lib", &[lib(&["Calc"])]);
+    let args = ["./a/lib", "--timeout", "2"];
+    let go = world.path("bin/go");
+    let with = |command: &str| {
+        let text = GO.replace("  list)", &format!("  list) {command};"));
+        fs::write(&go, text).unwrap();
+        world.load(&args)["unindexed"][0]["reason"].to_string()
+    };
+    let said = with("head -c 3000000 /dev/zero | tr '\\0' '\\n'");
+    assert!(said.contains("printed too much"), "{said}");
+    let said = with("sleep 30");
+    assert!(said.contains("stopped after 2 seconds"), "{said}");
+}
+
+#[test]
 fn it_loads_the_branch_tag_or_commit_that_was_asked_for() {
     let world = World::new();
     let first = world.commit("a/lib", &[lib(&["Calc"])]);
