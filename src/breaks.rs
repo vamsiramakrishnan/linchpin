@@ -953,3 +953,31 @@ fn check_row<'a>(
     lists.entry(list).or_default().push(entry);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_safe_pin_only_clears_walk_results_for_the_targets_it_covers() {
+        let assessment = Assessment {
+            commit: json!("head"),
+            lists: BTreeMap::from([
+                (
+                    "no_break_found",
+                    vec![
+                        json!({"repo":"safe", "target":"linux", "uses_commit":"old"}),
+                        json!({"repo":"mixed", "target":"linux", "uses_commit":"old"}),
+                    ],
+                ),
+                ("immediate", vec![json!({"repo":"mixed", "target":"macos"})]),
+            ]),
+        };
+        let mut builds = BTreeSet::from(["safe".into(), "mixed".into(), "transitive".into()]);
+        assessment.refine(&mut builds, |_| true);
+        assert_eq!(
+            builds,
+            BTreeSet::from(["mixed".into(), "transitive".into()])
+        );
+    }
+}

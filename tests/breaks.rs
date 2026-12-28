@@ -376,7 +376,7 @@ fn a_go_type_that_lost_a_method_reaches_the_functions_that_return_it() {
 
 #[test]
 fn a_changed_go_type_does_not_reach_another_type_with_the_same_short_name() {
-    let answer = |signature: &str| {
+    let answer = |package: &str, signature: &str| {
         let lib = |v: &str| {
             Code::default()
                 .define(&go(v, "log/"), 35, "package log")
@@ -386,11 +386,11 @@ fn a_changed_go_type_does_not_reach_another_type_with_the_same_short_name() {
                     STRUCT,
                     "type File struct {\n    A int\n}",
                 )
-                .define(&go(v, "slog/Open()."), FUNC, signature)
+                .define(&go(v, &format!("{package}/Open().")), FUNC, signature)
         };
         let old = lib("v1").define(&go("v1", "log/File#"), TYPE, "type File int");
         let new = lib("v2").define(&go("v2", "log/File#"), TYPE, "type File string");
-        let used = go("v1", "slog/Open().");
+        let used = go("v1", &format!("{package}/Open()."));
         Case::new(old, new)
             .project("demo/app", Code::default().uses("demo/app", &[&used]))
             .run()
@@ -400,10 +400,19 @@ fn a_changed_go_type_does_not_reach_another_type_with_the_same_short_name() {
         "func Open(m map[string]File)",
         "func Open() *log.Dir",
     ] {
-        assert_eq!(repos(&answer(other), "no_break_found"), ["demo/app"]);
+        assert_eq!(
+            repos(&answer("slog", other), "no_break_found"),
+            ["demo/app"]
+        );
     }
+    // Even in log itself, a return type explicitly qualified as slog.File
+    // cannot be the local log.File.
+    assert_eq!(
+        repos(&answer("log", "func Open() *slog.File"), "no_break_found"),
+        ["demo/app"]
+    );
     for changed in ["func Open() *log.File", "func Open(f ...log.File)"] {
-        assert_eq!(repos(&answer(changed), "may_break"), ["demo/app"]);
+        assert_eq!(repos(&answer("slog", changed), "may_break"), ["demo/app"]);
     }
 }
 
@@ -862,6 +871,16 @@ fn an_alias_is_followed_to_the_type_on_its_own_line() {
     // Nothing on that line has this name, so there is nothing to compare with.
     let unknown = verdict(&used, old(), to("type File = disk.Missing"));
     assert_eq!(unknown, "signature_changed");
+
+    // Missing locations on both edges do not establish a shared line.
+    let mut unlocated = Code::default()
+        .define(&go("v2", "log/File#"), ALIAS, "type File = disk.Document")
+        .mentions(&target)
+        .define(&target, STRUCT, "type Document struct {}");
+    for edge in &mut unlocated.batch.edges {
+        edge.proof["range"] = Value::Null;
+    }
+    assert_eq!(verdict(&used, old(), unlocated), "signature_changed");
 }
 
 #[test]
@@ -1040,6 +1059,7 @@ fn the_library_is_not_one_of_its_own_users() {
         "may_break",
         "not_checked",
         "no_break_found",
+        "immediate",
         "up_to_date",
     ] {
         assert_eq!(repos(&answer, list), Vec::<String>::new(), "{answer}");
@@ -1199,4 +1219,48 @@ fn an_unchanged_alias_spelling_can_hide_a_changed_underlying_type() {
         ["demo/user"],
         "{answer}"
     );
+}
+
+#[test]
+fn partial_maps_cannot_clear_a_consumer_or_prove_a_removal() {
+    let keep = go("v1", "log/Keep().");
+    let gone = go("v1", "log/New().");
+    let old = || {
+        Code::default()
+            .define(&keep, FUNC, "func Keep()")
+            .define(&gone, FUNC, "func New()")
+    };
+    let new = || Code::default().define(&go("v2", "log/Keep()."), FUNC, "func Keep()");
+    let app = || Code::default().uses("demo/app", &[&keep]);
+    let gap = json!([{"code":"UNINDEXED","target":"demo/lib","detail":"missing source"}]);
+    let mut case = Case::new(old(), new()).project("demo/app", app());
+    case.targets[1]["gaps"] = gap.clone();
+    let answer = case.run();
+    assert_eq!(repos(&answer, "not_checked"), ["demo/app"]);
+    assert!(repos(&answer, "no_break_found").is_empty());
+
+    let mut case = Case::new(old(), new())
+        .project("demo/app", app())
+        .project(
+            "demo/changed",
+            Code::default().uses("demo/changed", &[&gone]),
+        )
+        .pinned("demo/current", Code::default(), json!({"demo/lib":NEW}));
+    case.targets[0]["gaps"] = gap;
+    let answer = case.run();
+    assert_eq!(repos(&answer, "not_checked"), ["demo/app", "demo/current"]);
+    assert_eq!(repos(&answer, "may_break"), ["demo/changed"]);
+    assert!(repos(&answer, "breaks").is_empty());
+
+    let answer = Case::new(Code::default(), new())
+        .project("demo/app", app())
+        .run();
+    assert!(codes(&answer).contains(&"UNVERIFIED_BINDING"), "{answer}");
+    assert_eq!(repos(&answer, "not_checked"), ["demo/app"]);
+    let answer = Case::new(old(), Code::default())
+        .project("demo/app", app())
+        .run();
+    assert!(codes(&answer).contains(&"UNINDEXED_SYMBOL"), "{answer}");
+    assert_eq!(repos(&answer, "may_break"), ["demo/app"]);
+    assert!(repos(&answer, "breaks").is_empty());
 }
