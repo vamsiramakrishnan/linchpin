@@ -22,8 +22,9 @@ use std::time::{Duration, Instant};
 /// Larger files are left out, and counted.
 const MAX_FILE_BYTES: u64 = 10 << 20;
 const PIECE_BYTES: usize = 1 << 20;
-/// No honest piece is larger than this once decompressed.
-const MAX_PIECE_BYTES: usize = PIECE_BYTES + MAX_FILE_BYTES as usize * 4;
+/// No honest piece is larger than this once decompressed. A file grows up to three times when bytes
+/// that aren't UTF-8 are replaced.
+const MAX_PIECE_BYTES: usize = 64 << 20;
 const INDEX_BITS: u32 = 18;
 const INDEX_BYTES: usize = 1 << (INDEX_BITS - 3);
 const MAX_SNIPPET: usize = 200;
@@ -42,10 +43,11 @@ fn broken(why: impl std::fmt::Display) -> LinchpinError {
 
 /// Which bit of an index stands for a group of three bytes. Letters count the same in both cases.
 fn slot(group: &[u8]) -> usize {
-    let number = group
-        .iter()
-        .fold(0u32, |n, b| (n << 8) | u32::from(b.to_ascii_lowercase()));
-    (number.wrapping_mul(0x9E37_79B1) >> (32 - INDEX_BITS)) as usize
+    let mut number = [0; 4];
+    for (to, from) in number.iter_mut().zip(group) {
+        *to = from.to_ascii_lowercase();
+    }
+    (u32::from_le_bytes(number).wrapping_mul(0x9E37_79B1) >> (32 - INDEX_BITS)) as usize
 }
 
 fn index_of(raw: &[u8]) -> Vec<u8> {
@@ -70,13 +72,24 @@ fn push_field(raw: &mut Vec<u8>, field: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn take_field<'a>(raw: &mut &'a [u8]) -> Result<&'a [u8]> {
-    let cut = || broken("it ends too early");
-    let (length, rest) = raw.split_first_chunk::<4>().ok_or_else(cut)?;
-    let length = u32::from_le_bytes(*length) as usize;
-    let (field, rest) = rest.split_at_checked(length).ok_or_else(cut)?;
-    *raw = rest;
-    Ok(field)
+fn cut_short() -> LinchpinError {
+    broken("it ends too early")
+}
+
+/// Everything that `push_field` wrote: a path, its text, the next path, and so on.
+fn fields(mut raw: &[u8]) -> Result<Vec<&str>> {
+    let mut fields = Vec::new();
+    while let Some((length, rest)) = raw.split_first_chunk::<4>() {
+        let length = u32::from_le_bytes(*length) as usize;
+        let (field, rest) = rest.split_at_checked(length).ok_or_else(cut_short)?;
+        fields.push(std::str::from_utf8(field).map_err(broken)?);
+        raw = rest;
+    }
+    if raw.is_empty() {
+        Ok(fields)
+    } else {
+        Err(cut_short())
+    }
 }
 
 fn seal(raw: &[u8]) -> Result<Piece> {
@@ -221,14 +234,16 @@ fn snippet(line: &str, at: usize) -> String {
 /// The first `max` lines of a piece that match, in files whose path contains `path`.
 fn hits_in(bytes: &[u8], wanted: &Wanted, path: &str, max: usize) -> Result<Vec<Hit>> {
     let raw = zstd::bulk::decompress(bytes, MAX_PIECE_BYTES).map_err(broken)?;
-    let mut rest = raw.as_slice();
     let mut hits = Vec::new();
-    while !rest.is_empty() {
-        let file = std::str::from_utf8(take_field(&mut rest)?).map_err(broken)?;
-        let text = std::str::from_utf8(take_field(&mut rest)?).map_err(broken)?;
-        if !file.contains(path) {
+    for pair in fields(&raw)?.chunks(2) {
+        let [file, text] = pair else {
+            return Err(cut_short());
+        };
+        if text.is_empty() || !file.contains(path) {
             continue;
         }
+        // The last line break ends a line. It doesn't start another one.
+        let text = text.strip_suffix('\n').unwrap_or(text);
         let (mut from, mut line, mut counted) = (0, 1, 0);
         while let Some(found) = wanted.pattern.find_at(text.as_bytes(), from) {
             if hits.len() == max {
@@ -381,7 +396,10 @@ mod tests {
             lines(find(text, "^", true)),
             [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1)]
         );
-        assert_eq!(lines(find("", "^", true)), [(1, 1)]);
+        assert_eq!(lines(find("", "^", true)), []);
+        assert_eq!(lines(find("a\n", "^$", true)), []);
+        assert_eq!(lines(find("\n", "^$", true)), [(1, 1)]);
+        assert_eq!(lines(find("a\n\n", "^.*$", true)), [(1, 1), (2, 1)]);
         assert_eq!(find("  a = é*b  \r\n", "é*B", false), []);
         assert_eq!(
             find("  a = é*b  \r\n", "é*b", false),
@@ -392,7 +410,8 @@ mod tests {
     #[test]
     fn a_long_line_is_cut_around_the_match() {
         let line = format!("{}needle{}", "é".repeat(300), "x".repeat(300));
-        let found = find(&line, "needle", false);
+        let text = format!("{}\n{line}", "first line ".repeat(9));
+        let found = find(&text, "needle", false);
         assert_eq!(found[0].1, 601);
         let expected = format!("{}needle{}", "é".repeat(50), "x".repeat(144));
         assert_eq!(found[0].2, expected);
@@ -401,6 +420,7 @@ mod tests {
     #[test]
     fn an_index_rules_out_pieces_without_the_text() {
         let index = piece(&[("a.txt", "Hello world")]).slots;
+        assert_eq!(index.len(), 32 * 1024);
         let holds = |text: &str| may_hold(&index, &Wanted::new(text, false).unwrap().slots);
         assert!(holds("hello") && holds("lo wo") && holds("zz"));
         assert!(!holds("goodbye"));
@@ -459,6 +479,66 @@ mod tests {
         let answer = search(Instant::now() + MAX_TIME);
         assert_eq!(answer["results"][0]["file"], "m.json");
         assert_eq!(answer["gaps"], json!([]));
+    }
+
+    /// The path and size of each file in a piece.
+    fn files_in(piece: &Piece) -> Vec<(String, usize)> {
+        let raw = zstd::bulk::decompress(&piece.bytes, MAX_PIECE_BYTES).unwrap();
+        let fields = fields(&raw).unwrap();
+        let pairs = fields.chunks(2);
+        // Each of the two fields has its length, in four bytes, in front of it.
+        pairs
+            .map(|p| (p[0].to_string(), p[0].len() + p[1].len() + 8))
+            .collect()
+    }
+
+    #[test]
+    fn a_piece_ends_at_the_first_file_that_may_end_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..200 {
+            fs::write(dir.path().join(format!("{n:03}")), "x".repeat(90_000)).unwrap();
+        }
+        let mut pieces = Vec::new();
+        cut(dir.path(), |piece| {
+            pieces.push(files_in(&piece));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pieces.iter().flatten().count(), 200);
+        let (mut early, mut full) = (0, 0);
+        for (n, piece) in pieces.iter().enumerate() {
+            let mut size = 0;
+            for (i, (path, bytes)) in piece.iter().enumerate() {
+                size += bytes;
+                let may_end = sha256_hex(path.as_bytes()).starts_with(['0', '1']);
+                let ends = size >= 1_048_576 || (may_end && size >= 262_144);
+                let last = i + 1 == piece.len();
+                assert!(ends == last || (last && n + 1 == pieces.len()), "{path}");
+            }
+            if size < 1_048_576 {
+                early += 1;
+            } else {
+                full += 1;
+            }
+        }
+        assert!(early > 1 && full > 1, "{early} {full}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_not_followed_and_files_without_a_readable_name_are_counted() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a"), "x").unwrap();
+        std::os::unix::fs::symlink("src", dir.path().join("folder")).unwrap();
+        std::os::unix::fs::symlink("src/a", dir.path().join("file")).unwrap();
+        for name in [b"\xff".as_slice(), b"\xfe"] {
+            fs::write(dir.path().join(std::ffi::OsStr::from_bytes(name)), "x").unwrap();
+        }
+        let (files, unnamed) = list_files(dir.path()).unwrap();
+        assert_eq!(files, BTreeSet::from(["src/a".to_string()]));
+        assert_eq!(unnamed, 2);
     }
 
     #[test]
