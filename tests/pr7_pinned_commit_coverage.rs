@@ -695,3 +695,75 @@ fn pr7_c2_scope_restricted_flag_and_b8_rejection() {
         "verify_promotion must reject scope_restricted receipt"
     );
 }
+
+#[test]
+fn a_symbol_the_pinned_commit_does_not_define_is_a_gap() {
+    let store = SQLiteStore::open_memory().unwrap();
+    let scope = AuthorizedScope::unrestricted_local();
+    let helper = "scip:scip-typescript npm @demo/lib 1.0.0 `lib.ts`/helper().";
+    let old = "scip:scip-typescript npm @demo/lib 1.0.0 `lib.ts`/old().";
+    let (lib, app) = ("file:demo/lib//lib.ts", "file:demo/app//app.ts");
+    let at = |path: &str, line: u32| json!({"path": path, "range": [line, 0, line, 6], "position_encoding": 2});
+    let define = |symbols: &[&str]| Batch {
+        edges: symbols
+            .iter()
+            .zip(0..)
+            .map(|(s, line)| Edge::new(*s, "defined_in", lib, at("lib.ts", line)))
+            .collect(),
+        ..Default::default()
+    };
+    let target = |repo: &str, commit: &str, batch: &str, file: &str, pins: Value| {
+        json!({
+            "repo": repo, "target": "ts", "commit": commit, "status": "indexed", "verified": true,
+            "batch": batch, "files": {file: "a".repeat(64)}, "gaps": [], "pins": pins,
+        })
+    };
+    let publish = |view: &str, targets: Vec<Value>, batches: Vec<(&str, Batch)>| {
+        let batches = batches.into_iter().map(|(id, b)| (id.to_string(), b));
+        let doc = json!({"version": 1, "view": view, "targets": targets});
+        store.publish(view, &doc, &batches.collect()).unwrap();
+    };
+    publish(
+        "before",
+        vec![target("demo/lib", OTHER_LIB_SHA, "lib1", lib, json!({}))],
+        vec![("lib1", define(&[old]))],
+    );
+    let uses = Batch {
+        edges: vec![
+            Edge::new(app, "references", old, at("app.ts", 0)),
+            Edge::new(app, "references", helper, at("app.ts", 1)),
+        ],
+        ..Default::default()
+    };
+    publish(
+        "after",
+        vec![
+            target("demo/lib", ALT_LIB_SHA, "lib2", lib, json!({})),
+            target(
+                "demo/app",
+                OTHER_CON_SHA,
+                "app",
+                app,
+                json!({"demo/lib": OTHER_LIB_SHA}),
+            ),
+        ],
+        vec![("lib2", define(&[old, helper])), ("app", uses)],
+    );
+    let users_of = |node: &str| {
+        let request = QueryRequest {
+            view: "after",
+            op: Operation::Reverse,
+            node,
+            to: None,
+            depth: 6,
+            limit: 500,
+            kinds: None,
+        };
+        query(&store, &request, &scope).unwrap()
+    };
+    assert_eq!(users_of(old)["coverage"], "indexed_scope");
+    let answer = users_of(helper);
+    assert_eq!(answer["coverage"], "partial", "{answer}");
+    let gaps = answer["gaps"].to_string();
+    assert!(gaps.contains("symbol absent at pinned commit"), "{answer}");
+}

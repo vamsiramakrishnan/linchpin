@@ -2415,7 +2415,6 @@ impl<'a> Investigation<'a> {
         if cand.is_empty() {
             return Ok(Vec::new());
         }
-        let want_key = symbol_join_key(sym);
         let raw = self.store.lookup(
             &cand,
             &[sym.to_string()],
@@ -2425,10 +2424,7 @@ impl<'a> Investigation<'a> {
         )?;
         let mut files = BTreeSet::new();
         for (_, e) in raw {
-            if symbol_join_key(&e.dst) != want_key
-                || !edge_allowed(&e, &self.scope, &self.denied_nodes)
-                || !node_allowed(&e.src, &self.scope, &self.denied_nodes)
-            {
+            if !edge_allowed(&e, &self.scope, &self.denied_nodes) {
                 continue;
             }
             files.insert(e.src);
@@ -2475,9 +2471,7 @@ impl<'a> Investigation<'a> {
         let enc_jk = symbol_join_key(&enc_type_sym);
         let mut hop1_files: BTreeSet<String> = BTreeSet::new();
         if let Some((_, def_edge)) = self.lookup_def_owner(&enc_type_sym)? {
-            if edge_allowed(&def_edge, &self.scope, &self.denied_nodes)
-                && node_allowed(&def_edge.dst, &self.scope, &self.denied_nodes)
-            {
+            if edge_allowed(&def_edge, &self.scope, &self.denied_nodes) {
                 hop1_files.insert(def_edge.dst);
             }
         }
@@ -2497,9 +2491,8 @@ impl<'a> Investigation<'a> {
             .symbol_meta_by_files(&self.scip_batches, &hop1_vec)?;
         let mut hop2_types: BTreeSet<String> = BTreeSet::new();
         for (_, m) in &hop1_meta {
-            if !node_allowed(&m.symbol, &self.scope, &self.denied_nodes)
-                || !node_allowed(&m.def_file, &self.scope, &self.denied_nodes)
-            {
+            let hidden = |node| !node_allowed(node, &self.scope, &self.denied_nodes);
+            if [&m.symbol, &m.def_file].into_iter().any(|n| hidden(n)) {
                 continue;
             }
             if matches_ts_obj_lit_key(&m.symbol, prop_name) {
@@ -2544,9 +2537,8 @@ impl<'a> Investigation<'a> {
             .store
             .symbol_meta_by_files(&self.scip_batches, &hop2_vec)?;
         for (_, m) in hop2_meta {
-            if !node_allowed(&m.symbol, &self.scope, &self.denied_nodes)
-                || !node_allowed(&m.def_file, &self.scope, &self.denied_nodes)
-            {
+            let hidden = |node| !node_allowed(node, &self.scope, &self.denied_nodes);
+            if [&m.symbol, &m.def_file].into_iter().any(|n| hidden(n)) {
                 continue;
             }
             if matches_ts_obj_lit_key(&m.symbol, prop_name) {
@@ -3424,11 +3416,10 @@ pub fn diff(
                 .collect();
             for r in rows_for_c {
                 if let Some((pk, raw)) = Investigation::find_pin_key_for_provider(&r, repo) {
-                    if let Ok(crate::model::PinSpec::ExactCommit { repo: eff, sha }) =
+                    if let Ok(crate::model::PinSpec::ExactCommit { sha, .. }) =
                         crate::model::parse_pin_spec(&pk, &raw)
                     {
-                        if eff == *repo
-                            && head_commit.as_deref() != Some(sha.as_str())
+                        if head_commit.as_deref() != Some(sha.as_str())
                             && !after.resolve_historical_targets(repo, &sha)?.is_empty()
                         {
                             pinned_older = Some(sha);

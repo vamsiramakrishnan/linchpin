@@ -456,3 +456,45 @@ fn qualify_pins(target: &mut Value, hosted: bool) -> Result<()> {
     *pins = out;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "rk_00000000000000000000000000000001";
+
+    fn directory() -> RepoDirectory {
+        let mut names = RepoDirectory::default();
+        let old = RepoName::parse("github.com/acme/old").unwrap();
+        let new = RepoName::parse("github.com/acme/a b").unwrap();
+        names.add_alias(KEY, old, true, false);
+        names.add_alias(KEY, new, true, true);
+        names
+    }
+
+    #[test]
+    fn a_repo_is_escaped_inside_a_node_id_only() {
+        let names = directory();
+        let text = format!("repo:{KEY} file:{KEY}//x.ts {KEY}");
+        assert_eq!(
+            names.text(&text),
+            "repo:github.com/acme/a%20b file:github.com/acme/a%20b//x.ts github.com/acme/a b"
+        );
+    }
+
+    #[test]
+    fn two_names_of_one_repo_share_a_pin_only_when_it_is_the_same() {
+        let resolve = |old: &str, new: &str| {
+            let pins = json!({"github.com/acme/a b": new, "github.com/acme/old": old});
+            let mut target = json!({ "pins": pins });
+            directory().resolve_pins(&mut target);
+            target["pins"].clone()
+        };
+        let (one, two) = ("1".repeat(40), "2".repeat(40));
+        assert_eq!(resolve(&one, &one), json!({ KEY: one }));
+        assert_eq!(
+            resolve(&two, &one),
+            json!({ KEY: one, "github.com/acme/old": two })
+        );
+    }
+}

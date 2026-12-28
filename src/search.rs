@@ -347,7 +347,7 @@ pub fn resolve_refs_paged(
             "definition": def_loc,
         }));
         if crate::model::parse_scip_symbol(symbol).is_some_and(|p| p.scheme == "scip-typescript") {
-            if let Some(Some((def_bid, def_edge))) = work.definitions.get(symbol).cloned() {
+            if work.definitions.get(symbol).is_some_and(Option::is_some) {
                 let defs_raw = work.store.lookup(
                     &work.scip_batches,
                     std::slice::from_ref(symbol),
@@ -357,10 +357,8 @@ pub fn resolve_refs_paged(
                 )?;
                 let same_file_defs: Vec<(String, Edge)> = defs_raw
                     .into_iter()
-                    .filter(|(b, e)| {
-                        *b == def_bid
-                            && e.src == *symbol
-                            && e.dst == def_edge.dst
+                    .filter(|(_, e)| {
+                        e.src == *symbol
                             && crate::engine::edge_allowed(e, &work.scope, &work.denied_nodes)
                     })
                     .collect();

@@ -415,19 +415,24 @@ fn a_repo_ingested_during_a_request_does_not_leak() {
 #[test]
 fn a_mention_of_a_longer_allowed_name_is_not_a_leak() {
     let f = Fixture::new();
-    let mut late = pricing("acme/api/client", None);
-    late["status"] = json!("unindexed");
-    late["reason"] = json!("github.com/acme/api/client has no build");
-    f.ingest(
-        "v",
-        "github.com",
-        vec![late, shop("acme/api", None, "github.com/x/y")],
-        None,
-    );
-    let scope = grant(&["github.com/acme/api/client"]);
-    let view = scoped_view(&f.store, "v", &scope).unwrap();
-    let gaps = view["targets"][0]["gaps"].as_array().unwrap();
-    assert_eq!(gaps.len(), 1, "the caller's own gap was dropped: {view}");
+    let shown = |view: &str, reason: &str| {
+        let mut late = pricing("acme/api/client", None);
+        late["status"] = json!("unindexed");
+        late["reason"] = json!(reason);
+        f.ingest(
+            view,
+            "github.com",
+            vec![late, shop("acme/api", None, "github.com/x/y")],
+            None,
+        );
+        let scope = grant(&["github.com/acme/api/client"]);
+        let view = scoped_view(&f.store, view, &scope).unwrap();
+        view.to_string().contains("broke")
+    };
+    assert!(shown("own", "github.com/acme/api/client broke"));
+    // The hidden repo is mentioned as well, before or after the visible one.
+    assert!(!shown("first", "acme/api broke acme/api/client"));
+    assert!(!shown("last", "acme/api/client broke with acme/api"));
 }
 
 #[test]
