@@ -9,13 +9,16 @@
 
 use crate::model::{
     canonical, file_id, parse_scip_symbol, repo_id, sha256_hex, symbol_join_key,
-    symbol_package_key, Batch, Edge, LinchpinError, Result, SkippedFileRecord, SymbolMeta,
+    symbol_package_key, write_join_key, Batch, Edge, LinchpinError, Result, SkippedFileRecord,
+    SymbolMeta,
 };
 use crate::store::PackageVersionsMap;
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
+use std::ops::Range;
+use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"LPFACT\x00\x01";
 const END_MAGIC: &[u8; 8] = b"LPFEND\x01\x00";
@@ -109,7 +112,6 @@ impl Writer {
         }
         Ok(())
     }
-    /// A length-prefixed column. Values of one field sit together, which is what lets zstd work.
     fn column(&mut self, vals: impl ExactSizeIterator<Item = u32>) -> Result<()> {
         self.len(vals.len())?;
         for v in vals {
@@ -119,18 +121,117 @@ impl Writer {
     }
 }
 
-struct Reader<'a> {
-    buf: &'a [u8],
+/// A length-prefixed list of `u32` values, read in place. Values of one field sit together, which
+/// is what lets zstd work, and nothing is copied when a file is opened.
+#[derive(Clone, Debug, Default)]
+struct Column {
+    buf: Arc<Vec<u8>>,
+    start: usize,
+    len: usize,
 }
 
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let (head, tail) = self
-            .buf
-            .split_at_checked(n)
-            .ok_or_else(|| corrupt("truncated section"))?;
-        self.buf = tail;
-        Ok(head)
+impl Column {
+    fn new(vals: impl IntoIterator<Item = u32>) -> Self {
+        let buf: Vec<u8> = vals.into_iter().flat_map(u32::to_le_bytes).collect();
+        Self {
+            len: buf.len() / 4,
+            buf: Arc::new(buf),
+            start: 0,
+        }
+    }
+    fn bytes(&self) -> &[u8] {
+        &self.buf[self.start..self.start + self.len * 4]
+    }
+    fn get(&self, i: usize) -> u32 {
+        u32::from_le_bytes(self.bytes().as_chunks::<4>().0[i])
+    }
+    fn iter(&self) -> impl DoubleEndedIterator<Item = u32> + ExactSizeIterator + Clone + '_ {
+        let values = self.bytes().as_chunks::<4>().0;
+        values.iter().map(|c| u32::from_le_bytes(*c))
+    }
+    fn max(&self) -> Option<u32> {
+        self.iter().max()
+    }
+}
+
+impl PartialEq for Column {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes()
+    }
+}
+impl Eq for Column {}
+
+/// A list of strings, stored as their lengths plus one run of text.
+#[derive(Clone, Debug, Default)]
+struct Strings {
+    text: Arc<String>,
+    start: usize,
+    /// Where each string ends in `text`.
+    ends: Vec<u32>,
+}
+
+impl Strings {
+    fn new<'a>(items: impl IntoIterator<Item = &'a str>) -> Result<Self> {
+        let mut out = Self::default();
+        let mut text = String::new();
+        for s in items {
+            text.push_str(s);
+            out.ends.push(count(text.len())?);
+        }
+        out.text = Arc::new(text);
+        Ok(out)
+    }
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+    fn get(&self, i: usize) -> &str {
+        let start = if i == 0 {
+            self.start
+        } else {
+            self.ends[i - 1] as usize
+        };
+        &self.text[start..self.ends[i] as usize]
+    }
+    fn iter(&self) -> impl ExactSizeIterator<Item = &str> + Clone + '_ {
+        (0..self.len()).map(|i| self.get(i))
+    }
+    /// Append the lengths to `w` and the strings to the section's shared text.
+    fn write(&self, w: &mut Writer, text: &mut String) -> Result<()> {
+        w.column(self.iter().map(|s| s.len() as u32))?;
+        text.extend(self.iter());
+        Ok(())
+    }
+}
+
+impl PartialEq for Strings {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+impl Eq for Strings {}
+
+/// Reads a section front to back. Columns keep a handle on the section instead of a copy.
+struct Reader {
+    buf: Arc<Vec<u8>>,
+    at: usize,
+}
+
+impl Reader {
+    fn new(buf: Vec<u8>) -> Self {
+        Self {
+            buf: Arc::new(buf),
+            at: 0,
+        }
+    }
+    fn left(&self) -> usize {
+        self.buf.len() - self.at
+    }
+    fn take(&mut self, n: usize) -> Result<&[u8]> {
+        if n > self.left() {
+            return Err(corrupt("truncated section"));
+        }
+        self.at += n;
+        Ok(&self.buf[self.at - n..self.at])
     }
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         self.take(N)?
@@ -158,7 +259,7 @@ impl<'a> Reader<'a> {
     fn len(&mut self, min_bytes: usize) -> Result<usize> {
         let n = self.u32()? as usize;
         if n.checked_mul(min_bytes)
-            .is_none_or(|need| need > self.buf.len())
+            .is_none_or(|need| need > self.left())
         {
             return Err(corrupt("item count exceeds section"));
         }
@@ -174,28 +275,78 @@ impl<'a> Reader<'a> {
     fn strs(&mut self) -> Result<Vec<String>> {
         (0..self.len(4)?).map(|_| self.str()).collect()
     }
-    fn column(&mut self) -> Result<Vec<u32>> {
-        let n = self.len(4)?;
-        Ok(self
-            .take(n * 4)?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect())
+    fn column(&mut self) -> Result<Column> {
+        let len = self.len(4)?;
+        let start = self.at;
+        self.take(len * 4)?;
+        Ok(Column {
+            buf: Arc::clone(&self.buf),
+            start,
+            len,
+        })
     }
-    fn column_of(&mut self, n: usize) -> Result<Vec<u32>> {
+    fn column_of(&mut self, n: usize) -> Result<Column> {
         let col = self.column()?;
-        if col.len() != n {
+        if col.len != n {
             return Err(corrupt("column length mismatch"));
         }
         Ok(col)
     }
     fn end(self) -> Result<()> {
-        if self.buf.is_empty() {
+        if self.left() == 0 {
             Ok(())
         } else {
             Err(corrupt("trailing bytes in section"))
+        }
+    }
+}
+
+/// Split a section that starts with text and ends with the length of that text. The text keeps
+/// its buffer, because it is most of the section and copying it would take most of the time.
+fn split_text(mut raw: Vec<u8>) -> Result<(TextReader, Reader)> {
+    let len = raw
+        .last_chunk::<4>()
+        .map(|n| u32::from_le_bytes(*n) as usize)
+        .filter(|n| *n <= raw.len() - 4)
+        .ok_or_else(|| corrupt("text exceeds its section"))?;
+    let mut rest = raw.split_off(len);
+    rest.truncate(rest.len() - 4);
+    let text = Arc::new(String::from_utf8(raw).map_err(|_| corrupt("invalid UTF-8"))?);
+    Ok((TextReader { text, at: 0 }, Reader::new(rest)))
+}
+
+/// Hands out a section's shared text, one list of strings at a time.
+struct TextReader {
+    text: Arc<String>,
+    at: usize,
+}
+
+impl TextReader {
+    fn strings(&mut self, r: &mut Reader, n: Option<usize>) -> Result<Strings> {
+        let lengths = match n {
+            Some(n) => r.column_of(n)?,
+            None => r.column()?,
+        };
+        let start = self.at;
+        let mut ends = Vec::with_capacity(lengths.len);
+        for len in lengths.iter() {
+            self.at += len as usize;
+            if !self.text.is_char_boundary(self.at) {
+                return Err(corrupt("string ends outside its text"));
+            }
+            ends.push(self.at as u32);
+        }
+        Ok(Strings {
+            text: Arc::clone(&self.text),
+            start,
+            ends,
+        })
+    }
+    fn end(self) -> Result<()> {
+        if self.at == self.text.len() {
+            Ok(())
+        } else {
+            Err(corrupt("unused text in section"))
         }
     }
 }
@@ -257,53 +408,262 @@ struct Implements {
 /// Lists of `u32` values keyed by a dense id, stored as end offsets plus one flat list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Lists {
-    ends: Vec<u32>,
-    items: Vec<u32>,
+    ends: Column,
+    items: Column,
 }
 
 impl Lists {
-    fn group(keys: usize, pairs: impl Iterator<Item = (u32, u32)>) -> Result<Self> {
+    /// `key_of` holds the key of items 0, 1, 2 and so on.
+    fn group(keys: usize, key_of: impl Iterator<Item = u32>) -> Self {
         let mut by_key: Vec<Vec<u32>> = vec![Vec::new(); keys];
-        for (k, v) in pairs {
-            by_key[k as usize].push(v);
+        for (key, item) in key_of.zip(0u32..) {
+            by_key[key as usize].push(item);
         }
-        let mut out = Self::default();
-        for list in by_key {
-            out.items.extend(list);
-            out.ends.push(count(out.items.len())?);
+        let ends = by_key.iter().scan(0, |end, list| {
+            *end += list.len() as u32;
+            Some(*end)
+        });
+        Self {
+            ends: Column::new(ends),
+            items: Column::new(by_key.iter().flatten().copied()),
         }
-        Ok(out)
     }
-    fn get(&self, key: u32) -> &[u32] {
+    fn get(&self, key: u32) -> impl Iterator<Item = u32> + Clone + '_ {
         let k = key as usize;
-        let start = if k == 0 { 0 } else { self.ends[k - 1] };
-        &self.items[start as usize..self.ends[k] as usize]
+        let start = if k == 0 { 0 } else { self.ends.get(k - 1) };
+        (start..self.ends.get(k)).map(|i| self.items.get(i as usize))
     }
     fn write(&self, w: &mut Writer) -> Result<()> {
-        w.column(self.ends.iter().copied())?;
-        w.column(self.items.iter().copied())
+        w.column(self.ends.iter())?;
+        w.column(self.items.iter())
     }
     /// Read lists that must hold each item exactly once, under the key `key_of` gives it. A
     /// missing entry would hide a reference and leave the answer looking complete.
-    fn read(r: &mut Reader<'_>, keys: usize, key_of: &[u32]) -> Result<Self> {
-        let ends = r.column_of(keys)?;
-        let items = r.column()?;
-        let ordered = ends.windows(2).all(|w| w[0] <= w[1]);
-        if !ordered || ends.last().map_or(0, |e| *e as usize) != items.len() {
-            return Err(corrupt("invalid list offsets"));
-        }
-        let lists = Self { ends, items };
-        for key in 0..count(keys)? {
-            let list = lists.get(key);
-            let mine = |i: &u32| key_of.get(*i as usize) == Some(&key);
-            if !list.iter().all(mine) || !list.windows(2).all(|w| w[0] < w[1]) {
-                return Err(corrupt("index disagrees with the facts"));
-            }
-        }
-        if lists.items.len() != key_of.len() {
+    fn read(r: &mut Reader, key_of: &Column) -> Result<Self> {
+        let lists = Self {
+            ends: r.column()?,
+            items: r.column()?,
+        };
+        if lists.items.len != key_of.len {
             return Err(corrupt("index is incomplete"));
         }
+        let mut items = lists.items.iter();
+        let mut done = 0;
+        for (key, end) in (0u32..).zip(lists.ends.iter()) {
+            let len = end
+                .checked_sub(done)
+                .ok_or_else(|| corrupt("invalid list offsets"))?;
+            done = end;
+            let mut last = None;
+            for _ in 0..len {
+                let item = items
+                    .next()
+                    .ok_or_else(|| corrupt("invalid list offsets"))?;
+                let known = (item as usize) < key_of.len && key_of.get(item as usize) == key;
+                if !known || last >= Some(item) {
+                    return Err(corrupt("index disagrees with the facts"));
+                }
+                last = Some(item);
+            }
+        }
+        let unused = items.next().is_some();
+        drop(items);
+        if unused {
+            return Err(corrupt("invalid list offsets"));
+        }
         Ok(lists)
+    }
+}
+
+/// Occurrences sorted by document, position, symbol and roles, one column per field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Occurrences {
+    doc: Column,
+    span: [Column; 4],
+    symbol: Column,
+    roles: Column,
+}
+
+impl Occurrences {
+    fn new(rows: &[Occurrence]) -> Self {
+        let column = |f: fn(&Occurrence) -> u32| Column::new(rows.iter().map(f));
+        Self {
+            doc: column(|o| o.doc),
+            span: [
+                column(|o| o.span[0] as u32),
+                column(|o| o.span[1] as u32),
+                column(|o| o.span[2] as u32),
+                column(|o| o.span[3] as u32),
+            ],
+            symbol: column(|o| o.symbol),
+            roles: column(|o| o.roles as u32),
+        }
+    }
+    fn len(&self) -> usize {
+        self.doc.len
+    }
+    fn get(&self, i: usize) -> Occurrence {
+        Occurrence {
+            doc: self.doc.get(i),
+            span: [0, 1, 2, 3].map(|c: usize| self.span[c].get(i) as i32),
+            symbol: self.symbol.get(i),
+            roles: self.roles.get(i) as i32,
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = Occurrence> + '_ {
+        (0..self.len()).map(|i| self.get(i))
+    }
+    /// The occurrences in one document.
+    fn in_doc(&self, doc: u32) -> impl Iterator<Item = Occurrence> + '_ {
+        let start = partition(self.len(), |i| self.doc.get(i) < doc);
+        (start..self.len())
+            .take_while(move |i| self.doc.get(*i) == doc)
+            .map(|i| self.get(i))
+    }
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        w.column(self.doc.iter())?;
+        for c in &self.span {
+            w.column(c.iter())?;
+        }
+        w.column(self.symbol.iter())?;
+        w.column(self.roles.iter())
+    }
+    fn read(mut r: Reader) -> Result<Self> {
+        let doc = r.column()?;
+        let n = doc.len;
+        let out = Self {
+            doc,
+            span: [
+                r.column_of(n)?,
+                r.column_of(n)?,
+                r.column_of(n)?,
+                r.column_of(n)?,
+            ],
+            symbol: r.column_of(n)?,
+            roles: r.column_of(n)?,
+        };
+        r.end()?;
+        if !out.iter().is_sorted_by(|a, b| a < b) {
+            return Err(corrupt("occurrences are not sorted"));
+        }
+        Ok(out)
+    }
+}
+
+/// The first of `n` positions for which `before` is false. It must be true up to there only.
+fn partition(n: usize, before: impl Fn(usize) -> bool) -> usize {
+    // Take the largest steps first. Each power of two is tried once, so this always ends.
+    let mut start = 0;
+    for bit in (0..=n.checked_ilog2().unwrap_or(0)).rev() {
+        let next = start + (1 << bit);
+        if next <= n && before(next - 1) {
+            start = next;
+        }
+    }
+    start
+}
+
+/// Symbol metadata, one column per field and one row per symbol that has any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Metas {
+    /// The symbol each row describes, ascending.
+    symbol: Column,
+    kind: Column,
+    truncated: Column,
+    /// Document id of the definition, or `NONE`.
+    def_doc: Column,
+    /// See `META_TEXT`.
+    text: [Strings; META_TEXT.len()],
+    /// Where each row's embedded types end in `embedded`.
+    embedded_ends: Column,
+    embedded: Strings,
+}
+
+const ENCLOSING_TYPE: usize = 2;
+const METHOD_NAME: usize = 3;
+
+/// Text fields of `SymbolMeta`, one column each. `symbol`, `join_key` and `def_file` are ids.
+const META_TEXT: [fn(&SymbolMeta) -> &String; 6] = [
+    |s| &s.signature,
+    |s| &s.doc_sig,
+    |s| &s.enclosing_type,
+    |s| &s.method_name,
+    |s| &s.ast_hash,
+    |s| &s.access_modifier,
+];
+
+impl Metas {
+    /// Rows must be sorted by symbol id. Each comes with the id of its definition's document.
+    fn new(rows: &[(u32, u32, &SymbolMeta)]) -> Result<Self> {
+        let mut text: [Strings; META_TEXT.len()] = Default::default();
+        for (column, field) in text.iter_mut().zip(META_TEXT) {
+            *column = Strings::new(rows.iter().map(|(_, _, s)| field(s).as_str()))?;
+        }
+        let embedded = rows.iter().flat_map(|(_, _, s)| &s.embedded_types);
+        Ok(Self {
+            symbol: Column::new(rows.iter().map(|r| r.0)),
+            kind: Column::new(rows.iter().map(|r| r.2.kind as u32)),
+            truncated: Column::new(rows.iter().map(|r| u32::from(r.2.sig_truncated))),
+            def_doc: Column::new(rows.iter().map(|r| r.1)),
+            text,
+            embedded_ends: Column::new(rows.iter().scan(0, |end, (_, _, s)| {
+                *end += s.embedded_types.len() as u32;
+                Some(*end)
+            })),
+            embedded: Strings::new(embedded.map(String::as_str))?,
+        })
+    }
+    fn len(&self) -> usize {
+        self.symbol.len
+    }
+    fn embedded(&self, row: usize) -> Range<usize> {
+        let start = if row == 0 {
+            0
+        } else {
+            self.embedded_ends.get(row - 1)
+        };
+        start as usize..self.embedded_ends.get(row) as usize
+    }
+    fn method_name(&self, row: u32) -> &str {
+        self.text[METHOD_NAME].get(row as usize)
+    }
+    fn write(&self, w: &mut Writer, text: &mut String) -> Result<()> {
+        for c in [&self.symbol, &self.kind, &self.truncated, &self.def_doc] {
+            w.column(c.iter())?;
+        }
+        for t in &self.text {
+            t.write(w, text)?;
+        }
+        w.column(self.embedded_ends.iter())?;
+        self.embedded.write(w, text)
+    }
+    fn read(r: &mut Reader, t: &mut TextReader, symbols: usize) -> Result<Self> {
+        let symbol = r.column()?;
+        let n = symbol.len;
+        let kind = r.column_of(n)?;
+        let truncated = r.column_of(n)?;
+        let def_doc = r.column_of(n)?;
+        let mut text: [Strings; META_TEXT.len()] = Default::default();
+        for column in &mut text {
+            *column = t.strings(r, Some(n))?;
+        }
+        let out = Self {
+            symbol,
+            kind,
+            truncated,
+            def_doc,
+            text,
+            embedded_ends: r.column_of(n)?,
+            embedded: t.strings(r, None)?,
+        };
+        let sorted = out.symbol.iter().is_sorted_by(|a, b| a < b)
+            && out.symbol.max().is_none_or(|id| (id as usize) < symbols)
+            && out.truncated.iter().all(|v| v <= 1);
+        let last = out.embedded_ends.iter().next_back().unwrap_or(0);
+        if !sorted || !out.embedded_ends.iter().is_sorted() || last as usize != out.embedded.len() {
+            return Err(corrupt("invalid symbol metadata"));
+        }
+        Ok(out)
     }
 }
 
@@ -376,18 +736,16 @@ pub struct FactFile {
     other_edges: Vec<(String, String, String, String)>,
     documents: Vec<Document>,
     /// Raw versioned symbols, sorted by `(join key, symbol)`: versions of one symbol are adjacent.
-    symbols: Vec<String>,
-    /// Indexed by symbol id.
-    meta: Vec<Option<SymbolMeta>>,
+    symbols: Strings,
+    metas: Metas,
     /// Occurrence ids by symbol.
     occurrences_of: Lists,
     /// Sorted by implementer; `implemented_by` holds ids into it by interface.
     implements: Vec<Implements>,
     implemented_by: Lists,
-    /// Sorted, so each document's occurrences are one run.
-    occurrences: Vec<Occurrence>,
-    /// See `method_index`.
-    methods: Vec<u32>,
+    occurrences: Occurrences,
+    /// Rows of `metas` that have a method name, sorted by `(method name, row)`.
+    methods: Column,
     packages: PackageVersionsMap,
     skipped: Vec<SkippedFileRecord>,
 }
@@ -554,7 +912,7 @@ impl FactFile {
         keyed.sort_unstable();
         count(keyed.len())?;
         let ids: HashMap<&str, u32> = keyed.iter().map(|(_, s)| *s).zip(0u32..).collect();
-        let symbols: Vec<String> = keyed.iter().map(|(_, s)| s.to_string()).collect();
+        let symbols = Strings::new(keyed.iter().map(|(_, s)| *s))?;
         count(documents.len())?;
         let doc_ids: HashMap<&str, u32> =
             documents.keys().map(String::as_str).zip(0u32..).collect();
@@ -582,8 +940,9 @@ impl FactFile {
             .collect();
         implements.sort_unstable();
         implements.dedup();
+        count(implements.len())?;
 
-        let mut meta: Vec<Option<SymbolMeta>> = vec![None; symbols.len()];
+        let mut metas: Vec<(u32, u32, &SymbolMeta)> = Vec::new();
         let mut meta_keys: BTreeSet<&str> = BTreeSet::new();
         for s in &src.batch.symbol_meta {
             if s.join_key != symbol_join_key(&s.symbol) || !meta_keys.insert(&s.join_key) {
@@ -592,14 +951,17 @@ impl FactFile {
                     s.symbol
                 )));
             }
-            if !s.def_file.is_empty() && def_doc(&m.repo_key, s, &doc_ids).is_none() {
+            let def = def_doc(&m.repo_key, s, &doc_ids);
+            if !s.def_file.is_empty() && def.is_none() {
                 return Err(LinchpinError::Usage(format!(
                     "{} is defined in an unlisted file",
                     s.symbol
                 )));
             }
-            meta[ids[s.symbol.as_str()] as usize] = Some(s.clone());
+            metas.push((ids[s.symbol.as_str()], def.unwrap_or(NONE), s));
         }
+        metas.sort_unstable_by_key(|(id, _, _)| *id);
+        let metas = Metas::new(&metas)?;
         let mut packages = PackageVersionsMap::new();
         for id in occurrences
             .iter()
@@ -607,7 +969,7 @@ impl FactFile {
             .map(|o| o.symbol)
             .collect::<BTreeSet<_>>()
         {
-            let sym = &symbols[id as usize];
+            let sym = symbols.get(id as usize);
             if let (Some(key), Some(parsed)) = (symbol_package_key(sym), parse_scip_symbol(sym)) {
                 packages
                     .entry(key)
@@ -619,22 +981,16 @@ impl FactFile {
         skipped.sort_by(|a, b| a.path.cmp(&b.path));
 
         Ok(Self {
-            methods: method_index(&meta),
+            methods: method_index(&metas),
             metadata: m.clone(),
             other_edges: other.into_iter().collect(),
-            occurrences_of: Lists::group(
-                symbols.len(),
-                occurrences.iter().zip(0u32..).map(|(o, i)| (o.symbol, i)),
-            )?,
-            implemented_by: Lists::group(
-                symbols.len(),
-                implements.iter().zip(0u32..).map(|(l, i)| (l.interface, i)),
-            )?,
+            occurrences_of: Lists::group(symbols.len(), occurrences.iter().map(|o| o.symbol)),
+            implemented_by: Lists::group(symbols.len(), implements.iter().map(|l| l.interface)),
             documents: documents.into_values().collect(),
             symbols,
-            meta,
+            metas,
             implements,
-            occurrences,
+            occurrences: Occurrences::new(&occurrences),
             packages,
             skipped,
         })
@@ -656,20 +1012,11 @@ fn path_in_repo(repo: &str, node: &str) -> Option<String> {
         .then(|| path.into_owned())
 }
 
-/// Ids of symbols with a method name, sorted by `(method name, id)`.
-fn method_index(meta: &[Option<SymbolMeta>]) -> Vec<u32> {
-    let mut named: Vec<(&str, u32)> = meta
-        .iter()
-        .zip(0u32..)
-        .filter_map(|(s, id)| Some((s.as_ref()?.method_name.as_str(), id)))
-        .filter(|(name, _)| !name.is_empty())
-        .collect();
+fn method_index(metas: &Metas) -> Column {
+    let names = metas.text[METHOD_NAME].iter().zip(0u32..);
+    let mut named: Vec<(&str, u32)> = names.filter(|(name, _)| !name.is_empty()).collect();
     named.sort_unstable();
-    named.into_iter().map(|(_, id)| id).collect()
-}
-
-fn method_name(meta: &[Option<SymbolMeta>], id: u32) -> &str {
-    meta[id as usize].as_ref().map_or("", |s| &s.method_name)
+    Column::new(named.into_iter().map(|(_, row)| row))
 }
 
 // ---------------------------------------------------------------------------
@@ -690,37 +1037,69 @@ impl FactFile {
     }
 
     /// Every raw symbol in the file, in join-key order.
-    pub fn symbols(&self) -> &[String] {
-        &self.symbols
+    pub fn symbols(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        self.symbols.iter()
     }
 
-    pub fn symbol_metas(&self) -> impl Iterator<Item = &SymbolMeta> {
-        self.meta.iter().flatten()
+    fn meta(&self, row: usize) -> Result<SymbolMeta> {
+        let m = &self.metas;
+        let symbol = self.symbols.get(m.symbol.get(row) as usize);
+        let text = |field: usize| m.text[field].get(row).to_string();
+        Ok(SymbolMeta {
+            symbol: symbol.to_string(),
+            join_key: symbol_join_key(symbol),
+            kind: m.kind.get(row) as i32,
+            signature: text(0),
+            doc_sig: text(1),
+            enclosing_type: text(ENCLOSING_TYPE),
+            method_name: text(METHOD_NAME),
+            embedded_types: m
+                .embedded(row)
+                .map(|i| m.embedded.get(i).to_string())
+                .collect(),
+            def_file: match m.def_doc.get(row) {
+                NONE => String::new(),
+                id => file_id(&self.metadata.repo_key, &self.documents[id as usize].path)?,
+            },
+            ast_hash: text(4),
+            access_modifier: text(5),
+            sig_truncated: m.truncated.get(row) == 1,
+        })
+    }
+
+    pub fn symbol_metas(&self) -> Result<Vec<SymbolMeta>> {
+        (0..self.metas.len()).map(|row| self.meta(row)).collect()
     }
 
     /// Ids of every version of the symbol that `node` names.
-    fn versions(&self, node: &str) -> std::ops::Range<u32> {
+    fn versions(&self, node: &str) -> Range<u32> {
         let key = symbol_join_key(node);
-        let start = self
-            .symbols
-            .partition_point(|s| symbol_join_key(s).as_str() < key.as_str());
-        let len = self.symbols[start..].partition_point(|s| symbol_join_key(s) == key);
-        start as u32..(start + len) as u32
+        let ids = self.symbols.len();
+        let key_of = |id: usize| symbol_join_key(self.symbols.get(id));
+        let start = partition(ids, |id| key_of(id) < key);
+        let end = (start..ids).find(|id| key_of(*id) != key).unwrap_or(ids);
+        start as u32..end as u32
     }
 
-    pub fn symbol_meta(&self, node: &str) -> Option<&SymbolMeta> {
-        self.versions(node)
-            .find_map(|id| self.meta[id as usize].as_ref())
+    pub fn symbol_meta(&self, node: &str) -> Result<Option<SymbolMeta>> {
+        let ids = self.versions(node);
+        let row = partition(self.metas.len(), |row| {
+            self.metas.symbol.get(row) < ids.start
+        });
+        let found = (row..self.metas.len()).next();
+        found
+            .filter(|row| ids.contains(&self.metas.symbol.get(*row)))
+            .map(|row| self.meta(row))
+            .transpose()
     }
 
-    pub fn symbol_metas_by_method(&self, name: &str) -> impl Iterator<Item = &SymbolMeta> {
-        let start = self
-            .methods
-            .partition_point(|i| method_name(&self.meta, *i) < name);
-        let len = self.methods[start..].partition_point(|i| method_name(&self.meta, *i) == name);
-        self.methods[start..start + len]
-            .iter()
-            .filter_map(|i| self.meta[*i as usize].as_ref())
+    pub fn symbol_metas_by_method(&self, name: &str) -> Result<Vec<SymbolMeta>> {
+        let name_at = |i: usize| self.metas.method_name(self.methods.get(i));
+        let start = partition(self.methods.len, |i| name_at(i) < name);
+        (start..self.methods.len)
+            .take_while(|i| name_at(*i) == name)
+            .map(|i| self.meta(self.methods.get(i) as usize))
+            .collect()
     }
 
     /// Edges leaving `node`, or arriving at it when `reverse`. A SCIP node matches every version
@@ -735,14 +1114,14 @@ impl FactFile {
         };
         for id in versions {
             for i in self.occurrences_of.get(id) {
-                let o = &self.occurrences[*i as usize];
+                let o = self.occurrences.get(i as usize);
                 if o.is_definition() != reverse {
-                    out.push(self.occurrence_edge(o)?);
+                    out.push(self.occurrence_edge(&o)?);
                 }
             }
             if reverse {
                 for i in self.implemented_by.get(id) {
-                    out.push(self.implements_edge(&self.implements[*i as usize]));
+                    out.push(self.implements_edge(&self.implements[i as usize]));
                 }
             } else {
                 let start = self.implements.partition_point(|l| l.implementer < id);
@@ -754,11 +1133,9 @@ impl FactFile {
         }
         if let Some(path) = path_in_repo(&self.metadata.repo_key, node) {
             if let Ok(doc) = self.documents.binary_search_by(|d| d.path.cmp(&path)) {
-                let id = doc as u32;
-                let start = self.occurrences.partition_point(|o| o.doc < id);
-                for o in self.occurrences[start..].iter().take_while(|o| o.doc == id) {
+                for o in self.occurrences.in_doc(doc as u32) {
                     if o.is_definition() == reverse {
-                        out.push(self.occurrence_edge(o)?);
+                        out.push(self.occurrence_edge(&o)?);
                     }
                 }
                 if reverse && self.documents[doc].included {
@@ -784,8 +1161,8 @@ impl FactFile {
     /// Every edge in the file, in canonical order.
     pub fn edges(&self) -> Result<Vec<Edge>> {
         let mut out = Vec::with_capacity(self.occurrences.len() + self.implements.len());
-        for o in &self.occurrences {
-            out.push(self.occurrence_edge(o)?);
+        for o in self.occurrences.iter() {
+            out.push(self.occurrence_edge(&o)?);
         }
         out.extend(self.implements.iter().map(|l| self.implements_edge(l)));
         for d in self.documents.iter().filter(|d| d.included) {
@@ -800,7 +1177,7 @@ impl FactFile {
 
     fn occurrence_edge(&self, o: &Occurrence) -> Result<Edge> {
         let doc = &self.documents[o.doc as usize];
-        let sym = &self.symbols[o.symbol as usize];
+        let sym = self.symbols.get(o.symbol as usize);
         let file = file_id(&self.metadata.repo_key, &doc.path)?;
         let proof = json!({
             "path": doc.path,
@@ -820,9 +1197,9 @@ impl FactFile {
 
     fn implements_edge(&self, l: &Implements) -> Edge {
         Edge::new(
-            &self.symbols[l.implementer as usize],
+            self.symbols.get(l.implementer as usize),
             "implements",
-            &self.symbols[l.interface as usize],
+            self.symbols.get(l.interface as usize),
             json!({
                 "source": IMPLEMENTS_SOURCES[l.source as usize],
                 "is_reference": l.is_reference,
@@ -935,28 +1312,12 @@ impl FactFile {
                 }
             }
             Section::SymbolIndex => {
-                let doc_ids: HashMap<&str, u32> = self
-                    .documents
-                    .iter()
-                    .map(|d| d.path.as_str())
-                    .zip(0u32..)
-                    .collect();
-                w.strs(self.symbols.iter().map(String::as_str))?;
-                w.column(self.meta.iter().map(|s| u32::from(s.is_some())))?;
-                let metas: Vec<&SymbolMeta> = self.symbol_metas().collect();
-                w.column(metas.iter().map(|s| s.kind as u32))?;
-                w.column(metas.iter().map(|s| u32::from(s.sig_truncated)))?;
-                w.column(
-                    metas
-                        .iter()
-                        .map(|s| def_doc(&self.metadata.repo_key, s, &doc_ids).unwrap_or(NONE)),
-                )?;
-                for field in META_TEXT {
-                    w.strs(metas.iter().map(|s| field(s).as_str()))?;
-                }
-                for s in &metas {
-                    w.strs(s.embedded_types.iter().map(String::as_str))?;
-                }
+                let mut text = String::new();
+                self.symbols.write(&mut w, &mut text)?;
+                self.metas.write(&mut w, &mut text)?;
+                // Laid out for `split_text`.
+                w.len(text.len())?;
+                return Ok([text.into_bytes(), w.0].concat());
             }
             Section::Postings => {
                 self.occurrences_of.write(&mut w)?;
@@ -967,16 +1328,8 @@ impl FactFile {
                 w.column(l.iter().map(|l| u32::from(l.is_reference)))?;
                 self.implemented_by.write(&mut w)?;
             }
-            Section::Occurrences => {
-                let o = &self.occurrences;
-                w.column(o.iter().map(|o| o.doc))?;
-                for i in 0..4 {
-                    w.column(o.iter().map(|o| o.span[i] as u32))?;
-                }
-                w.column(o.iter().map(|o| o.symbol))?;
-                w.column(o.iter().map(|o| o.roles as u32))?;
-            }
-            Section::MethodIndex => w.column(self.methods.iter().copied())?,
+            Section::Occurrences => self.occurrences.write(&mut w)?,
+            Section::MethodIndex => w.column(self.methods.iter())?,
             Section::PackagesAndSkipped => {
                 w.len(self.packages.len())?;
                 for ((scheme, manager, name), versions) in &self.packages {
@@ -999,16 +1352,6 @@ impl FactFile {
         Ok(w.0)
     }
 }
-
-/// Text fields of `SymbolMeta`, one column each. `symbol`, `join_key` and `def_file` are ids.
-const META_TEXT: [fn(&SymbolMeta) -> &String; 6] = [
-    |s| &s.signature,
-    |s| &s.doc_sig,
-    |s| &s.enclosing_type,
-    |s| &s.method_name,
-    |s| &s.ast_hash,
-    |s| &s.access_modifier,
-];
 
 fn unhex(sha: &str) -> Result<[u8; 32]> {
     let mut out = [0; 32];
@@ -1046,7 +1389,7 @@ impl Directory {
             return Err(corrupt("wrong footer length"));
         }
         let (directory, trailer) = tail.split_at(SECTION_COUNT * ENTRY_LEN);
-        let mut t = Reader { buf: trailer };
+        let mut t = Reader::new(trailer.to_vec());
         let offset = t.u64()?;
         let len = t.u64()?;
         let footer: [u8; 32] = t.array()?;
@@ -1060,7 +1403,7 @@ impl Directory {
         {
             return Err(corrupt("directory is not at the end of the file"));
         }
-        let mut r = Reader { buf: directory };
+        let mut r = Reader::new(directory.to_vec());
         let mut next = HEADER_LEN as u64;
         let mut entries = Vec::with_capacity(SECTION_COUNT);
         for section in SECTIONS {
@@ -1094,30 +1437,57 @@ impl Directory {
 
     /// Decompress one section and check it against the directory.
     pub fn open(&self, section: Section, packed: &[u8]) -> Result<Vec<u8>> {
+        let raw = self.inflate(section, packed)?;
+        if digest_bytes(&raw)? != self.entry(section).sha256 {
+            return Err(corrupt(format!("{section:?} digest mismatch")));
+        }
+        Ok(raw)
+    }
+
+    fn inflate(&self, section: Section, packed: &[u8]) -> Result<Vec<u8>> {
         let e = self.entry(section);
         if packed.len() as u64 != e.compressed_len {
             return Err(corrupt(format!("{section:?} section is truncated")));
         }
         // The cap was checked before this allocation, and `take` stops an oversized stream.
-        let mut raw = Vec::with_capacity(e.uncompressed_len as usize);
+        let mut raw = Vec::with_capacity(e.uncompressed_len as usize + 1);
         zstd::stream::read::Decoder::new(packed)?
             .take(e.uncompressed_len + 1)
             .read_to_end(&mut raw)
             .map_err(|err| corrupt(format!("{section:?}: {err}")))?;
-        if raw.len() as u64 != e.uncompressed_len || digest_bytes(&raw)? != e.sha256 {
-            return Err(corrupt(format!("{section:?} digest mismatch")));
+        if raw.len() as u64 != e.uncompressed_len {
+            return Err(corrupt(format!("{section:?} has the wrong length")));
         }
         Ok(raw)
     }
 }
 
 impl FactFile {
-    /// Verify and decode a whole file. Any mismatch is an error, never a partial result.
+    /// Check and decode a whole file. Any mismatch is an error, never a partial result.
+    ///
+    /// The file's own digest covers every section, so the section digests are not compared. A file
+    /// must pass [`FactFile::verify`] before it enters a store.
     pub fn decode(bytes: &[u8], expected_sha256: &str) -> Result<Self> {
+        Self::decode_with(bytes, expected_sha256, Directory::inflate)
+    }
+
+    /// As [`FactFile::decode`], and compare each section's digest, which range readers rely on.
+    pub fn verify(bytes: &[u8], expected_sha256: &str) -> Result<Self> {
+        Self::decode_with(bytes, expected_sha256, Directory::open)
+    }
+
+    fn decode_with(
+        bytes: &[u8],
+        expected_sha256: &str,
+        open: fn(&Directory, Section, &[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
         if sha256_hex(bytes) != expected_sha256 {
             return Err(corrupt("SHA-256 does not match its name"));
         }
-        let mut h = Reader { buf: bytes };
+        let header = bytes
+            .get(..HEADER_LEN)
+            .ok_or_else(|| corrupt("too short"))?;
+        let mut h = Reader::new(header.to_vec());
         if h.take(8)? != MAGIC {
             return Err(corrupt("not a fact file"));
         }
@@ -1144,17 +1514,35 @@ impl FactFile {
         let tail = &bytes[split..];
         let footer = hex::encode(&tail[FOOTER_LEN - 40..FOOTER_LEN - 8]);
         let directory = Directory::parse(tail, bytes.len() as u64, &footer)?;
-        let open = |section| {
+        Self::from_sections(|section| {
             let e = directory.entry(section);
             let start = e.offset as usize;
-            directory.open(section, &bytes[start..start + e.compressed_len as usize])
-        };
-        Self::from_sections(open)
+            open(
+                &directory,
+                section,
+                &bytes[start..start + e.compressed_len as usize],
+            )
+        })
     }
 
-    fn from_sections(open: impl Fn(Section) -> Result<Vec<u8>>) -> Result<Self> {
-        let raw = open(Section::Metadata)?;
-        let mut r = Reader { buf: &raw };
+    /// Symbols and occurrences are read side by side, because they take most of the time.
+    fn from_sections(open: impl Fn(Section) -> Result<Vec<u8>> + Sync) -> Result<Self> {
+        let read = |section| open(section).map(Reader::new);
+        let (symbols, occurrences) = std::thread::scope(|s| {
+            let symbols = s.spawn(|| read_symbols(open(Section::SymbolIndex)?));
+            let occurrences = Occurrences::read(read(Section::Occurrences)?).and_then(|o| {
+                let mut r = read(Section::Postings)?;
+                Ok((Lists::read(&mut r, &o.symbol)?, r, o))
+            });
+            let symbols = symbols
+                .join()
+                .map_err(|_| LinchpinError::Storage("fact file reader panicked".to_string()))?;
+            Ok::<_, LinchpinError>((symbols?, occurrences?))
+        })?;
+        let (symbols, metas) = symbols;
+        let (occurrences_of, mut postings, occurrences) = occurrences;
+
+        let mut r = read(Section::Metadata)?;
         let metadata = Metadata {
             repo_key: r.str()?,
             target: r.str()?,
@@ -1168,8 +1556,7 @@ impl FactFile {
             .collect::<Result<Vec<_>>>()?;
         r.end()?;
 
-        let raw = open(Section::Documents)?;
-        let mut r = Reader { buf: &raw };
+        let mut r = read(Section::Documents)?;
         let documents = (0..r.len(14)?)
             .map(|_| {
                 Ok(Document {
@@ -1186,77 +1573,58 @@ impl FactFile {
             })
             .collect::<Result<Vec<_>>>()?;
         r.end()?;
-        if !documents.windows(2).all(|w| w[0].path < w[1].path) {
+        if !documents.is_sorted_by(|a, b| a.path < b.path) {
             return Err(corrupt("documents are not sorted"));
         }
-
-        let raw = open(Section::SymbolIndex)?;
-        let (symbols, meta) = read_symbols(&raw, &metadata.repo_key, &documents)?;
-
-        let raw = open(Section::Occurrences)?;
-        let mut r = Reader { buf: &raw };
-        let doc = r.column()?;
-        let n = doc.len();
-        let mut span = Vec::with_capacity(4);
-        for _ in 0..4 {
-            span.push(r.column_of(n)?);
-        }
-        let symbol = r.column_of(n)?;
-        let roles = r.column_of(n)?;
-        r.end()?;
-        let occurrences: Vec<Occurrence> = (0..n)
-            .map(|i| Occurrence {
-                doc: doc[i],
-                span: [0, 1, 2, 3].map(|c: usize| span[c][i] as i32),
-                symbol: symbol[i],
-                roles: roles[i] as i32,
-            })
-            .collect();
-        // `Lists::read` below rejects a symbol or interface id that is out of range.
-        let in_range = |o: &Occurrence| (o.doc as usize) < documents.len();
-        if !occurrences.iter().all(in_range) || !occurrences.windows(2).all(|w| w[0] < w[1]) {
-            return Err(corrupt("invalid occurrences"));
+        let known = |id: u32| (id as usize) < documents.len();
+        if !occurrences.doc.max().is_none_or(known)
+            || !metas.def_doc.iter().all(|id| id == NONE || known(id))
+        {
+            return Err(corrupt("document out of range"));
         }
 
-        let raw = open(Section::Postings)?;
-        let mut r = Reader { buf: &raw };
-        let occurrences_of = Lists::read(&mut r, symbols.len(), &symbol)?;
+        let r = &mut postings;
         let implementer = r.column()?;
-        let n = implementer.len();
+        let n = implementer.len;
         let interface = r.column_of(n)?;
         let source = r.column_of(n)?;
         let is_reference = r.column_of(n)?;
-        let implemented_by = Lists::read(&mut r, symbols.len(), &interface)?;
-        r.end()?;
+        let implemented_by = Lists::read(r, &interface)?;
+        postings.end()?;
+        // Every symbol and interface id has a list, so this puts those ids in range too.
+        if [&occurrences_of, &implemented_by]
+            .iter()
+            .any(|l| l.ends.len != symbols.len())
+        {
+            return Err(corrupt("index does not cover every symbol"));
+        }
         let mut implements = Vec::with_capacity(n);
         for i in 0..n {
-            let known = (implementer[i] as usize) < symbols.len()
-                && (source[i] as usize) < IMPLEMENTS_SOURCES.len()
-                && is_reference[i] <= 1;
+            let known = (implementer.get(i) as usize) < symbols.len()
+                && (source.get(i) as usize) < IMPLEMENTS_SOURCES.len()
+                && is_reference.get(i) <= 1;
             if !known {
                 return Err(corrupt("invalid implements link"));
             }
             implements.push(Implements {
-                implementer: implementer[i],
-                interface: interface[i],
-                source: source[i] as u8,
-                is_reference: is_reference[i] == 1,
+                implementer: implementer.get(i),
+                interface: interface.get(i),
+                source: source.get(i) as u8,
+                is_reference: is_reference.get(i) == 1,
             });
         }
-        if !implements.windows(2).all(|w| w[0] < w[1]) {
+        if !implements.is_sorted_by(|a, b| a < b) {
             return Err(corrupt("implements links are not sorted"));
         }
 
-        let raw = open(Section::MethodIndex)?;
-        let mut r = Reader { buf: &raw };
+        let mut r = read(Section::MethodIndex)?;
         let methods = r.column()?;
         r.end()?;
-        if methods != method_index(&meta) {
+        if methods != method_index(&metas) {
             return Err(corrupt("method index disagrees with the facts"));
         }
 
-        let raw = open(Section::PackagesAndSkipped)?;
-        let mut r = Reader { buf: &raw };
+        let mut r = read(Section::PackagesAndSkipped)?;
         let packages = (0..r.len(16)?)
             .map(|_| {
                 let key = (r.str()?, r.str()?, r.str()?);
@@ -1283,7 +1651,7 @@ impl FactFile {
             other_edges,
             documents,
             symbols,
-            meta,
+            metas,
             occurrences_of,
             implements,
             implemented_by,
@@ -1295,70 +1663,22 @@ impl FactFile {
     }
 }
 
-type Symbols = (Vec<String>, Vec<Option<SymbolMeta>>);
-
-fn read_symbols(raw: &[u8], repo: &str, documents: &[Document]) -> Result<Symbols> {
-    let mut r = Reader { buf: raw };
-    let symbols = r.strs()?;
-    let keys: Vec<String> = symbols.iter().map(|s| symbol_join_key(s)).collect();
-    // Lookup is a binary search, so an unsorted list would miss symbols that are present.
-    if !(1..symbols.len()).all(|i| (&keys[i - 1], &symbols[i - 1]) < (&keys[i], &symbols[i])) {
-        return Err(corrupt("symbols are not sorted"));
-    }
-    let has_meta = r.column_of(symbols.len())?;
-    let kind = r.column()?;
-    let n = kind.len();
-    if has_meta.iter().any(|f| *f > 1) || has_meta.iter().filter(|f| **f == 1).count() != n {
-        return Err(corrupt("symbol metadata count mismatch"));
-    }
-    let truncated = r.column_of(n)?;
-    let def_docs = r.column_of(n)?;
-    let mut text = Vec::with_capacity(META_TEXT.len());
-    for _ in META_TEXT {
-        let col = r.strs()?;
-        if col.len() != n {
-            return Err(corrupt("column length mismatch"));
-        }
-        text.push(col.into_iter());
-    }
-    let mut meta = Vec::with_capacity(symbols.len());
-    let mut i = 0;
-    for ((symbol, join_key), has) in symbols.iter().zip(keys).zip(has_meta) {
-        if has == 0 {
-            meta.push(None);
-            continue;
-        }
-        let def_file = match def_docs[i] {
-            NONE => String::new(),
-            id => {
-                let doc = documents
-                    .get(id as usize)
-                    .ok_or_else(|| corrupt("definition file out of range"))?;
-                file_id(repo, &doc.path)?
-            }
-        };
-        let mut next = |c: usize| text[c].next().unwrap_or_default();
-        meta.push(Some(SymbolMeta {
-            symbol: symbol.clone(),
-            join_key,
-            kind: kind[i] as i32,
-            signature: next(0),
-            doc_sig: next(1),
-            enclosing_type: next(2),
-            method_name: next(3),
-            embedded_types: Vec::new(),
-            def_file,
-            ast_hash: next(4),
-            access_modifier: next(5),
-            sig_truncated: truncated[i] == 1,
-        }));
-        i += 1;
-    }
-    for s in meta.iter_mut().flatten() {
-        s.embedded_types = r.strs()?;
-    }
+fn read_symbols(raw: Vec<u8>) -> Result<(Strings, Metas)> {
+    let (mut t, mut r) = split_text(raw)?;
+    let symbols = t.strings(&mut r, None)?;
+    let metas = Metas::read(&mut r, &mut t, symbols.len())?;
     r.end()?;
-    Ok((symbols, meta))
+    t.end()?;
+    // Lookup is a binary search, so an unsorted list would miss symbols that are present.
+    let (mut last, mut next) = (String::new(), String::new());
+    for (i, symbol) in symbols.iter().enumerate() {
+        write_join_key(symbol, &mut next);
+        if i > 0 && (last.as_str(), symbols.get(i - 1)) >= (next.as_str(), symbol) {
+            return Err(corrupt("symbols are not sorted"));
+        }
+        std::mem::swap(&mut last, &mut next);
+    }
+    Ok((symbols, metas))
 }
 
 #[cfg(test)]
@@ -1417,27 +1737,73 @@ mod tests {
         FactFile::decode(&e.bytes, &e.sha256)
     }
 
+    fn edit(c: &mut Column, change: impl FnOnce(&mut Vec<u32>)) {
+        let mut values: Vec<u32> = c.iter().collect();
+        change(&mut values);
+        *c = Column::new(values);
+    }
+
+    fn edit_text(s: &mut Strings, change: impl FnOnce(&mut Vec<&str>)) {
+        let old = s.clone();
+        let mut values: Vec<&str> = old.iter().collect();
+        change(&mut values);
+        *s = Strings::new(values).unwrap();
+    }
+
+    fn edit_occurrences(f: &mut FactFile, change: impl FnOnce(&mut Vec<Occurrence>)) {
+        let mut rows: Vec<Occurrence> = f.occurrences.iter().collect();
+        change(&mut rows);
+        f.occurrences = Occurrences::new(&rows);
+    }
+
     /// Digests prove a file is what its writer produced, not that the writer was right.
     #[test]
     fn an_index_that_would_hide_a_fact_is_rejected() {
         let good = facts();
         assert_eq!(reread(&good).unwrap(), good);
         type Damage = fn(&mut FactFile);
-        let breaks: [(&str, Damage); 15] = [
+        let breaks: [(&str, Damage); 25] = [
+            ("embedded types that go backwards", |f| {
+                edit(&mut f.metas.embedded_ends, |v| v[0] = 9);
+            }),
+            ("embedded types left out", |f| {
+                edit(&mut f.metas.embedded_ends, |v| v[1] = 1);
+            }),
             ("missing reference", |f| {
-                f.occurrences_of.items.pop();
-                *f.occurrences_of.ends.last_mut().unwrap() -= 1;
+                edit(&mut f.occurrences_of.items, |v| v.truncate(v.len() - 1));
+                edit(&mut f.occurrences_of.ends, |v| *v.last_mut().unwrap() -= 1);
             }),
             ("reference under another symbol", |f| {
-                f.occurrences_of.ends[0] -= 1;
+                edit(&mut f.occurrences_of.ends, |v| v[0] -= 1);
+            }),
+            ("references left out of every list", |f| {
+                edit(&mut f.occurrences_of.ends, |v| *v.last_mut().unwrap() -= 1);
+            }),
+            ("lists that go backwards", |f| {
+                edit(&mut f.occurrences_of.ends, |v| v[1] = 0);
+            }),
+            ("lists that run past the end", |f| {
+                edit(&mut f.occurrences_of.ends, |v| *v.last_mut().unwrap() += 1);
+            }),
+            ("a symbol without a list of references", |f| {
+                edit_text(&mut f.symbols, |v| v.push("scip:t go p v1 Z#"));
+                edit(&mut f.implemented_by.ends, |v| v.push(*v.last().unwrap()));
+            }),
+            ("a symbol without a list of implementers", |f| {
+                edit_text(&mut f.symbols, |v| v.push("scip:t go p v1 Z#"));
+                edit(&mut f.occurrences_of.ends, |v| v.push(*v.last().unwrap()));
             }),
             ("missing implementer", |f| {
-                f.implemented_by.items.clear();
-                f.implemented_by.ends.fill(0);
+                edit(&mut f.implemented_by.items, Vec::clear);
+                edit(&mut f.implemented_by.ends, |v| v.fill(0));
             }),
-            ("missing method", |f| f.methods.clear()),
-            ("unsorted symbols", |f| f.symbols.reverse()),
-            ("unsorted occurrences", |f| f.occurrences.reverse()),
+            ("missing method", |f| edit(&mut f.methods, Vec::clear)),
+            ("unsorted symbols", |f| {
+                edit_text(&mut f.symbols, |v| v.reverse())
+            }),
+            ("unsorted occurrences", |f| {
+                edit_occurrences(f, |v| v.reverse())
+            }),
             ("implementer out of range", |f| {
                 f.implements[0].implementer = f.symbols.len() as u32;
             }),
@@ -1448,32 +1814,46 @@ mod tests {
                 f.implements[0].source = IMPLEMENTS_SOURCES.len() as u8;
             }),
             ("occurrence symbol out of range", |f| {
-                f.occurrences.last_mut().unwrap().symbol = f.symbols.len() as u32;
+                let id = f.symbols.len() as u32;
+                edit(&mut f.occurrences.symbol, |v| *v.last_mut().unwrap() = id);
             }),
             ("occurrence document out of range", |f| {
-                f.occurrences.last_mut().unwrap().doc = f.documents.len() as u32;
+                let id = f.documents.len() as u32;
+                edit(&mut f.occurrences.doc, |v| *v.last_mut().unwrap() = id);
+            }),
+            ("definition document out of range", |f| {
+                let id = f.documents.len() as u32;
+                edit(&mut f.metas.def_doc, |v| v[0] = id);
+            }),
+            ("metadata for a symbol out of range", |f| {
+                let id = f.symbols.len() as u32;
+                edit(&mut f.metas.symbol, |v| *v.last_mut().unwrap() = id);
+            }),
+            ("metadata for one symbol twice", |f| {
+                edit(&mut f.metas.symbol, |v| v[1] = v[0]);
             }),
             ("repeated document", |f| {
                 f.documents.push(f.documents[0].clone());
             }),
             ("repeated symbol", |f| {
-                f.symbols.push(f.symbols.last().unwrap().clone());
-                f.meta.push(None);
+                edit_text(&mut f.symbols, |v| v.push(*v.last().unwrap()));
                 for lists in [&mut f.occurrences_of, &mut f.implemented_by] {
-                    lists.ends.push(*lists.ends.last().unwrap());
+                    edit(&mut lists.ends, |v| v.push(*v.last().unwrap()));
                 }
             }),
             // Both indexes stay consistent, so only the ordering check can notice these two.
             ("repeated occurrence", |f| {
                 let id = f.occurrences.len() as u32;
-                f.occurrences.push(*f.occurrences.last().unwrap());
-                f.occurrences_of.items.push(id);
-                *f.occurrences_of.ends.last_mut().unwrap() += 1;
+                edit_occurrences(f, |v| v.push(*v.last().unwrap()));
+                edit(&mut f.occurrences_of.items, |v| v.push(id));
+                edit(&mut f.occurrences_of.ends, |v| *v.last_mut().unwrap() += 1);
             }),
             ("repeated implements link", |f| {
                 f.implements.push(f.implements[0]);
-                f.implemented_by.items.push(1);
-                f.implemented_by.ends.iter_mut().for_each(|e| *e += 1);
+                edit(&mut f.implemented_by.items, |v| v.push(1));
+                edit(&mut f.implemented_by.ends, |v| {
+                    v.iter_mut().for_each(|e| *e += 1)
+                });
             }),
         ];
         for (what, damage) in breaks {
@@ -1481,6 +1861,50 @@ mod tests {
             damage(&mut bad);
             assert!(reread(&bad).is_err(), "{what}");
         }
+    }
+
+    #[test]
+    fn partition_finds_every_boundary() {
+        for n in 0..20 {
+            for boundary in 0..=n {
+                assert_eq!(
+                    partition(n, |i| i < boundary),
+                    boundary,
+                    "{boundary} of {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_split_at_another_place_is_not_equal() {
+        let strings = |items: [&'static str; 2]| Strings::new(items).unwrap();
+        assert_eq!(strings(["ab", "c"]), strings(["ab", "c"]));
+        assert_ne!(strings(["ab", "c"]), strings(["a", "bc"]));
+    }
+
+    #[test]
+    fn metadata_is_found_for_exactly_the_symbols_that_have_it() {
+        let f = facts();
+        for (symbol, method) in [
+            ("scip:t go p v1 A#", ""),
+            ("scip:t go p v1 A#Run().", "Run"),
+        ] {
+            let meta = f.symbol_meta(symbol).unwrap().unwrap();
+            assert_eq!(
+                (meta.symbol.as_str(), meta.method_name.as_str()),
+                (symbol, method)
+            );
+            assert_eq!(meta.embedded_types, ["e"], "{symbol}");
+        }
+        // `B#` sorts after every symbol with metadata. Then drop the metadata of the first symbol.
+        assert_eq!(f.symbol_meta("scip:t go p v1 B#").unwrap(), None);
+        let mut without_first = f.clone();
+        without_first.metas.symbol = Column::new([1, 2]);
+        assert_eq!(
+            without_first.symbol_meta("scip:t go p v1 A#").unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -1513,13 +1937,35 @@ mod tests {
     fn a_list_that_repeats_an_item_is_rejected() {
         let read = |items: [u32; 2]| {
             let mut w = Writer::default();
-            let ends = vec![2];
-            let items = items.to_vec();
+            let ends = Column::new([2]);
+            let items = Column::new(items);
             Lists { ends, items }.write(&mut w).unwrap();
-            Lists::read(&mut Reader { buf: &w.0 }, 1, &[0, 0])
+            Lists::read(&mut Reader::new(w.0), &Column::new([0, 0]))
         };
         assert!(read([0, 1]).is_ok());
         assert!(read([0, 0]).is_err());
+    }
+
+    #[test]
+    fn text_must_be_used_up_and_split_between_characters() {
+        let read = |text: &str, lengths: &[u32]| {
+            let mut w = Writer::default();
+            w.column(lengths.iter().copied()).unwrap();
+            w.len(text.len()).unwrap();
+            let (mut t, mut r) = split_text([text.as_bytes(), &w.0].concat())?;
+            let out = t.strings(&mut r, None)?;
+            r.end()?;
+            t.end()?;
+            Ok::<_, LinchpinError>(out)
+        };
+        let ok = read("aé", &[1, 0, 2]).unwrap();
+        assert_eq!(ok.iter().collect::<Vec<_>>(), ["a", "", "é"]);
+        for lengths in [&[1, 1, 1][..], &[1], &[4], &[u32::MAX]] {
+            assert!(read("aé", lengths).is_err(), "{lengths:?}");
+        }
+        assert!(split_text(vec![1, 0, 0, 0]).is_err());
+        assert!(split_text(vec![0, 0, 0]).is_err());
+        assert!(split_text(vec![0xff, 1, 0, 0, 0]).is_err());
     }
 
     #[test]

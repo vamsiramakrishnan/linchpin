@@ -84,6 +84,10 @@ fn round_trip(row: &Value, batch: &Batch) -> FactFile {
     let encoded = built.encode().unwrap();
     let decoded = FactFile::decode(&encoded.bytes, &encoded.sha256).unwrap();
     assert_eq!(built, decoded);
+    assert_eq!(
+        FactFile::verify(&encoded.bytes, &encoded.sha256).unwrap(),
+        built
+    );
     decoded
 }
 
@@ -125,9 +129,12 @@ fn assert_same_rows_as_sqlite(manifest: &Path) -> usize {
             let row = sqlite
                 .symbol_meta_by_join_keys(&bid, std::slice::from_ref(&m.join_key))
                 .unwrap();
-            assert_eq!(facts.symbol_meta(&m.symbol), row.first().map(|(_, m)| m));
+            assert_eq!(
+                facts.symbol_meta(&m.symbol).unwrap().as_ref(),
+                row.first().map(|(_, m)| m)
+            );
         }
-        assert_eq!(facts.symbol_metas().count(), batch.symbol_meta.len());
+        assert_eq!(facts.symbol_metas().unwrap().len(), batch.symbol_meta.len());
         let methods: BTreeSet<&str> = batch
             .symbol_meta
             .iter()
@@ -136,7 +143,8 @@ fn assert_same_rows_as_sqlite(manifest: &Path) -> usize {
             .collect();
         for name in methods {
             let by_key = |m: &SymbolMeta| m.join_key.clone();
-            let ours: BTreeSet<String> = facts.symbol_metas_by_method(name).map(by_key).collect();
+            let ours = facts.symbol_metas_by_method(name).unwrap();
+            let ours: BTreeSet<String> = ours.iter().map(by_key).collect();
             let rows = sqlite
                 .symbol_meta_by_method_names(&bid, &[name.to_string()])
                 .unwrap();
@@ -388,6 +396,8 @@ fn accessors_return_what_was_stored() {
     let by_method = |name: &str| -> Vec<String> {
         facts
             .symbol_metas_by_method(name)
+            .unwrap()
+            .iter()
             .map(|s| s.symbol.clone())
             .collect()
     };
@@ -406,8 +416,7 @@ fn accessors_return_what_was_stored() {
         .filter(|s| s.starts_with("scip:"))
         .collect();
     want.extend(batch.symbol_meta.iter().map(|s| s.symbol.as_str()));
-    let got: std::collections::BTreeSet<&str> =
-        facts.symbols().iter().map(String::as_str).collect();
+    let got: std::collections::BTreeSet<&str> = facts.symbols().collect();
     assert_eq!(got, want);
     assert_eq!(facts.symbols().len(), want.len());
 }
@@ -475,7 +484,7 @@ fn a_damaged_file_is_rejected_even_when_renamed_to_match() {
         bad[i] ^= 0x41;
         assert!(FactFile::decode(&bad, &e.sha256).is_err(), "byte {i}");
         // A few zstd bits, and the header's copy of the position encoding, change no fact.
-        let renamed = FactFile::decode(&bad, &sha256_hex(&bad));
+        let renamed = FactFile::verify(&bad, &sha256_hex(&bad));
         if i < 64 && !(12..16).contains(&i) {
             assert!(renamed.is_err(), "header byte {i}");
         }
@@ -559,7 +568,7 @@ fn paths_that_file_ids_escape_are_stored_and_found() {
     });
     let facts = round_trip(&row, &batch);
     assert_eq!(sorted(facts.edges().unwrap()), sorted(edges.clone()));
-    assert_eq!(facts.symbol_meta(class), Some(&meta));
+    assert_eq!(facts.symbol_meta(class).unwrap(), Some(meta));
     let into = facts.lookup(&file, true).unwrap();
     assert_eq!(sorted(into), sorted([edges[0].clone(), edges[2].clone()]));
     let from = facts.lookup(&file, false).unwrap();

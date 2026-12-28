@@ -531,15 +531,28 @@ pub fn scip_descriptor_tail(symbol_or_node: &str) -> &str {
 /// Return the canonical versionless join key for a global SCIP node while keeping
 /// non-SCIP or unparseable synthetic IDs unchanged.
 pub fn symbol_join_key(node: &str) -> String {
-    if node.starts_with("scip:") {
-        if let Some(p) = parse_scip_symbol(node) {
-            return format!(
-                "scip-join:{} {} {} {}",
-                p.scheme, p.manager, p.package_name, p.descriptor
-            );
-        }
+    let mut out = String::new();
+    write_join_key(node, &mut out);
+    out
+}
+
+/// [`symbol_join_key`] into a buffer the caller can reuse for many symbols.
+pub(crate) fn write_join_key(node: &str, out: &mut String) {
+    out.clear();
+    let parsed = node
+        .starts_with("scip:")
+        .then(|| parse_scip_symbol(node))
+        .flatten();
+    let Some(p) = parsed else {
+        out.push_str(node);
+        return;
+    };
+    out.push_str("scip-join:");
+    for part in [p.scheme, p.manager, p.package_name] {
+        out.push_str(part);
+        out.push(' ');
     }
-    node.to_string()
+    out.push_str(p.descriptor);
 }
 
 pub fn symbol_package_key(node: &str) -> Option<(String, String, String)> {

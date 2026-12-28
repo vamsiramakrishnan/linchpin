@@ -336,6 +336,7 @@ Encodings used below:
 - `str`: `u32` byte length, then UTF-8 bytes. `strs`: `u32` count, then that many `str`.
 - `column`: `u32` count, then that many `u32`. `NONE` is `u32::MAX`.
 - `lists`: one `column` of end positions (one per symbol), then one `column` of items grouped by symbol.
+- `texts`: one `column` of byte lengths. The text itself is in one run at the start of the section, in the same order, so a reader keeps that run instead of copying each string.
 - `doc_id` and `sym_id` are positions in the sorted document and symbol tables.
 
 #### Fixed Header (64 bytes, offset `0..64`)
@@ -355,10 +356,10 @@ Every section is compressed with `zstd` (codec `1`, level 9). The reader **enfor
 
 1. **`METADATA` (`kind = 1`):** `repo_key`, `target`, `indexed_commit`, `indexer`, `indexer_version` (`str` each), optional `inputs_sha256`, then the edges stored verbatim: `(src, kind, dst, proof)` as `str` each, sorted.
 2. **`DOCUMENTS` (`kind = 2`):** sorted by `relative_path`: `(relative_path, language, position_encoding: u32, included: u8, file_sha256 [optional 32B])`.
-3. **`SYMBOL_INDEX` (`kind = 3`):** raw versioned symbols as `strs`, sorted by `(versionless join key, symbol)`, so a lookup of either form is one binary search. Then a `column` marking which symbols have metadata, and for those symbols: `kind`, `sig_truncated` and `def_doc_id` as `column`s; `signature`, `doc_sig`, `enclosing_type`, `method_name`, `ast_hash` and `access_modifier` as one `strs` each; `embedded_types` as one `strs` per symbol.
+3. **`SYMBOL_INDEX` (`kind = 3`):** the run of text for this section, then the following, then the byte length of that text as `u32`. Raw versioned symbols as `texts`, sorted by `(versionless join key, symbol)`, so a lookup of either form is one binary search. Then symbol metadata, one row per symbol that has any: `sym_id`, `kind`, `sig_truncated` and `def_doc_id` as `column`s; `signature`, `doc_sig`, `enclosing_type`, `method_name`, `ast_hash` and `access_modifier` as one `texts` each; `embedded_types` as a `column` of end positions (one per row) and one `texts`.
 4. **`POSTINGS` (`kind = 4`):** `lists` of occurrence positions by symbol; the `implements` relations as `column`s `(implementer, interface, source, is_reference)`, where `source` is `0` = SCIP relationship or `1` = `ts-extends`; `lists` of relation positions by interface, for finding implementers.
 5. **`OCCURRENCES` (`kind = 5`):** sorted by `(doc_id, span, sym_id, roles)`, as `column`s `(doc_id, start_line, start_col, end_line, end_col, sym_id, roles)`. Eliminates `SCAN_BUDGET = 10_000` for cursor lookups without loading other files.
-6. **`METHOD_INDEX` (`kind = 6`):** one `column` of the `sym_id`s that have a method name, sorted by `(method_name, sym_id)`.
+6. **`METHOD_INDEX` (`kind = 6`):** one `column` of the metadata rows that have a method name, sorted by `(method_name, row)`.
 7. **`PACKAGES_AND_SKIPPED` (`kind = 7`):** referenced packages `(scheme, manager, package_name, observed_versions[])`, then skipped files `(path, language, reason, package_name, imports[], identifiers[], flags[])`.
 
 Left out of the file on purpose:
@@ -372,17 +373,16 @@ Left out of the file on purpose:
 
 The decoder also checks that every index (`POSTINGS`, `METHOD_INDEX`) agrees with the facts it covers. Digests prove a file is what its writer produced, not that the writer was right.
 
-Measured on v0.5.0 facts, five runs each, median (range), limited by one CPU core:
+`FactFile::verify` runs once, before a file enters a store. It adds the section digests to what `decode` checks. `decode` skips them, because the digest of the whole file already covers every section.
+
+Measured on v0.5.0 facts, 11 runs each, median (range). Build and encode use one core. Decode is limited by inflating and checking `SYMBOL_INDEX`, and uses two cores:
 
 | | TypeORM (310,233 edges) | Prometheus (443,757 edges) |
 | --- | --- | --- |
-| File size | 2.79 MB | 4.14 MB |
-| Build in memory | 847 ms (813–1,085) | 961 ms (854–1,362) |
-| Encode | 220 ms (212–304) | 375 ms (287–416) |
-| Decode the whole file | 109 ms (104–143) | 119 ms (95–143) |
-
-Decoding a whole file takes longer than the 50 ms limit PR 12 sets for `refs`, so PR 12 must read single sections or keep decoded files in memory.
-
+| File size | 2.86 MB | 4.13 MB |
+| Build in memory | 1,025 ms (1,010–1,134) | 1,018 ms (995–1,119) |
+| Encode | 206 ms (203–215) | 273 ms (268–327) |
+| Decode the whole file | 23 ms (19–31) | 24 ms (23–31) |
 #### Fixed Footer & Byte-Range Integrity (fixes `F8`)
 
 - **Directory (`section_count * 64` bytes):** per section: `kind: u32`, `codec: u32`, `offset: u64`, `compressed_len: u64`, `uncompressed_len: u64`, `sha256_uncompressed: [32B]`.
