@@ -9,6 +9,7 @@ use crate::checks::run_isolated_command_with;
 use crate::engine::scoped_view;
 use crate::ingestion::{ingest, read_go_module_path, skips_folder};
 use crate::model::{digest, relative, sha256_hex, LinchpinError, Result};
+use crate::parallel::in_parallel;
 use crate::repos::{RepoName, LOCAL_HOST};
 use crate::scip::{go_module_versions, name_workspace_modules};
 use crate::store::Store;
@@ -17,8 +18,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 const INSTALL_SCIP_GO: &str = "go install github.com/scip-code/scip-go/cmd/scip-go@v0.2.10";
 
@@ -652,36 +652,6 @@ fn workspace(dir: &Path, folder: &str) -> Option<PathBuf> {
     used.iter().any(lists).then_some(file)
 }
 
-/// Run `work` for every item, at most `jobs` at a time. Results keep the order of the items.
-fn in_parallel<T: Sync, R: Send>(
-    items: &[T],
-    jobs: usize,
-    work: impl Fn(&T) -> R + Sync,
-) -> Vec<R> {
-    let next = AtomicUsize::new(0);
-    let done = Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for _ in 0..jobs.clamp(1, items.len().max(1)) {
-            scope.spawn(|| {
-                while let Some((n, item)) = {
-                    let n = next.fetch_add(1, Ordering::Relaxed);
-                    items.get(n).map(|item| (n, item))
-                } {
-                    let result = work(item);
-                    done.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push((n, result));
-                }
-            });
-        }
-    });
-    let mut done = done
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    done.sort_by_key(|(n, _)| *n);
-    done.into_iter().map(|(_, r)| r).collect()
-}
-
 fn parse_sources(specs: &[String]) -> Result<Vec<Source>> {
     let mut sources = Vec::new();
     let mut names = BTreeSet::new();
@@ -1013,6 +983,24 @@ fn load_older(
     Ok((report, snapshots, unindexed))
 }
 
+/// Keep the text of every commit that a view has, so that it can be searched.
+fn keep_texts<'a>(
+    store: &dyn Store,
+    shop: &Workshop<'_>,
+    sources: &[Source],
+    snapshots: impl Iterator<Item = &'a Snapshot>,
+) -> Result<()> {
+    let repos = store.repos()?;
+    let in_a_view: Vec<&Snapshot> = snapshots.filter(|s| !s.modules.is_empty()).collect();
+    in_parallel(&in_a_view, shop.opts.jobs, |snapshot| {
+        let source = &sources[snapshot.source];
+        let dir = shop.source_dir(source, &snapshot.commit);
+        store.put_text(&repos.key(&source.name), &snapshot.commit, &dir)
+    })
+    .into_iter()
+    .collect()
+}
+
 /// Remove the files of commits that are no longer in use.
 fn tidy(shop: &Workshop<'_>, sources: &[Source], in_use: &[Snapshot]) -> Result<()> {
     let keep: BTreeSet<PathBuf> = in_use
@@ -1094,6 +1082,7 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
     eprintln!("loading");
     let (view, missing) = publish(store, &shop.work, &opts.name, &links.targets)?;
     unindexed.extend(missing);
+    keep_texts(store, &shop, &sources, snapshots.iter().chain(&older))?;
     let before = match store.get_pointer(&opts.name) {
         Ok(info) => Some(info.view),
         Err(LinchpinError::NotFound(_)) => None,
@@ -1233,14 +1222,5 @@ mod tests {
             directives(text, "require"),
             BTreeSet::from(["x.org/b".into()])
         );
-    }
-
-    #[test]
-    fn work_is_shared_and_keeps_its_order() {
-        let items: Vec<usize> = (0..50).collect();
-        for jobs in [0, 1, 4, 100] {
-            let doubled = in_parallel(&items, jobs, |n| n * 2);
-            assert_eq!(doubled, (0..50).map(|n| n * 2).collect::<Vec<_>>());
-        }
     }
 }

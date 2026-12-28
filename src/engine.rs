@@ -143,6 +143,28 @@ pub(crate) fn scoped_rows(
     Ok((key, rows))
 }
 
+/// The commits in a view that the caller may see: each repo's name, its key and the commit.
+pub(crate) fn scoped_commits(
+    store: &dyn Store,
+    view: &str,
+    repo: Option<&str>,
+    scope: &AuthorizedScope,
+) -> Result<BTreeSet<(String, String, String)>> {
+    let (data, repos) = stored_view(store, view)?;
+    let scope = scope.resolve(&repos);
+    let names = repos.visible_to(&scope);
+    let only = repo.map(|r| names.key(r));
+    let text = |row: &Value, field: &str| row[field].as_str().map(String::from);
+    let rows = data["targets"].as_array().into_iter().flatten();
+    Ok(rows
+        .filter(|row| !is_evidence_row(row))
+        .filter_map(|row| Some((text(row, "repo")?, text(row, "commit")?)))
+        .filter(|(key, _)| scope.allows_repo(key))
+        .filter(|(key, _)| only.as_ref().is_none_or(|only| only == key))
+        .map(|(key, commit)| (names.name(&key), key, commit))
+        .collect())
+}
+
 /// Removes unauthorized targets, unauthorized provider entries in `pins`, denied `files`,
 /// and denied-referencing or malformed gaps (Invariant B5).
 ///

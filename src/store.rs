@@ -166,6 +166,21 @@ pub trait Store: Send + Sync {
     fn find_indexed_targets_for_commit(&self, _repo: &str, _commit: &str) -> Result<Vec<Value>> {
         Ok(Vec::new())
     }
+    /// Keep the text of every file in `dir`, which holds this commit. `repo` is a repo's key.
+    fn put_text(&self, _repo: &str, _commit: &str, _dir: &Path) -> Result<()> {
+        Err(LinchpinError::Usage("this store keeps no text".to_string()))
+    }
+    /// How many files of a commit are missing from its text. `None` if no text was loaded.
+    fn text(&self, _repo: &str, _commit: &str) -> Result<Option<u32>> {
+        Ok(None)
+    }
+    /// The pieces of a commit's text that may hold all of `slots`, in the order of their files.
+    fn text_candidates(&self, _repo: &str, _commit: &str, _slots: &[usize]) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn text_piece(&self, sha256: &str) -> Result<Vec<u8>> {
+        Err(LinchpinError::Storage(format!("no text file {sha256}")))
+    }
     fn extra_gaps(&self) -> Vec<Gap> {
         Vec::new()
     }
@@ -330,7 +345,7 @@ fn query_opt<T: rusqlite::types::FromSql>(
 }
 
 /// Written to `PRAGMA user_version`. Raise it whenever stored IDs or tables change.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// Whether the database is new and needs its tables. One that another version wrote is refused:
 /// its IDs differ, so queries would miss facts without saying so.
@@ -398,7 +413,23 @@ fn ensure_schema(conn: &mut Connection) -> Result<()> {
              active INTEGER NOT NULL,
              PRIMARY KEY (host, path, repo_key)
          ) WITHOUT ROWID;
-         CREATE UNIQUE INDEX one_holder ON repo_aliases(host, path) WHERE active = 1;",
+         CREATE UNIQUE INDEX one_holder ON repo_aliases(host, path) WHERE active = 1;
+         CREATE TABLE texts(
+             repo_key TEXT NOT NULL,
+             commit_sha TEXT NOT NULL,
+             left_out INTEGER NOT NULL,
+             PRIMARY KEY (repo_key, commit_sha)
+         ) WITHOUT ROWID;
+         -- Which letters each piece of text has (`text::may_hold`). Commits share pieces.
+         CREATE TABLE text_pieces(sha256 TEXT PRIMARY KEY, slots BLOB NOT NULL);
+         CREATE TABLE text_order(
+             repo_key TEXT NOT NULL,
+             commit_sha TEXT NOT NULL,
+             position INTEGER NOT NULL,
+             sha256 TEXT NOT NULL REFERENCES text_pieces(sha256),
+             PRIMARY KEY (repo_key, commit_sha, position),
+             FOREIGN KEY (repo_key, commit_sha) REFERENCES texts(repo_key, commit_sha)
+         ) WITHOUT ROWID;",
     )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -634,6 +665,69 @@ impl Store for SQLiteStore {
         };
         body.map(|s| Ok(serde_json::from_str(&s)?))
             .unwrap_or_else(|| Err(LinchpinError::NotFound(name.to_string())))
+    }
+
+    fn put_text(&self, repo: &str, commit: &str, dir: &Path) -> Result<()> {
+        if self.text(repo, commit)?.is_some() {
+            return Ok(());
+        }
+        // Files first, as in `publish`.
+        let mut pieces = Vec::new();
+        let left_out = crate::text::cut(dir, |piece| {
+            self.files.put_text(&piece.sha256, &piece.bytes)?;
+            pieces.push((piece.sha256, piece.slots));
+            Ok(())
+        })?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let added = tx.execute(
+            "INSERT OR IGNORE INTO texts(repo_key, commit_sha, left_out) VALUES (?1, ?2, ?3)",
+            params![repo, commit, left_out],
+        )?;
+        // Another process may have stored the same text meanwhile.
+        if added == 0 {
+            return Ok(());
+        }
+        for (position, (sha256, slots)) in (0i64..).zip(&pieces) {
+            tx.execute(
+                "INSERT OR IGNORE INTO text_pieces(sha256, slots) VALUES (?1, ?2)",
+                params![sha256, slots],
+            )?;
+            tx.execute(
+                "INSERT INTO text_order(repo_key, commit_sha, position, sha256)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![repo, commit, position, sha256],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn text(&self, repo: &str, commit: &str) -> Result<Option<u32>> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT left_out FROM texts WHERE repo_key = ?1 AND commit_sha = ?2")?;
+        Ok(stmt.query_row([repo, commit], |r| r.get(0)).optional()?)
+    }
+
+    fn text_candidates(&self, repo: &str, commit: &str, slots: &[usize]) -> Result<Vec<String>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT sha256, slots FROM text_order JOIN text_pieces USING (sha256)
+             WHERE repo_key = ?1 AND commit_sha = ?2 ORDER BY position",
+        )?;
+        let mut rows = stmt.query([repo, commit])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            if crate::text::may_hold(row.get_ref(1)?.as_blob().unwrap_or_default(), slots) {
+                out.push(row.get(0)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn text_piece(&self, sha256: &str) -> Result<Vec<u8>> {
+        self.files.get_text(sha256)
     }
 
     fn repos(&self) -> Result<RepoDirectory> {

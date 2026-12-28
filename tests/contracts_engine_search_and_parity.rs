@@ -46,7 +46,6 @@ const ENV_KEYS: &[&str] = &[
     "LINCHPIN_WORKLOAD",
     "LINCHPIN_LANE",
     "LINCHPIN_WORKSPACE_ROOT",
-    "LINCHPIN_ZOEKT",
     "DEPWALK_DB",
     "DEPWALK_MANIFEST",
     "DEPWALK_AUTH_POLICY",
@@ -54,7 +53,6 @@ const ENV_KEYS: &[&str] = &[
     "DEPWALK_WORKLOAD",
     "DEPWALK_LANE",
     "DEPWALK_WORKSPACE_ROOT",
-    "DEPWALK_ZOEKT",
 ];
 
 fn root() -> &'static Path {

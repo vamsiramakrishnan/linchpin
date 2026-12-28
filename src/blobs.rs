@@ -97,18 +97,31 @@ impl FactFiles {
 
     /// Store a file so that it survives a crash. Call this before committing a row that names it.
     pub fn put(&self, facts: &EncodedFacts) -> Result<()> {
+        self.write(
+            &format!("{}.lpf", facts.sha256),
+            &facts.sha256,
+            &facts.bytes,
+        )
+    }
+
+    /// Store a piece of text, as `put` does.
+    pub fn put_text(&self, sha256: &str, bytes: &[u8]) -> Result<()> {
+        self.write(&format!("{sha256}.text"), sha256, bytes)
+    }
+
+    fn write(&self, name: &str, sha256: &str, bytes: &[u8]) -> Result<()> {
         let Some((database, dir)) = &self.disk else {
-            lock(&self.memory)?.insert(facts.sha256.clone(), facts.bytes.clone());
+            lock(&self.memory)?.insert(name.to_string(), bytes.to_vec());
             return Ok(());
         };
-        let path = dir.join(format!("{}.lpf", facts.sha256));
+        let path = dir.join(name);
         // Reuse a file only if it is intact.
-        if fs::read(&path).is_ok_and(|old| sha256_hex(&old) == facts.sha256) {
+        if fs::read(&path).is_ok_and(|old| sha256_hex(&old) == sha256) {
             return Ok(());
         }
         fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(&facts.bytes)?;
+        file.write_all(bytes)?;
         // A temporary file is private, but whoever may read the database needs its facts too.
         share_like(database, file.as_file())?;
         file.as_file().sync_all()?;
@@ -125,24 +138,37 @@ impl FactFiles {
         if let Some(file) = lock(&self.open)?.get(sha256) {
             return Ok(file);
         }
-        let bytes = match &self.disk {
-            Some((_, dir)) => {
-                let path = dir.join(format!("{sha256}.lpf"));
-                fs::read(&path).map_err(|e| {
-                    storage(format!(
-                        "cannot read fact file {}: {e}. It must stay next to its database",
-                        path.display()
-                    ))
-                })?
-            }
-            None => lock(&self.memory)?
-                .get(sha256)
-                .cloned()
-                .ok_or_else(|| storage(format!("no fact file {sha256}")))?,
-        };
+        let bytes = self.read(&format!("{sha256}.lpf"))?;
         let file = Arc::new(FactFile::decode(&bytes, sha256)?);
         lock(&self.open)?.keep(sha256, file.clone(), bytes.len(), MAX_OPEN_BYTES);
         Ok(file)
+    }
+
+    /// Read a piece of text. A missing or damaged one is an error, as in `get`.
+    pub fn get_text(&self, sha256: &str) -> Result<Vec<u8>> {
+        let bytes = self.read(&format!("{sha256}.text"))?;
+        if sha256_hex(&bytes) != sha256 {
+            return Err(storage(format!("text file {sha256} is damaged")));
+        }
+        Ok(bytes)
+    }
+
+    fn read(&self, name: &str) -> Result<Vec<u8>> {
+        match &self.disk {
+            Some((_, dir)) => {
+                let path = dir.join(name);
+                fs::read(&path).map_err(|e| {
+                    storage(format!(
+                        "cannot read {}: {e}. It must stay next to its database",
+                        path.display()
+                    ))
+                })
+            }
+            None => lock(&self.memory)?
+                .get(name)
+                .cloned()
+                .ok_or_else(|| storage(format!("no file {name}"))),
+        }
     }
 }
 

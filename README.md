@@ -69,6 +69,7 @@ You need Go and `scip-go` for this. The [guide](docs/getting-started.md) shows t
 | --- | --- |
 | Load your Go repositories | `load` |
 | Find a function by name | `search` |
+| Search the text of every file, in all repositories | `search --mode text` |
 | See who uses a function, type or field | `refs` |
 | Follow packages, security notices and services | `query` |
 | Collect what to read before changing a function | `capsule` |

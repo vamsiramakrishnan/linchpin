@@ -182,7 +182,7 @@ Each PR makes one change. It is done when its unit test, live check and limit al
 | --- | --- | --- |
 | **1a** | Cross-version SCIP symbol fix + correctness fixes on the current single-crate codebase (no crate split) | PR 0, PRs 1–8 |
 | **1b** | Break `src/store.rs` ↔ `src/ingestion.rs` (`ArtifactStore`) cycle (no 7-crate split), host-aware repo identity, complete immutable `.lpf` v1 fact files, async `Catalog` (SQLite + Postgres) & async `BlobStore` (local disk + S3/GCS) with synchronous query engine | PR 9 (**SKIPPED** → R2), PRs 10–12 (PR 13 **DEFERRED** → R2) |
-| **1c** | Inherit unchanged targets, head tracking & freshness, bare Git mirrors + full history, Zoekt text search tied to snapshots, unindexed-repo clearance, `linchpin import` + separate-job post-merge-only Sigstore / offline team key provenance + CI impact check | PRs 14, 15, 16, 19, 20, 21 |
+| **1c** | Inherit unchanged targets, head tracking & freshness, bare Git mirrors + full history, built-in text search tied to snapshots, unindexed-repo clearance, `linchpin import` + separate-job post-merge-only Sigstore / offline team key provenance + CI impact check | PRs 14, 15, 16, 19, 20, 21 |
 | **1d** | GitHub adapter (batched GraphQL head poll + Check runs + permissions), GitLab adapter (`git ls-remote` + external commit status/MR comment), Web UI + `docker compose up` | PRs 17, 18, 22 |
 
 ### Order and files
@@ -210,10 +210,10 @@ All paths use the single `linchpin` crate under `src/` (PR 9 crate split is defe
 | 16 | Mirror bare Git repos (branches and tags only; `refs/linchpin/pinned/` keep-refs) and index symbol history (Tree-sitter definitions labeled `approximate`) | 15 | `src/mirror.rs`, `src/history.rs`, `src/syntax.rs` |
 | 17 | Sync GitHub repos, heads (**batched GraphQL polling** with `git ls-remote` fallback on change/webhook), permissions (`subject_auth`), and Check runs (audience-scoped redaction) | 16 | `src/hosts/github.rs`, `src/hosts/mod.rs`, `src/auth.rs` |
 | 18 | Sync GitLab (**`git ls-remote` polling** + external commit status / MR comment, 20-level subgroups) | 17 | `src/hosts/gitlab.rs` |
-| 19 | Tie Zoekt text search to snapshots (AST-wrapped chunked `repo:` ACL filter, strip global `FileCount`/`Crashes`/`FilesSkipped`, post-ACL truncation) | 16 | `src/zoekt.rs`, `src/search.rs` |
-| 20 | Clear unindexed repos via iterative re-export search (no `NO_LOCKFILE` gap; exact Git mirror trees, never Zoekt/Sourcegraph; gap only if a re-exporter cannot be checked; `cleared_via` receipt field, B5-scoped `cleared_repos`) | 5, 19 | `src/engine.rs`, `src/search.rs`, `src/release.rs`, `src/mirror.rs` |
+| 19 | Built-in text search of loaded commits, with no second server (replaces the Zoekt plan) | 16 | `src/text.rs`, `src/search.rs` |
+| 20 | Clear unindexed repos via iterative re-export search (no `NO_LOCKFILE` gap; exact Git mirror trees, never Sourcegraph; gap only if a re-exporter cannot be checked; `cleared_via` receipt field, B5-scoped `cleared_repos`) | 5, 19 | `src/engine.rs`, `src/search.rs`, `src/release.rs`, `src/mirror.rs` |
 | 21 | Add `linchpin import` (multi-SCIP merge, `Manifest v2`), separate-job **post-merge-only** Sigstore / per-repo offline team key provenance (PR indexes drive PR checks only; receipt marked unverified, never approves release or becomes base view), and CI impact check | 7, 14 | `src/main.rs`, `src/import.rs`, `src/provenance.rs`, `src/release.rs` |
-| 22 | Add the web UI: search, file view, freshness (plus minimal sequential mirror+Zoekt sync for `docker compose up`) | 19 | `src/web/`, `src/api.rs` |
+| 22 | Add the web UI: search, file view, freshness (plus minimal sequential mirror sync for `docker compose up`) | 19 | `src/web/`, `src/api.rs` |
 
 PR 12 ships as five pull requests, in this order: a fast fact file reader, queries from fact files (removes the `facts` table), ingest limits, Postgres and object storage, garbage collection.
 
@@ -242,7 +242,7 @@ PR 0 and PRs 1 to 8 share files, so land them one at a time. These pairs touch d
 | 16 | For 50 random Prometheus functions, the first commit matches the oldest one from `git log -S` (labeled `approximate` where Tree-sitter-only) | Prometheus history builds in under 5 minutes |
 | 17 | With webhooks off, a push appears within one batched GraphQL poll. Removing a user on GitHub removes their results and invalidates cursors | 100 repos become searchable within 15 minutes |
 | 18 | The GitHub tests pass unchanged on GitLab (`git ls-remote` polling), and a project four groups deep loads | None |
-| 19 | Every text hit carries the snapshot’s commit, or returns `STALE_TEXT`; global counts never leak unauthorized repos | A plain search over 100 repos takes under 1 s at the 95th percentile |
+| 19 | Every text hit carries the snapshot’s commit, or returns `INCOMPLETE_TEXT`; global counts never leak unauthorized repos | A plain search over 100 repos takes under 1 s at the 95th percentile |
 | 20 | A strict answer lists each cleared repo within caller scope (iterative re-export search, no `NO_LOCKFILE` gap). Adding the package to one of them turns the answer partial | Checking 100 repos takes under 10 s |
 | 21 | On a real test PR, the check names the consumer that breaks and marks the PR receipt unverified (cannot approve release or become base view). Post-merge protected-branch separate-job Sigstore signature yields `exact`. `linchpin import` merges two SCIP files for one target | The check takes under 2 minutes once the index exists |
 | 22 | A browser recording shows a search, a file view and a stale result | The first result appears within 1 s |

@@ -122,6 +122,15 @@ Find where `quote` is defined:
 linchpin search --view main quote
 ```
 
+If you used `linchpin load`, you can also search every file for text, as `grep` would, in all repositories at once:
+
+```bash
+linchpin search --view main "retry_limit" --mode text
+linchpin search --view main "func New\w+Client" --mode regex --path internal/
+```
+
+This looks at the commits you loaded, not at files on your disk. Use it to find a place to start. A line that holds the same word may be about something else, so ask `refs` who really uses it.
+
 Then ask who uses it, with the file, line and column from that answer:
 
 ```bash

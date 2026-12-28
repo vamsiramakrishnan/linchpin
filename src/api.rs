@@ -7,7 +7,7 @@ use crate::auth::{
 };
 use crate::engine::{diff, query, scoped_view, QueryRequest};
 use crate::model::{digest, LinchpinError, Operation};
-use crate::search::{run_refs, run_search, run_zoekt_search, RefsRequest};
+use crate::search::{run_refs, search, RefsRequest, SearchMode, SearchRequest};
 use crate::store::Store;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
@@ -469,7 +469,9 @@ struct SearchBody {
     #[serde(default)]
     repo: Option<String>,
     #[serde(default)]
-    zoekt: bool,
+    mode: SearchMode,
+    #[serde(default)]
+    path: Option<String>,
     #[serde(default = "def_n::<20>")]
     limit: usize,
     #[serde(default)]
@@ -481,27 +483,23 @@ async fn post_search(
     Extension(caller): Extension<CallerContext>,
     Json(body): Json<SearchBody>,
 ) -> Response {
-    let res = if body.zoekt {
-        run_zoekt_search(
-            state.store.as_ref(),
-            &body.view,
-            &body.text,
-            body.repo.as_deref(),
-            body.limit,
-            &caller.scope,
-        )
+    let strict = body.require_complete;
+    // A text search can take seconds, and other requests must not wait for it.
+    let task = tokio::task::spawn_blocking(move || {
+        let request = SearchRequest {
+            view: &body.view,
+            text: &body.text,
+            mode: body.mode,
+            repo: body.repo.as_deref(),
+            path: body.path.as_deref(),
+            limit: body.limit,
+        };
+        search(state.store.as_ref(), &request, &caller.scope)
+    });
+    let res = task
         .await
-    } else {
-        run_search(
-            state.store.as_ref(),
-            &body.view,
-            &body.text,
-            body.repo.as_deref(),
-            body.limit,
-            &caller.scope,
-        )
-    };
-    strict_json_resp(res, body.require_complete)
+        .unwrap_or_else(|e| Err(LinchpinError::Io(format!("search stopped: {e}"))));
+    strict_json_resp(res, strict)
 }
 
 #[derive(Deserialize)]
