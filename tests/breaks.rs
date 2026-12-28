@@ -395,7 +395,11 @@ fn a_changed_go_type_does_not_reach_another_type_with_the_same_short_name() {
             .project("demo/app", Code::default().uses("demo/app", &[&used]))
             .run()
     };
-    for other in ["func Open() *File", "func Open(m map[string]File)"] {
+    for other in [
+        "func Open() *File",
+        "func Open(m map[string]File)",
+        "func Open() *log.Dir",
+    ] {
         assert_eq!(repos(&answer(other), "no_break_found"), ["demo/app"]);
     }
     for changed in ["func Open() *log.File", "func Open(f ...log.File)"] {
