@@ -746,3 +746,298 @@ fn a_long_list_is_cut_and_says_so() {
     let whole = case.ask(2, &scope);
     assert_eq!(whole["truncated"], false);
 }
+
+const PAIR: &str = "type Pair struct {\n    A int\n}";
+
+/// What a project that uses `name` is told when the library changes from `old` to `new`.
+fn verdict(name: &str, old: Code, new: Code) -> String {
+    let answer = Case::new(old, new)
+        .project("demo/app", Code::default().uses("demo/app", &[name]))
+        .run();
+    match answer["may_break"][0]["names"][0]["change"].as_str() {
+        Some(change) => change.to_string(),
+        None => {
+            assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
+            "fine".to_string()
+        }
+    }
+}
+
+#[test]
+fn signatures_are_compared_only_as_far_as_they_are_known() {
+    let used = go("v1", "log/New().");
+    let compare = |edit: &dyn Fn(&mut SymbolMeta, &mut SymbolMeta)| {
+        let mut old = Code::default().define(&used, FUNC, "func New()");
+        let mut new = Code::default().define(&go("v2", "log/New()."), FUNC, "func New()");
+        edit(&mut old.batch.symbol_meta[0], &mut new.batch.symbol_meta[0]);
+        verdict(&used, old, new)
+    };
+    let access = |a: &'static str, b: &'static str| {
+        compare(&|old, new| {
+            (old.access_modifier, new.access_modifier) = (a.into(), b.into());
+        })
+    };
+    assert_eq!(access("public", "private"), "access_changed");
+    assert_eq!(access("public", "public"), "fine");
+    assert_eq!(access("", "private"), "fine");
+    assert_eq!(access("public", ""), "fine");
+
+    let empty = |before: bool, after: bool, a: &'static str, b: &'static str| {
+        compare(&|old, new| {
+            if before {
+                old.signature.clear();
+            }
+            if after {
+                new.signature.clear();
+            }
+            (old.ast_hash, new.ast_hash) = (a.into(), b.into());
+        })
+    };
+    assert_eq!(empty(true, true, "same", "same"), "fine");
+    assert_eq!(empty(true, true, "one", "two"), "signature_unknown");
+    assert_eq!(empty(true, true, "", ""), "signature_unknown");
+    assert_eq!(empty(true, false, "one", "two"), "signature_unknown");
+    assert_eq!(empty(false, true, "one", "two"), "signature_unknown");
+    assert_eq!(empty(false, false, "one", "two"), "fine");
+
+    let cut = |before: bool, after: bool, a: &'static str, b: &'static str| {
+        compare(&|old, new| {
+            (old.sig_truncated, new.sig_truncated) = (before, after);
+            (old.ast_hash, new.ast_hash) = (a.into(), b.into());
+        })
+    };
+    assert_eq!(cut(true, true, "same", "same"), "fine");
+    assert_eq!(cut(true, false, "one", "two"), "signature_unknown");
+    assert_eq!(cut(false, true, "one", "two"), "signature_unknown");
+}
+
+#[test]
+fn only_the_body_of_a_go_type_is_compared_one_by_one() {
+    let same_name = |name: &str, kind: i32, old: &str, new: &str| {
+        let used = go("v1", name);
+        let old = Code::default().define(&used, kind, old);
+        verdict(
+            &used,
+            old,
+            Code::default().define(&go("v2", name), kind, new),
+        )
+    };
+    let (one, two) = ("func New(o struct{ A int })", "func New(o struct{ B int })");
+    assert_eq!(same_name("log/New().", FUNC, one, two), "signature_changed");
+    let (one, two) = ("type T struct{ A int }", "type T struct{ B int }");
+    assert_eq!(same_name("log/T#", STRUCT, one, two), "fine");
+
+    let used = ts("1.0.0", "Options#");
+    let old = Code::default().define(&used, INTERFACE, "interface Options { a: string }");
+    let new = "interface Options { a: number }";
+    let new = Code::default().define(&ts("2.0.0", "Options#"), INTERFACE, new);
+    assert_eq!(verdict(&used, old, new), "signature_changed");
+}
+
+#[test]
+fn an_alias_is_followed_to_the_type_on_its_own_line() {
+    let used = go("v1", "log/File#");
+    let old = || Code::default().define(&used, STRUCT, "type File struct {\n    A int\n}");
+    let (target, same_name) = (go("v2", "disk/Document#"), go("v2", "other/Document#"));
+    let (same_line, function) = (go("v2", "disk/Other#"), go("v2", "disk/Document()."));
+    let to = |alias: &str| {
+        Code::default()
+            .define(&same_name, TYPE, "type Document int")
+            .mentions(&same_name)
+            .define(&go("v2", "log/File#"), ALIAS, alias)
+            .mentions(&target)
+            .mentions(&same_line)
+            .mentions(&function)
+            .define(&target, STRUCT, "type Document struct {\n    A int\n}")
+            .define(&same_line, TYPE, "type Other int")
+    };
+    assert_eq!(
+        verdict(&used, old(), to("type File = disk.Document")),
+        "fine"
+    );
+    // Nothing on that line has this name, so there is nothing to compare with.
+    let unknown = verdict(&used, old(), to("type File = disk.Missing"));
+    assert_eq!(unknown, "signature_changed");
+}
+
+#[test]
+fn a_changed_type_reaches_only_names_that_mention_it() {
+    let lib = |v: &str| {
+        Code::default()
+            .define(&go(v, "log/Pair#"), STRUCT, PAIR)
+            .define(
+                &go(v, "log/Box#"),
+                STRUCT,
+                "type Box struct {\n    P Pair\n}",
+            )
+            .define(&go(v, "log/Box#P."), 15, "struct field P Pair")
+            .define(&go(v, "log/Boxed()."), FUNC, "func Boxed() Box")
+            .define(&go(v, "log/Paired()."), FUNC, "func Paired() Pair")
+            .define(&go(v, "log/Count()."), FUNC, "func Count(a int) int")
+    };
+    let told = |name: &str| {
+        let lost = go("v1", "log/Pair#Sum().");
+        let old = lib("v1").define(&lost, METHOD, "func (Pair).Sum() int");
+        verdict(&go("v1", name), old, lib("v2"))
+    };
+    assert_eq!(told("log/Paired()."), "uses_changed_type");
+    assert_eq!(told("log/Box#P."), "uses_changed_type");
+    assert_eq!(told("log/Boxed()."), "fine");
+    assert_eq!(told("log/Count()."), "fine");
+
+    let lib = |v: &str, options: &str| {
+        Code::default()
+            .define(&ts(v, "Options#"), INTERFACE, options)
+            .define(
+                &ts(v, "quote()."),
+                FUNC,
+                "function quote(o: Options): number",
+            )
+            .define(
+                &ts(v, "total()."),
+                FUNC,
+                "function total(quote: number, a: my_Options, b: $Options)",
+            )
+    };
+    let told = |name: &str| {
+        let old = lib("1.0.0", "interface Options");
+        verdict(
+            &ts("1.0.0", name),
+            old,
+            lib("2.0.0", "interface Options<T>"),
+        )
+    };
+    assert_eq!(told("quote()."), "uses_changed_type");
+    assert_eq!(told("total()."), "fine");
+}
+
+/// Whether a skipped file of a project makes its answer uncertain when `gone` is gone.
+fn skipped_file_matters(gone: &str, kept: &str, file: SkippedFileRecord) -> bool {
+    let lib = Code::default()
+        .define(gone, FUNC, "old")
+        .define(kept, FUNC, "kept");
+    let new = kept.replace(" v1 ", " v2 ").replace(" 1.0.0 ", " 2.0.0 ");
+    let mut app = Code::default().uses("demo/app", &[kept]);
+    app.batch.skipped_files.push(file);
+    let answer = Case::new(lib, Code::default().define(&new, FUNC, "kept"))
+        .project("demo/app", app)
+        .run();
+    let matters = codes(&answer) == ["SKIPPED_FILE_MATCH"];
+    let list = if matters {
+        "not_checked"
+    } else {
+        "no_break_found"
+    };
+    assert_eq!(repos(&answer, list), ["demo/app"], "{answer}");
+    matters
+}
+
+#[test]
+fn a_skipped_file_matters_only_if_it_may_use_a_changed_name() {
+    let file = |import: &str, name: &str, flag: &str| {
+        let some = |text: &str| Vec::from_iter((!text.is_empty()).then(|| text.to_string()));
+        SkippedFileRecord {
+            path: "skipped".into(),
+            imports: some(import),
+            identifiers: some(name),
+            flags: some(flag),
+            ..SkippedFileRecord::default()
+        }
+    };
+    let quote = |import: &str, name: &str, flag: &str| {
+        let (gone, kept) = (ts("1.0.0", "quote()."), ts("1.0.0", "keep()."));
+        skipped_file_matters(&gone, &kept, file(import, name, flag))
+    };
+    assert!(quote("@demo/lib", "quote", ""));
+    assert!(quote("@demo/lib/deep", "quote", ""));
+    assert!(!quote("@demo/library", "quote", ""));
+    assert!(!quote("@demo/lib", "other", ""));
+    assert!(!quote("", "quote", ""));
+    assert!(quote("", "quote", "dynamic_import"));
+    assert!(quote("", "quote", "parse_error"));
+    assert!(!quote("", "other", "parse_error"));
+    // Nothing is known about this one.
+    assert!(quote("", "", "oversized_or_binary"));
+
+    let kept = go("v1", "io/Keep().");
+    let member = |name: &str| {
+        skipped_file_matters(&go("v1", "log/File#Close()."), &kept, file("", name, ""))
+    };
+    assert!(member("Close"));
+    assert!(!member("Open"));
+    let package =
+        |import: &str| skipped_file_matters(&go("v1", "log/"), &kept, file(import, "", ""));
+    assert!(package("example.org/lib/log"));
+    assert!(!package("example.org/lib/io"));
+}
+
+#[test]
+fn a_removal_is_certain_unless_a_skipped_library_file_may_hold_the_name() {
+    let certain = |gone: &str, path: &str, name: &str, flag: &str| {
+        let gone = go("v1", gone);
+        let old = Code::default().define(&gone, FUNC, "old");
+        let mut new = Code::default().define(&go("v2", "io/Keep()."), FUNC, "kept");
+        new.batch.skipped_files.push(SkippedFileRecord {
+            path: path.into(),
+            identifiers: vec![name.into()],
+            flags: vec![flag.into()],
+            ..SkippedFileRecord::default()
+        });
+        let answer = Case::new(old, new)
+            .project("demo/app", Code::default().uses("demo/app", &[&gone]))
+            .run();
+        repos(&answer, "breaks") == ["demo/app"]
+    };
+    assert!(certain("log/New().", "log/a_windows.go", "Other", ""));
+    assert!(!certain("log/New().", "log/a_windows.go", "New", ""));
+    assert!(!certain(
+        "log/New().",
+        "log/a_windows.go",
+        "",
+        "oversized_or_binary"
+    ));
+    assert!(certain("log/", "io/a_windows.go", "Other", ""));
+    assert!(!certain("log/", "log/a_windows.go", "Other", ""));
+}
+
+#[test]
+fn names_are_shown_as_people_write_them() {
+    let used = "scip:scip-typescript npm @demo/lib 1.0.0 app/`(shop)`/`page.v2.ts`/Cart#total().";
+    let old = Code::default().define(used, METHOD, "(method) total(): number");
+    let new = Code::default().define(&ts("2.0.0", "other()."), FUNC, "x");
+    let answer = Case::new(old, new)
+        .project("demo/app", Code::default().uses("demo/app", &[used]))
+        .run();
+    assert_eq!(
+        changes(&answer, "may_break"),
+        [pair("app/(shop)/page.v2.ts#Cart.total", "member_removed")]
+    );
+}
+
+#[test]
+fn the_library_is_not_one_of_its_own_users() {
+    let name = go("v1", "log/New().");
+    let lib = |v: &str| Code::default().define(&go(v, "log/New()."), FUNC, "func New()");
+    let mut tool = row("demo/lib", NEW, "tool", json!({}));
+    tool["target"] = json!("tool");
+    let mut case = Case::new(lib("v1"), lib("v2"));
+    case.targets.push(tool);
+    let mut code = Code::default();
+    code.batch.edges.push(Edge::new(
+        "file:demo/lib//lib.go",
+        "references",
+        name.as_str(),
+        proof("lib.go", 1, 0),
+    ));
+    case.batches.insert("tool".into(), code.batch);
+    let answer = case.run();
+    for list in [
+        "breaks",
+        "may_break",
+        "not_checked",
+        "no_break_found",
+        "up_to_date",
+    ] {
+        assert_eq!(repos(&answer, list), Vec::<String>::new(), "{answer}");
+    }
+}

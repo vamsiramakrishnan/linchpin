@@ -28,6 +28,8 @@ const INTERFACE_METHOD: i32 = 67;
 const PLACES: usize = 5;
 /// An alias can point to an alias. A longer chain is not followed.
 const ALIAS_HOPS: usize = 8;
+/// Marks a file that was too large to read or was not text, so nothing is known about it.
+const UNREAD: &str = "oversized_or_binary";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Change {
@@ -66,7 +68,7 @@ struct Version<'a> {
     store: &'a dyn Store,
     batches: Vec<String>,
     /// Where each name is defined: its file and line.
-    defined: BTreeMap<String, Vec<(String, i64)>>,
+    defined: BTreeMap<String, Vec<(String, Option<i64>)>>,
     metas: BTreeMap<String, SymbolMeta>,
     members: BTreeMap<String, BTreeSet<String>>,
     packages: BTreeSet<PackageKey>,
@@ -124,7 +126,7 @@ impl<'a> Version<'a> {
         self.defined.contains_key(name)
     }
 
-    /// The type that `name` stands for, following aliases. None if one leads out of the library.
+    /// The type that `name` stands for, following aliases. None if one can't be followed.
     fn resolve_type(&self, name: &str) -> Result<Option<String>> {
         let mut name = name.to_string();
         for _ in 0..ALIAS_HOPS {
@@ -143,9 +145,8 @@ impl<'a> Version<'a> {
                     .lookup(&self.batches, file, false, kinds, usize::MAX)?
                 {
                     let key = symbol_join_key(&edge.dst);
-                    let (ident, member, package) = scip_symbol_ident_and_role(&edge.dst);
-                    let fits = ident == target && !member && !package && key.ends_with('#');
-                    if fits && line_of(&edge) == *line && self.has(&key) {
+                    let (ident, _, _) = scip_symbol_ident_and_role(&key);
+                    if key.ends_with('#') && ident == target && line_of(&edge) == *line {
                         found.insert(key);
                     }
                 }
@@ -174,11 +175,13 @@ impl<'a> Version<'a> {
         Ok(moved.filter(|m| self.has(m)))
     }
 
-    /// Whether a file that was not read may still define `name`.
+    /// Whether a file that is not in the map may still define this Go name or package.
     fn may_hide(&self, name: &str) -> bool {
         let (ident, _, package) = scip_symbol_ident_and_role(name);
         self.skipped.iter().any(|file| {
-            unreadable(file) || (!package && mentions(file, &ident)) || (package && is_go(name))
+            let folder = file.path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let in_package = package && go_pkg_of(name).ends_with(folder);
+            in_package || mentions(file, &ident) || has_flag(file, UNREAD)
         })
     }
 }
@@ -426,13 +429,12 @@ fn is_alias(meta: &SymbolMeta) -> bool {
     meta.kind == TYPE_ALIAS && is_go(&meta.join_key)
 }
 
-/// The last name in `type A = pkg.B`, or None if the right side is more than a name.
+/// The last name in `type A = pkg.B`.
 fn alias_target(signature: &str) -> Option<String> {
     let (_, target) = signature.split_once('=')?;
     let name = target.trim();
     let name = name.rsplit_once('.').map_or(name, |(_, last)| last);
-    let plain = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
-    plain.then(|| name.to_string())
+    Some(name.to_string())
 }
 
 /// `Type#` and `member`, for a member of a type.
@@ -466,42 +468,43 @@ fn without_name(shape: &str) -> String {
 }
 
 fn has_word(text: &str, word: &str) -> bool {
-    !word.is_empty()
-        && text
-            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-            .any(|w| w == word)
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$')))
+        .any(|w| w == word)
 }
 
-fn line_of(edge: &Edge) -> i64 {
-    edge.proof["range"][0].as_i64().unwrap_or(-1)
+/// The line of an edge, counted from 0.
+fn line_of(edge: &Edge) -> Option<i64> {
+    edge.proof["range"][0].as_i64()
 }
 
 fn mentions(file: &SkippedFileRecord, ident: &str) -> bool {
-    !ident.is_empty() && file.identifiers.iter().any(|i| i == ident)
+    file.identifiers.iter().any(|i| i == ident)
 }
 
-fn unreadable(file: &SkippedFileRecord) -> bool {
-    let unread = ["oversized_or_binary", "parse_error"];
-    file.flags.iter().any(|f| unread.contains(&f.as_str()))
+fn has_flag(file: &SkippedFileRecord, flag: &str) -> bool {
+    file.flags.iter().any(|f| f == flag)
 }
 
-/// Whether a file of a project that was not read may use one of the names.
+/// Whether a project's file that is not in its map may use one of the names.
 fn may_use<'n>(file: &SkippedFileRecord, mut names: impl Iterator<Item = &'n String>) -> bool {
     names.any(|name| {
         let (ident, member, package) = scip_symbol_ident_and_role(name);
         if is_go(name) && !package && !go_is_exported(&ident) {
             return false;
         }
-        let imported = if is_go(name) {
-            file.imports.contains(&go_pkg_of(name))
-        } else {
+        let imported = || {
             let library = field(name, 2);
             let inside = format!("{library}/");
             let mut imports = file.imports.iter();
-            imports.any(|i| i == library || i.starts_with(&inside))
+            match is_go(name) {
+                true => file.imports.contains(&go_pkg_of(name)),
+                false => imports.any(|i| i == library || i.starts_with(&inside)),
+            }
         };
-        (imported && (package || unreadable(file) || mentions(file, &ident)))
-            || (member && mentions(file, &ident))
+        // The list of imports may be incomplete in these files.
+        let unsure = || has_flag(file, "parse_error") || has_flag(file, "dynamic_import");
+        let named = package || mentions(file, &ident);
+        has_flag(file, UNREAD) || (named && (member || imported() || unsure()))
     })
 }
 
@@ -515,7 +518,7 @@ fn readable(symbol: &str) -> String {
     for c in descriptor.chars() {
         match c {
             '`' => quoted = !quoted,
-            '/' if !quoted => path.push(std::mem::take(&mut part)),
+            '/' => path.push(std::mem::take(&mut part)),
             '#' | '.' if !quoted => {
                 if !part.is_empty() {
                     if !name.is_empty() {
@@ -627,13 +630,13 @@ fn check_project(
 
 fn name_json(difference: &Difference, edges: &[Edge]) -> Value {
     let symbol = edges.first().map_or("", |e| e.dst.as_str());
-    let mut places: BTreeSet<(String, i64)> = BTreeSet::new();
+    let mut places: BTreeSet<(String, Option<i64>)> = BTreeSet::new();
     let mut types: BTreeSet<String> = BTreeSet::new();
     for edge in edges {
         if edge.kind == "implements" {
             types.insert(readable(&edge.src));
         } else if let Some((_, path)) = split_file_id(&edge.src) {
-            places.insert((path, line_of(edge) + 1));
+            places.insert((path, line_of(edge).map(|line| line + 1)));
         }
     }
     let mut out = json!({
