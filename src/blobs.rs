@@ -39,8 +39,9 @@ impl Open {
 }
 
 pub struct FactFiles {
-    /// `None` for an in-memory database, whose files live in `memory`.
-    dir: Option<PathBuf>,
+    /// The database and the folder for its files. `None` for an in-memory database, whose files
+    /// live in `memory`.
+    disk: Option<(PathBuf, PathBuf)>,
     memory: Mutex<HashMap<String, Vec<u8>>>,
     open: Mutex<Open>,
 }
@@ -53,10 +54,10 @@ impl FactFiles {
     /// Files for the database at `path`, or in memory without one.
     pub fn new(database: Option<&Path>) -> Self {
         Self {
-            dir: database.map(|path| {
+            disk: database.map(|path| {
                 let mut dir = path.as_os_str().to_owned();
                 dir.push(".blobs");
-                PathBuf::from(dir).join("sha256")
+                (path.to_path_buf(), PathBuf::from(dir).join("sha256"))
             }),
             memory: Mutex::default(),
             open: Mutex::default(),
@@ -65,7 +66,7 @@ impl FactFiles {
 
     /// Store a file so that it survives a crash. Call this before committing a row that names it.
     pub fn put(&self, facts: &EncodedFacts) -> Result<()> {
-        let Some(dir) = &self.dir else {
+        let Some((database, dir)) = &self.disk else {
             lock(&self.memory)?.insert(facts.sha256.clone(), facts.bytes.clone());
             return Ok(());
         };
@@ -77,6 +78,9 @@ impl FactFiles {
         fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         file.write_all(&facts.bytes)?;
+        // A temporary file is private, but whoever may read the database needs its facts too.
+        file.as_file()
+            .set_permissions(fs::metadata(database)?.permissions())?;
         file.as_file().sync_all()?;
         file.persist(&path).map_err(|e| storage(e.error))?;
         // The rename itself is durable only once the directory is.
@@ -91,8 +95,8 @@ impl FactFiles {
         if let Some(file) = lock(&self.open)?.get(sha256) {
             return Ok(file);
         }
-        let bytes = match &self.dir {
-            Some(dir) => {
+        let bytes = match &self.disk {
+            Some((_, dir)) => {
                 let path = dir.join(format!("{sha256}.lpf"));
                 fs::read(&path).map_err(|e| {
                     storage(format!(
@@ -162,6 +166,7 @@ mod tests {
     fn a_damaged_or_missing_file_is_an_error_until_it_is_stored_again() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db.sqlite");
+        fs::write(&db, "").unwrap();
         let facts = FactFile::default().encode().unwrap();
         let path = dir
             .path()
