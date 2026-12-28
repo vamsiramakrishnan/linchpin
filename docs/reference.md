@@ -30,8 +30,9 @@ New here? Start with the [README](../README.md) and [Use Linchpin on your own co
 | `INCOMPLETE_TEXT` | A text search didn't look everywhere: a repository's text wasn't loaded, a file is over 10 MiB, or the search ran out of time. | Load the repository with `linchpin load`, or name a repository or path to search. |
 | `PIN_MISMATCH` | A repository uses a version that isn't loaded. | Load that version, or correct `pins` in the manifest. |
 | `UNVERIFIED_BINDING` | The manifest doesn't say which version is used. | Add it to `pins`. |
+| `UNMATCHED_PACKAGE_REFERENCE` | Someone uses a name from a compiled file of this npm package, such as `dist/index.d.ts`. It is probably the name you asked about, but the maps don't prove it. | Look at the named file. |
 | `SKIPPED_FILE_MATCH` | A file that wasn't read, such as a Windows-only one, mentions the name. | Look at the named file. |
-| `MISSING_IMPLEMENTATION_LINK` | A type may follow the interface, but the map doesn't say so. | Look at the named types. |
+| `MISSING_IMPLEMENTATION_LINK` | A type may follow the interface, but the map doesn't say so. Checked for the name you ask about, not for every name a deep `query` reaches. | Look at the named types. |
 
 [DESIGN.md](DESIGN.md) lists all of them.
 
@@ -184,7 +185,7 @@ A manifest can also name files about your packages and running services. `exampl
 
 | Key in the manifest | File | What it adds |
 | --- | --- | --- |
-| `supply.npm` | The output of `npm ls --all --json --long`. Without `--long`, packages are left out with no warning | Which npm package depends on which |
+| `supply.npm` | The output of `npm ls --all --json --long`. Without `--long`, npm leaves out the names of packages that come from a folder or from Git, and those become gaps | Which npm package depends on which |
 | `supply.sbom` | SPDX 2.3 or CycloneDX 1.5 files, as JSON | The packages in a build, and what they depend on |
 | `supply.osv` | The JSON output of `osv-scanner` | Security notices, and the packages they are about |
 | `supply.guac` | A GUAC query result | A second source for the links in the SBOM files |
