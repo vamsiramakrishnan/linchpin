@@ -2719,18 +2719,11 @@ impl<'a> Investigation<'a> {
         if symbols.is_empty() {
             return Ok(Vec::new());
         }
-        let names: Vec<String> = symbols.iter().cloned().collect();
-        let scip = self.scip_batches.clone();
-        let defined = self.store.lookup(
-            &scip,
-            &names,
-            false,
-            Some(&["defined_in"]),
-            self.max_scan + 1,
-        )?;
-        if defined.len() > self.max_scan {
-            self.truncated = true;
-        }
+        let names: Vec<String> = symbols.into_iter().collect();
+        let defined = Some(&["defined_in"][..]);
+        let defined = self
+            .store
+            .lookup(&self.scip_batches, &names, false, defined, usize::MAX)?;
         let defined: BTreeSet<String> = defined
             .iter()
             .map(|(_, e)| symbol_join_key(&e.src))
@@ -2750,7 +2743,7 @@ impl<'a> Investigation<'a> {
         type Names<'s> = BTreeMap<String, Vec<(&'s str, Vec<String>)>>;
         let mut by_package: BTreeMap<_, Names<'_>> = BTreeMap::new();
         for sym in symbols {
-            if let Some(package) = symbol_package_key(sym).filter(|p| p.1 == "npm" && p.2 != ".") {
+            if let Some(package) = symbol_package_key(sym).filter(|p| p.1 == "npm") {
                 let (file, path) = ts_name_path(sym);
                 let last = path.last().cloned().unwrap_or_default();
                 let names = by_package.entry(package).or_default();

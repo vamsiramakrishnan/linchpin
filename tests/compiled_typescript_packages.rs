@@ -206,7 +206,7 @@ fn a_function_used_through_compiled_files_is_not_reported_as_unused() {
     assert_eq!(gaps[0]["target"], "file:t/app//a.ts");
     let detail = gaps[0]["detail"].as_str().unwrap();
     assert!(
-        detail.contains("calc") && detail.contains("dist/index.d.ts"),
+        detail.starts_with("uses dist/index.d.ts/calc(). from @t/lib once,"),
         "{detail}"
     );
 }
@@ -309,6 +309,9 @@ fn a_package_in_the_same_repo_counts_too() {
     let res = blast(&store, node, &AuthorizedScope::unrestricted_local());
     assert_eq!(unmatched(&res).len(), 1, "{res}");
     assert_eq!(unmatched(&res)[0]["target"], "file:t/lib//b/use.ts");
+    // It does not depend on itself.
+    let res = blast(&store, "repo:t/lib", &AuthorizedScope::unrestricted_local());
+    assert_eq!(res["edges"], json!([]), "{res}");
 }
 
 #[test]
@@ -396,6 +399,12 @@ fn compiled_names_match_their_source_and_nothing_else() {
         ("src/`index.ts`/K#m().", "dist/`index.d.ts`/m()."),
         ("src/`index.ts`/calc().", "dist/`index.d.ts`/calc_x()."),
         ("src/`index.ts`/calc().", "dist/`index.d.ts`/recalc()."),
+        (
+            "src/`index.ts`/K#`<constructor>`().",
+            "dist/`index.d.ts`/K#",
+        ),
+        // A quoted name can hold any character.
+        ("src/`index.ts`/K#`a.b`.", "dist/`index.d.ts`/K#a#b."),
         // The file is loaded, so nothing was compiled.
         ("src/`index.ts`/K#", "src/`index.ts`/K#`<constructor>`()."),
         ("src/`index.ts`/", "src/`data.json`/"),
@@ -427,4 +436,45 @@ fn compiled_names_match_their_source_and_nothing_else() {
             "{source} and {compiled}: {res}"
         );
     }
+}
+
+#[test]
+fn several_uses_in_one_file_are_one_gap() {
+    let compiled = "scip-typescript npm @t/lib 1.0.0 dist/`index.d.ts`/calc().";
+    let (_dir, store) = setup(&[
+        lib(),
+        app(&[("a.ts", &[(compiled, false), (compiled, false)])]),
+    ]);
+    let res = blast(
+        &store,
+        &format!("scip:{CALC}"),
+        &AuthorizedScope::unrestricted_local(),
+    );
+    let gaps = unmatched(&res);
+    assert_eq!(gaps.len(), 1, "{res}");
+    assert!(
+        gaps[0]["detail"].to_string().contains("more than once"),
+        "{res}"
+    );
+}
+
+#[test]
+fn only_questions_about_users_look_for_compiled_uses() {
+    let (_dir, store) = setup(&[lib(), app(USES_CALC)]);
+    let node = format!("scip:{CALC}");
+    let ask = |op, kinds| {
+        let req = QueryRequest {
+            view: "v",
+            op,
+            node: &node,
+            to: None,
+            depth: 6,
+            limit: 100,
+            kinds,
+        };
+        unmatched(&query(&store, &req, &AuthorizedScope::unrestricted_local()).unwrap()).len()
+    };
+    assert_eq!(ask(Operation::Deps, None), 0);
+    assert_eq!(ask(Operation::Rdeps, Some(&["implements"][..])), 0);
+    assert_eq!(ask(Operation::Rdeps, Some(&["references"][..])), 1);
 }
