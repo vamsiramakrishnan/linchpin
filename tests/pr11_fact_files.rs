@@ -296,6 +296,13 @@ fn mixed_batch() -> (Value, Batch) {
             occ("b.ts", 6, 0, "Vue"),
         ),
         Edge::new("file:o/r//b.ts", "references", &class, odd_version),
+        // The only sign of this version is an edge that the compact form cannot hold.
+        Edge::new(
+            "file:o/r//b.ts",
+            "references",
+            sym("3.0", "`a.ts`/C#"),
+            extra_field.clone(),
+        ),
         Edge::new("file:o/r//b.ts", "references", &class, extra_field),
         Edge::new("file:o/r//b.ts", "references", &class, odd_indexer),
         Edge::new("file:o/r//b.ts", "references", &class, short_range),

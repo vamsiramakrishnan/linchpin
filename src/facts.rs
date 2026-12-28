@@ -901,6 +901,8 @@ impl FactFile {
                 _ => None,
             };
             if kept.is_none() {
+                let ends = [e.src.as_str(), e.dst.as_str()];
+                names.extend(ends.into_iter().filter(|n| n.starts_with("scip:")));
                 other.insert((
                     e.src.clone(),
                     e.kind.clone(),
@@ -967,13 +969,10 @@ impl FactFile {
         metas.sort_unstable_by_key(|(id, _, _)| *id);
         let metas = Metas::new(&metas)?;
         let mut packages = PackageVersionsMap::new();
-        for id in occurrences
-            .iter()
-            .filter(|o| !o.is_definition())
-            .map(|o| o.symbol)
-            .collect::<BTreeSet<_>>()
-        {
-            let sym = symbols.get(id as usize);
+        // Take these from the edges, because `occurrences` lacks the references in `other`.
+        let edges = src.batch.edges.iter();
+        let references = edges.filter(|e| e.kind == "references");
+        for sym in references.map(|e| &e.dst).collect::<BTreeSet<_>>() {
             if let (Some(key), Some(parsed)) = (symbol_package_key(sym), parse_scip_symbol(sym)) {
                 packages
                     .entry(key)
