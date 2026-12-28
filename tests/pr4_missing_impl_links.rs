@@ -1,5 +1,7 @@
 use linchpin::auth::AuthorizedScope;
-use linchpin::model::{Batch, Edge};
+use linchpin::engine::{query, QueryRequest};
+use linchpin::model::{Batch, Edge, Operation};
+use linchpin::primitives::{capsule, CapsuleOptions};
 use linchpin::search::{run_refs, RefsRequest};
 use linchpin::store::{SQLiteStore, Store};
 use serde_json::json;
@@ -246,6 +248,34 @@ fn pr4_missing_impl_link_detected_for_direct_and_promoted_embed_and_respects_vis
         }),
         "expected MISSING_IMPLEMENTATION_LINK naming discovery.Config: {res}"
     );
+
+    // `query` and `capsule` list the same users, so they must admit the same missing link.
+    let node = format!("scip:{outer_m2}");
+    let req = QueryRequest {
+        view: "v1",
+        op: Operation::Blast,
+        node: &node,
+        to: None,
+        depth: 6,
+        limit: 100,
+        kinds: None,
+    };
+    let opts = CapsuleOptions {
+        view: "v1",
+        focus: &node,
+        radius_hops: 2,
+        max_tokens: 8000,
+        include: None,
+        workspace_root: None,
+        presubmit_policy: None,
+    };
+    for wider in [
+        query(&store, &req, &scope).unwrap(),
+        capsule(&store, &opts, &scope).unwrap(),
+    ] {
+        let gaps = wider["gaps"].to_string();
+        assert!(gaps.contains("MISSING_IMPLEMENTATION_LINK"), "{wider}");
+    }
 
     // 2. Unexported method in another package must NOT trigger a false gap.
     let unexp = run_refs(
