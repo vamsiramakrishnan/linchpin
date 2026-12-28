@@ -203,6 +203,65 @@ fn a_root_outside_the_repo_is_refused() {
     }
 }
 
+/// A map can hold only part of a file, such as when a library it imports could not be fetched.
+#[test]
+fn a_partly_mapped_file_counts_as_unread() {
+    let dir = TempDir::new().unwrap();
+    let mut sub = module(dir.path(), "sub", Some("libs/sub"), "ex.org/sub", SUB);
+    let scip = enc_index(
+        "scip-go",
+        "1",
+        &[
+            enc_doc("p/a.go", "go", &[enc_occ(&[2, 5, 9], SUB, 1)]),
+            enc_doc("p/b.go", "go", &[]),
+        ],
+    );
+    fs::write(dir.path().join("sub.scip"), &scip).unwrap();
+    sub["sha256"] = json!(sha256_hex(&scip));
+    let broken = "package p\n\nfunc b() { Calc(missing.X) }\n";
+    write_file(&dir.path().join("src"), "libs/sub/p/b.go", broken);
+    let (store, _) = publish(dir.path(), std::slice::from_ref(&sub));
+    let answer = refs(&store, "libs/sub/p/a.go");
+    assert_eq!(answer["coverage"], "indexed_scope", "{answer}");
+
+    sub["partial_files"] = json!(["libs/sub/p/b.go"]);
+    let (store, _) = publish(dir.path(), std::slice::from_ref(&sub));
+    let answer = refs(&store, "libs/sub/p/a.go");
+    assert_eq!(answer["coverage"], "partial", "{answer}");
+    let gap = &answer["gaps"][0];
+    assert_eq!(gap["code"], "SKIPPED_FILE_MATCH");
+    assert_eq!(gap["target"], "file:t/repo//libs/sub/p/b.go");
+    // The definition in the other file is still there.
+    assert_eq!(answer["symbols"][0]["definition"]["line"], 3);
+}
+
+#[test]
+fn a_wrong_list_of_partly_mapped_files_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let lists = [
+        json!(["libs/sub/p/none.go"]),
+        json!("a.go"),
+        json!([1]),
+        json!(["../a.go"]),
+    ];
+    for list in lists {
+        let mut sub = module(dir.path(), "sub", Some("libs/sub"), "ex.org/sub", SUB);
+        sub["partial_files"] = list;
+        let doc = json!({"view": "v", "targets": [sub]});
+        fs::write(dir.path().join("m.json"), doc.to_string()).unwrap();
+        let store = SQLiteStore::open_memory().unwrap();
+        assert!(ingest(&store, &dir.path().join("m.json"), None).is_err());
+    }
+    // Without the sources, nothing can be said about what such a file holds.
+    let mut sub = module(dir.path(), "sub", Some("libs/sub"), "ex.org/sub", SUB);
+    sub["partial_files"] = json!(["libs/sub/p/a.go"]);
+    sub.as_object_mut().unwrap().remove("sources");
+    let doc = json!({"view": "v", "targets": [sub]});
+    fs::write(dir.path().join("m.json"), doc.to_string()).unwrap();
+    let store = SQLiteStore::open_memory().unwrap();
+    assert!(ingest(&store, &dir.path().join("m.json"), None).is_err());
+}
+
 const OLD: &str = "2222222222222222222222222222222222222222";
 
 /// `tool` is a module next to `lib`, but it uses a release of `lib` made at `pin`.
@@ -319,4 +378,24 @@ fn an_unread_go_file_may_name_something_in_typescript() {
     let answer = run_refs(&store, &request, &AuthorizedScope::unrestricted_local()).unwrap();
     assert_eq!(answer["symbols"][0]["definition"]["file"], "web/src/box.ts");
     assert_eq!(answer["gaps"][0]["code"], "SKIPPED_FILE_MATCH", "{answer}");
+}
+
+/// Go compiles a folder named `build` like any other. It passes over `vendor`, `testdata`, and
+/// names that start with `.` or `_`.
+#[test]
+fn unread_go_files_are_found_where_go_would_look() {
+    let dir = TempDir::new().unwrap();
+    let sub = module(dir.path(), "sub", None, "ex.org/sub", SUB);
+    let text =
+        "//go:build windows\n\npackage x\n\nimport \"ex.org/sub/p\"\n\nfunc w() { p.Calc() }\n";
+    let folders = ["build", "dist", "target", "vendor", "testdata", "_x", ".x"];
+    for folder in folders {
+        write_file(&dir.path().join("src"), &format!("{folder}/w.go"), text);
+    }
+    let (store, _) = publish(dir.path(), &[sub]);
+    let answer = refs(&store, "p/a.go");
+    let gaps = answer["gaps"].as_array().unwrap().iter();
+    let files: Vec<&str> = gaps.map(|g| g["target"].as_str().unwrap()).collect();
+    let expected = ["build", "dist", "target"].map(|f| format!("file:t/repo//{f}/w.go"));
+    assert_eq!(files, expected);
 }

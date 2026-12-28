@@ -5,6 +5,8 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 ## [Unreleased]
 
+- Added `partial_files` to manifest targets: files that the map covers only in part, because a dependency was missing or the code didn't compile. Answers mention them when they matter.
+- Fixed unread Go files in folders named `build`, `dist` or `target`. They were passed over, so an answer could be called complete without them.
 - Added `root` to manifest targets: the folder in the repository that the map was made in. Maps name their files from that folder, so a repository with several Go modules or TypeScript projects can now be loaded with the right file names. A target can also pin its own repository, for a module that uses an older release of the one next to it.
 - Fixed "nobody uses this" answers for TypeScript libraries that ship compiled files, as most npm packages do. Their users' maps name `dist/index.d.ts` where the library's own map names `src/index.ts`, and Linchpin called the empty answer complete. `query`, `refs`, `capsule` and `diff` now add an `UNMATCHED_PACKAGE_REFERENCE` gap that names each such use.
 - Fixed `query`, `capsule` and `diff` answers that were called complete although a file that wasn't read, such as a Windows-only one, uses the name. Only `refs` mentioned such files. `query` and `capsule` now also report the missing interface links and unlinked object fields that `refs` reports, for the name you ask about but not for the names a deep `query` reaches later.

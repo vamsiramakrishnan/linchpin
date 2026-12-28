@@ -100,6 +100,28 @@ fn unindexed_target(
     Ok((row, batch))
 }
 
+/// The files that a target's map covers only in part. They are read like files it leaves out, so
+/// they need `sources`.
+fn partial_files(raw: &Value) -> Result<BTreeSet<String>> {
+    let Some(list) = raw.get("partial_files") else {
+        return Ok(BTreeSet::new());
+    };
+    let usage = |why: &str| LinchpinError::Usage(why.to_string());
+    if !raw.get("sources").is_some_and(Value::is_string) {
+        return Err(usage("`partial_files` needs `sources`"));
+    }
+    let list = list.as_array();
+    let list = list.ok_or_else(|| usage("`partial_files` must be a list of files"))?;
+    list.iter()
+        .map(|file| {
+            let file = file.as_str();
+            let file = file.ok_or_else(|| usage("`partial_files` must be a list of files"))?;
+            relative(file)?;
+            Ok(file.to_string())
+        })
+        .collect()
+}
+
 /// Build one target. [`crate::repos::identify`] has already replaced repo names with keys.
 pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(Value, Batch)> {
     let repo = raw
@@ -130,6 +152,7 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
             return Err(LinchpinError::Usage(message.to_string()));
         }
     };
+    let partial = partial_files(raw)?;
     if let Some(pins) = raw.get("pins").and_then(Value::as_object) {
         for (name, rev) in pins {
             repo_id(name)?;
@@ -457,7 +480,20 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
                 row["go_module"] = json!(go_mod);
             }
         }
-        let skipped = collect_skipped_files(&src_dir, module_root, indexer, &doc_set)?;
+        let whole: BTreeSet<String> = doc_set.difference(&partial).cloned().collect();
+        let mut skipped = collect_skipped_files(&src_dir, module_root, indexer, &whole)?;
+        for file in &mut skipped {
+            if doc_set.contains(&file.path) {
+                file.reason = "partial_map".to_string();
+            }
+        }
+        if let Some(file) = partial
+            .iter()
+            .find(|f| !skipped.iter().any(|s| s.path == **f))
+        {
+            let message = format!("`partial_files` names {file}, which is not a source file here");
+            return Err(LinchpinError::Usage(message));
+        }
         if !skipped.is_empty() {
             let summary: Vec<Value> = skipped
                 .iter()
@@ -489,6 +525,15 @@ const SKIP_DIRS: &[&str] = &[
     "build",
     "target",
 ];
+
+/// Whether an indexer passes over folders with this name.
+pub(crate) fn skips_folder(indexer: &str, name: &str) -> bool {
+    if indexer == "scip-go" {
+        return name.starts_with(['.', '_'])
+            || ["vendor", "testdata", "node_modules"].contains(&name);
+    }
+    SKIP_DIRS.contains(&name)
+}
 
 fn read_go_module_path(src_dir: &Path) -> Option<String> {
     let gomod = safe_join(src_dir, "go.mod").ok()?;
@@ -577,7 +622,7 @@ fn collect_skipped_files(
                 format!("{rel_dir}/{name}")
             };
             if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name) {
+                if !skips_folder(indexer, name) {
                     stack.push(rel);
                 }
                 continue;

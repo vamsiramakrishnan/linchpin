@@ -172,6 +172,10 @@ A map names its files from the folder it was made in, and `root` puts the rest o
 
 Linchpin assumes that the modules of one repository use each other as they are now. If one uses an older release of another, pin the repository in its own target: `"pins": {"github.com/acme/tools": "<commit of that release>"}`.
 
+## Files that a map covers only in part
+
+If a dependency can't be fetched or a file doesn't compile, `scip-go` leaves out the names it can't work out, and doesn't say so. List those files in the target as `"partial_files": ["cmd/main.go"]`. Linchpin then treats them like files that no map covers: if one mentions the name you asked about, the answer says so and isn't called complete. The target needs `sources`.
+
 ## Packages, security notices and services
 
 A manifest can also name files about your packages and running services. `examples/demo.json` uses all of these except `bazel`. Paths are relative to the manifest.
