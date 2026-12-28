@@ -398,16 +398,16 @@ fn two_older_versions_of_one_repository_can_be_in_use() {
 fn a_program_that_prints_too_much_or_never_ends_is_stopped() {
     let world = World::new();
     world.commit("a/lib", &[lib(&["Calc"])]);
-    let args = ["./a/lib", "--timeout", "2"];
     let go = world.path("bin/go");
-    let with = |command: &str| {
+    let with = |command: &str, seconds: &str| {
         let text = GO.replace("  list)", &format!("  list) {command};"));
         fs::write(&go, text).unwrap();
-        world.load(&args)["unindexed"][0]["reason"].to_string()
+        let report = world.load(&["./a/lib", "--timeout", seconds]);
+        report["unindexed"][0]["reason"].to_string()
     };
-    let said = with("head -c 3000000 /dev/zero | tr '\\0' '\\n'");
+    let said = with("yes 'a line of ordinary length' | head -c 3000000", "60");
     assert!(said.contains("printed too much"), "{said}");
-    let said = with("sleep 30");
+    let said = with("sleep 60", "2");
     assert!(said.contains("stopped after 2 seconds"), "{said}");
 }
 
