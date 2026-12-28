@@ -83,9 +83,22 @@ impl RepoName {
         }
     }
 
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The name with its host, even for a local repo. Pins need this form.
+    pub(crate) fn with_host(&self) -> String {
+        format!("{}/{}", self.host, self.path)
+    }
+
     /// Every way to write this name so that it leads back here.
     fn spellings(&self) -> [String; 2] {
-        [self.to_string(), format!("{}/{}", self.host, self.path)]
+        [self.to_string(), self.with_host()]
     }
 
     /// Every way text may mention this repo. People leave the host out, but one bare word such
@@ -413,6 +426,12 @@ pub(crate) fn identify(doc: &Value, known: RepoDirectory) -> Result<IdentifiedMa
             .get("repo")
             .and_then(Value::as_str)
             .ok_or_else(|| usage("target missing repo"))?;
+        // One manifest can hold repos of several hosts.
+        let host = match target.get("host") {
+            None => host,
+            Some(Value::String(h)) if hosted => h,
+            Some(_) => return Err(usage("`host` must be a string in a version 2 manifest")),
+        };
         let name = RepoName::new(host, path)?;
         let id = match target.get("host_repo_id") {
             None => None,
@@ -440,6 +459,7 @@ pub(crate) fn identify(doc: &Value, known: RepoDirectory) -> Result<IdentifiedMa
         target["repo"] = json!(key);
         if let Some(fields) = target.as_object_mut() {
             fields.remove("host_repo_id");
+            fields.remove("host");
         }
     }
     for target in &mut targets {

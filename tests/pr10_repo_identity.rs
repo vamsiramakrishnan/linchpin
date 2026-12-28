@@ -1008,3 +1008,32 @@ fn a_manifest_answers_the_same_with_and_without_a_database() {
         );
     }
 }
+
+#[test]
+fn one_manifest_can_hold_repos_of_several_hosts() {
+    let world = Fixture::new();
+    let commit = "1111111111111111111111111111111111111111";
+    let pins = json!({"github.com/acme/api": commit});
+    let api = example("demo.json", 0, "acme/api", None, json!({}));
+    let mut web = example("demo.json", 1, "team/web", None, pins);
+    web["host"] = json!("gitlab.com");
+    world.ingest("both", "github.com", vec![api.clone(), web.clone()], None);
+    let view = scoped_view(&world.store, "both", &AuthorizedScope::unrestricted_local()).unwrap();
+    let rows = view["targets"].as_array().unwrap().iter();
+    let mut names: Vec<&str> = rows.clone().map(|r| r["repo"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["github.com/acme/api", "gitlab.com/team/web"]);
+    assert!(rows.clone().all(|r| r.get("host").is_none()));
+
+    web["host"] = json!(1);
+    let bad = world.write("bad", "github.com", vec![api, web]);
+    assert!(ingest(&world.store, &bad, None).is_err());
+
+    // Version 1 has local repos only.
+    let commit = "1".repeat(40);
+    let target = json!({"repo": "a/b", "host": "github.com", "commit": commit, "target": "t"});
+    let old = json!({"version": 1, "view": "old", "targets": [target]});
+    std::fs::write(&bad, old.to_string()).unwrap();
+    let error = ingest(&world.store, &bad, None).unwrap_err().to_string();
+    assert!(error.contains("version 2"), "{error}");
+}

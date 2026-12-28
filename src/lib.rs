@@ -10,6 +10,7 @@ pub mod checks;
 pub mod engine;
 pub mod facts;
 pub mod ingestion;
+pub mod load;
 pub mod mcp;
 pub mod model;
 pub mod oracle;

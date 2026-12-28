@@ -53,12 +53,21 @@ The demo also has packages, a made-up security notice and two running services. 
 
 `path` in the answer goes from the shop service to the `shop` package, to the `pricing` package, to the notice.
 
-Next: [use it on your own code](docs/getting-started.md).
+## Use it on your own code
+
+For Go, one command fetches your repositories, makes the maps and loads them, with the older versions they use of each other:
+
+```bash
+linchpin load github.com/acme/pricing github.com/acme/shop
+```
+
+You need Go and `scip-go` for this. The [guide](docs/getting-started.md) shows this, and what to do for TypeScript.
 
 ## What you can do with it
 
 | You want to | Command |
 | --- | --- |
+| Load your Go repositories | `load` |
 | Find a function by name | `search` |
 | See who uses a function, type or field | `refs` |
 | Follow packages, security notices and services | `query` |
@@ -109,7 +118,8 @@ Each question started a new Linchpin process on a 4-core cloud machine. Most of 
 
 - It shows what a change affects, but it can't yet tell you which of those projects will stop working. [We tried it](docs/agent-trial.md#a-harder-question-what-breaks).
 - It doesn't read issues, build results or chat.
-- It doesn't watch your repositories. You prepare the data and load it yourself.
+- It doesn't watch your repositories. Run `load` again to pick up new commits.
+- `load` handles Go only. For TypeScript, you make the maps yourself.
 - It has been tested on large projects only in Go and TypeScript. The package, security and service answers have only been tried on small examples.
 - It keeps its data in one SQLite database on one machine.
 - It has no web page to search from, and no ready-made program to download.

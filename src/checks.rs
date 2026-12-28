@@ -159,9 +159,10 @@ pub fn load_plan(path: &Path, names: &[String]) -> Result<(String, BTreeMap<Stri
     load_plan_bytes(&fs::read(path)?, names)
 }
 
-fn sanitized_env() -> BTreeMap<String, String> {
+fn sanitized_env(more: &[&str]) -> BTreeMap<String, String> {
     ENV_ALLOWLIST
         .iter()
+        .chain(more)
         .filter_map(|k| env::var(k).ok().map(|v| ((*k).to_string(), v)))
         .collect()
 }
@@ -494,6 +495,18 @@ pub fn run_isolated_command(
     cwd: Option<&Path>,
     timeout_secs: u64,
 ) -> Result<CommandOutcome> {
+    run_isolated_command_with(argv, cwd, timeout_secs, &[], &[])
+}
+
+/// [`run_isolated_command`] for a program that needs more of the environment: `pass` names
+/// variables to hand on, and `set` gives new ones.
+pub(crate) fn run_isolated_command_with(
+    argv: &[String],
+    cwd: Option<&Path>,
+    timeout_secs: u64,
+    pass: &[&str],
+    set: &[(&str, &str)],
+) -> Result<CommandOutcome> {
     if argv.is_empty() {
         return Err(LinchpinError::Usage("empty command argv".to_string()));
     }
@@ -504,7 +517,8 @@ pub fn run_isolated_command(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear()
-            .envs(sanitized_env());
+            .envs(sanitized_env(pass))
+            .envs(set.iter().copied());
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
