@@ -1,9 +1,11 @@
 use linchpin::auth::AuthorizedScope;
+use linchpin::engine::{query, QueryRequest};
 use linchpin::ingestion::ingest;
-use linchpin::model::sha256_hex;
+use linchpin::model::{sha256_hex, Operation};
+use linchpin::primitives::{capsule, CapsuleOptions};
 use linchpin::search::{run_refs, RefsRequest};
 use linchpin::store::{SQLiteStore, Store};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -418,6 +420,34 @@ fn pr5_ts_skipped_files_catch_default_import_and_respect_b5() {
     );
 }
 
+/// `query blast` and `capsule` about `symbol`. Both list its users, so both must admit what they
+/// can't see, as `refs` does.
+fn other_answers(store: &SQLiteStore, view: &str, symbol: &str) -> [Value; 2] {
+    let all = AuthorizedScope::unrestricted_local();
+    let req = QueryRequest {
+        view,
+        op: Operation::Blast,
+        node: symbol,
+        to: None,
+        depth: 6,
+        limit: 100,
+        kinds: None,
+    };
+    let opts = CapsuleOptions {
+        view,
+        focus: symbol,
+        radius_hops: 2,
+        max_tokens: 8000,
+        include: None,
+        workspace_root: None,
+        presubmit_policy: None,
+    };
+    [
+        query(store, &req, &all).unwrap(),
+        capsule(store, &opts, &all).unwrap(),
+    ]
+}
+
 /// Coverage of the uses of `name`, a SCIP descriptor in the package `defined`, and whether a gap
 /// names `<other>.<ext>`: a file in the same repository that is not in the index.
 fn coverage_next_to(indexer: &str, name: &str, other: &str, bytes: &[u8]) -> (String, bool) {
@@ -464,6 +494,10 @@ fn coverage_next_to(indexer: &str, name: &str, other: &str, bytes: &[u8]) -> (St
     };
     let answer = run_refs(&store, &request, &AuthorizedScope::unrestricted_local()).unwrap();
     let named = answer["gaps"].to_string().contains(&other);
+    for wider in other_answers(&store, "v1", &format!("scip:{symbol}")) {
+        assert_eq!(wider["coverage"], answer["coverage"], "{name}: {wider}");
+        assert_eq!(wider["gaps"].to_string().contains(&other), named, "{wider}");
+    }
     (answer["coverage"].as_str().unwrap().to_string(), named)
 }
 
