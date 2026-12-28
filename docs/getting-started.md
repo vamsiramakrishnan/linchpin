@@ -107,4 +107,8 @@ Linchpin only knows the repositories in your manifest. It can't warn you about o
 
 Add Linchpin to your agent's MCP settings as shown in the [README](../README.md#use-it-with-a-coding-agent). Tell the agent the names it needs, for example in `CLAUDE.md`:
 
-> The linchpin tools know who uses our code. Use view `main`. Our repositories are `acme/pricing` and `acme/shop`. `refs` takes a file, line and column.
+> The linchpin tools know where our code is, who uses it and what depends on it. Use view `main`. Our repositories are `acme/pricing` and `acme/shop`. `refs` takes a file, line and column.
+
+## 6. Add packages, security notices and services
+
+This part is optional. The [reference](reference.md#packages-security-notices-and-services) says which files Linchpin reads and what you can ask about them.

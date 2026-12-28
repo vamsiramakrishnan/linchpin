@@ -32,7 +32,7 @@ use std::sync::Arc;
 #[command(
     name = "linchpin",
     version,
-    about = "Cross-Repository Symbol, Build-Pin & Delivery Verification (0.6.0 Rust)"
+    about = "Code context for coding agents: find code, its users, packages and services across repositories"
 )]
 struct Cli {
     #[command(subcommand)]

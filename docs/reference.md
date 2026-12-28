@@ -159,6 +159,42 @@ Repos are named `host/path`, for example `github.com/acme/api` or `gitlab.com/gr
 
 `host_repo_id` is the host's own ID for the repo, as a string. With it, a renamed repo keeps its history. Node IDs look like `repo:github.com/acme/web` and `file:github.com/acme/web//src/index.ts`.
 
+## Packages, security notices and services
+
+A manifest can also name files about your packages and running services. `examples/demo.json` uses all of these except `bazel`. Paths are relative to the manifest.
+
+| Key in the manifest | File | What it adds |
+| --- | --- | --- |
+| `supply.npm` | The output of `npm ls --all --json --long`. Without `--long`, packages are left out with no warning | Which npm package depends on which |
+| `supply.sbom` | SPDX 2.3 or CycloneDX 1.5 files, as JSON | The packages in a build, and what they depend on |
+| `supply.osv` | The JSON output of `osv-scanner` | Security notices, and the packages they are about |
+| `supply.guac` | A GUAC query result | A second source for the links in the SBOM files |
+| `supply.bazel`, `supply.workspace` | Bazel query output as XML | Which build target depends on which |
+| `runtime.catalog` | A list of services and their OpenAPI, AsyncAPI or Protobuf files | What each service offers |
+| `runtime.traces` | OpenTelemetry traces, as OTLP JSON | Which services called which while the traces were recorded |
+
+Two fields on a repository's entry in `targets` join these to your code: `purl` names the package it builds, and `service` names the service it runs as.
+
+`query` follows the links. Names start with what they are, such as `pkg:`, `service:` or `advisory:`.
+
+```bash
+# Which packages depend on pricing 1.0.0?
+./target/release/linchpin query --view demo blast 'pkg:npm/%40demo/pricing@1.0.0' \
+  --kind depends_on --require-complete
+
+# Which services called the pricing service?
+./target/release/linchpin query --view demo blast service:demo/store/pricing \
+  --kind observed_rpc --kind observed_event --require-complete
+
+# How does a security notice reach the shop service?
+./target/release/linchpin query --view demo path service:demo/store/shop \
+  --to advisory:OSV-TEST-1 --require-complete
+```
+
+`blast` finds everything that depends on a name, however many steps away. `deps` goes the other way, and `path` finds the links between two names.
+
+These answers have only been tried on small examples.
+
 ## MCP server
 
 `linchpin mcp` gives an agent nine tools that only read: `view`, `query`, `diff`, `search`, `refs`, `linchpin_capsule`, `linchpin_overlay`, `linchpin_wave` and `linchpin_bisect`. Add `"--workspace-root", "/path/to/workspace"` to its arguments, or set `LINCHPIN_WORKSPACE_ROOT`, to let `linchpin_overlay` read your uncommitted edits. The [README](../README.md#use-it-with-a-coding-agent) has the settings.
