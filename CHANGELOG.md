@@ -3,26 +3,24 @@
 All notable changes to `linchpin` are documented in this file.
 CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/receipt schemas are preserved across `0.3.0` → `0.4.0`.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-28
 
+- **Breaking:** removed `--zoekt` and the `zoekt` field of `search`, which needed a Zoekt server that you ran yourself. Use `--mode text`. Databases from earlier versions are refused with a message to load again.
 - Added `linchpin load`. It fetches Go repositories, makes a map of each module, works out which version of each other they use, and loads everything, older versions included. Run it again to pick up new commits.
 - Added text search. `search --mode text` and `--mode regex` find lines in every file of the repositories that `load` fetched, at the commits it loaded. No other server is needed.
-- **Breaking:** removed `--zoekt` and the `zoekt` field of `search`, which needed a Zoekt server that you ran yourself. Use `--mode text`. Databases from earlier versions are refused with a message to load again.
 - Added `linchpin activity`, also as an MCP tool and `POST /v1/activity`. For a repository or file it shows the latest changes, their pull requests, the issues those closed, open issues about a name, and build results. It reads them from github.com when you ask, and says what it couldn't read.
+- Added `partial_files` to manifest targets: files that the map covers only in part, because a dependency was missing or the code didn't compile. Answers mention them when they matter.
+- Added `root` to manifest targets: the folder in the repository that the map was made in. Maps name their files from that folder, so a repository with several Go modules or TypeScript projects can now be loaded with the right file names. A target can also pin its own repository, for a module that uses an older release of the one next to it.
 - Targets of a version 2 manifest can each name their own `host`.
-- Added `partial_files` to manifest targets: files that the map covers only in part, because a dependency was missing or the code didn't compile. Answers mention them when they matter.
+- `query blast repo:…` now also lists repositories that use a package only through its compiled files, or only through names the library has since removed.
+- `diff` now compares a proposed version with the version each consumer really uses, not with the base you name. It reports a break even if the name was already gone before that base, and says which consumers it couldn't check.
 - Fixed unread Go files in folders named `build`, `dist` or `target`. They were passed over, so an answer could be called complete without them.
-- Added `root` to manifest targets: the folder in the repository that the map was made in. Maps name their files from that folder, so a repository with several Go modules or TypeScript projects can now be loaded with the right file names. A target can also pin its own repository, for a module that uses an older release of the one next to it.
 - Fixed old facts being used for a new commit. If a commit changed only a signature or an unread file, and no name moved, Linchpin kept the older version. `diff` could then miss a change, and an answer could be called complete when it wasn't. Load your repositories again under a new view name to get the right facts.
-- Fixed old facts being used for a new commit. If a commit changed only a signature or an unread file, and no name moved, Linchpin kept the older version. `diff` could then miss a change, and an answer could be called complete when it wasn't. Load your repositories again under a new view name to get the right facts.
-- Added `partial_files` to manifest targets: files that the map covers only in part, because a dependency was missing or the code didn't compile. Answers mention them when they matter.
-- Fixed unread Go files in folders named `build`, `dist` or `target`. They were passed over, so an answer could be called complete without them.
-- Added `root` to manifest targets: the folder in the repository that the map was made in. Maps name their files from that folder, so a repository with several Go modules or TypeScript projects can now be loaded with the right file names. A target can also pin its own repository, for a module that uses an older release of the one next to it.
 - Fixed "nobody uses this" answers for TypeScript libraries that ship compiled files, as most npm packages do. Their users' maps name `dist/index.d.ts` where the library's own map names `src/index.ts`, and Linchpin called the empty answer complete. `query`, `refs`, `capsule` and `diff` now add an `UNMATCHED_PACKAGE_REFERENCE` gap that names each such use.
 - Fixed `query`, `capsule` and `diff` answers that were called complete although a file that wasn't read, such as a Windows-only one, uses the name. Only `refs` mentioned such files. `query` and `capsule` now also report the missing interface links and unlinked object fields that `refs` reports, for the name you ask about but not for the names a deep `query` reaches later.
-- `query blast repo:…` now also lists repositories that use a package only through its compiled files, or only through names the library has since removed.
 - Fixed answers that were called complete although a file could not be read, because it is over 2 MB or is not text. Any name that such a file could use now gets a `SKIPPED_FILE_MATCH` gap that names the file. Load your maps again to get this for TypeScript, Python and Rust files that are not text.
 - Fixed `npm ls --all --json` files that loaded without their packages and without a warning. npm leaves out package names unless `--long` is given, so they are now read from the download address. A package whose name or version is still unknown is an `unresolved_package` gap, and so is a project without a version.
+- Queries on large TypeScript repositories are somewhat slower, because more is checked before an answer is called complete: in TypeORM the median went from about 70 to 83 ms.
 
 ## [0.6.0] - 2026-12-28
 
