@@ -1,6 +1,6 @@
 use linchpin::auth::AuthorizedScope;
 use linchpin::engine::{filter_view_for_scope, query, Investigation, QueryRequest};
-use linchpin::model::{Batch, Edge, Gap, Operation};
+use linchpin::model::{Batch, Edge, Gap, Operation, SkippedFileRecord};
 use linchpin::primitives::{capsule, CapsuleOptions};
 use linchpin::search::run_search;
 use linchpin::store::{SQLiteStore, Store};
@@ -923,4 +923,115 @@ fn b2_non_indexed_target_without_explicit_gaps_forces_partial_and_exit_3() {
         "denied unindexed target leaked into bob coverage: {q_bob}"
     );
     assert_eq!(q_bob["gaps"], json!([]));
+}
+
+/// A view of `acme/web` as its owner sees it, while the hidden repo `acme/api` is in the same
+/// view, only in another one, or nowhere.
+fn web_next_to_hidden_api(hidden_in: &str, web_gaps: serde_json::Value) -> serde_json::Value {
+    let (web, api) = (
+        "rk_00000000000000000000000000000001",
+        "rk_00000000000000000000000000000002",
+    );
+    let record = |key: &str, path: &str| json!({"repo_key": key, "host": "local", "path": path});
+    let row = |key: &str, batch: &str, gaps: serde_json::Value| {
+        json!({
+            "repo": key, "target": "acme/api", "batch": batch, "status": "indexed",
+            "commit": "a".repeat(40), "files": {}, "gaps": gaps,
+        })
+    };
+    let store = SQLiteStore::open_memory().unwrap();
+    let views = [
+        ("v", row(web, "b-web", web_gaps), record(web, "acme/web")),
+        (
+            "other",
+            row(api, "b-api", json!([])),
+            record(api, "acme/api"),
+        ),
+    ];
+    for (view, target, repo) in &views {
+        let (mut targets, mut repos) = (vec![target], vec![repo]);
+        if *view == "v" && hidden_in == "v" {
+            targets.push(&views[1].1);
+            repos.push(&views[1].2);
+        }
+        if *view == "v" || hidden_in == *view {
+            let manifest = json!({"targets": targets, "repos": repos});
+            let skipped = SkippedFileRecord {
+                path: "vendor/acme/api/legacy.ts".to_string(),
+                language: "typescript".to_string(),
+                reason: "too large".to_string(),
+                package_name: String::new(),
+                imports: Vec::new(),
+                identifiers: Vec::new(),
+                flags: vec!["oversized_or_binary".to_string()],
+            };
+            let batch = Batch {
+                skipped_files: vec![skipped],
+                ..Default::default()
+            };
+            let batches = targets
+                .iter()
+                .map(|t| (t["batch"].as_str().unwrap().to_string(), batch.clone()))
+                .collect();
+            store.publish(view, &manifest, &batches).unwrap();
+        }
+    }
+    let scope = AuthorizedScope::from_repos(BTreeSet::from(["acme/web".to_string()]));
+    let mut inv = Investigation::open(&store, "v", 50, &scope).unwrap();
+    // The caller's own package happens to be named like the hidden repo.
+    let own = "scip:scip-typescript npm @acme/api 1.0.0 src/`c.ts`/opts.typeLiteral0:retries.";
+    inv.ts_structural_gaps(own).unwrap();
+    inv.skipped_file_gaps(own).unwrap();
+    inv.summary()
+}
+
+#[test]
+fn a_hidden_repo_does_not_silence_a_gap_about_visible_code() {
+    let alone = web_next_to_hidden_api("nowhere", json!([]));
+    assert_eq!(alone["coverage"], "partial");
+    assert_eq!(alone["gaps"][0]["code"], "ANONYMOUS_STRUCTURAL_SYMBOL");
+    assert_eq!(alone["gaps"][1]["code"], "SKIPPED_FILE_MATCH");
+    for hidden_in in ["v", "other"] {
+        assert_eq!(
+            web_next_to_hidden_api(hidden_in, json!([])),
+            alone,
+            "{hidden_in}"
+        );
+    }
+}
+
+#[test]
+fn a_gap_in_a_visible_repo_survives_without_the_hidden_name() {
+    let (web, api) = (
+        "rk_00000000000000000000000000000001",
+        "rk_00000000000000000000000000000002",
+    );
+    let file = format!("file:{web}//clients/acme/api/a.ts");
+    let gap =
+        |target: &str, detail: &str| json!({"code": "STORED", "target": target, "detail": detail});
+    let gaps = json!([
+        gap(&file, "1 bad range"),
+        gap(&format!("{web}:acme/api"), "2 no occurrences"),
+        gap(&file, "3 scip-go gomod acme/api . x/Y()."),
+        // These are about the hidden repo itself.
+        gap("acme/api", "4 by name"),
+        gap(&format!("file:{api}//a.ts"), "5 by file"),
+        gap(&format!("{api}:t"), "6 by target"),
+    ]);
+    for hidden_in in ["v", "other"] {
+        let answer = web_next_to_hidden_api(hidden_in, gaps.clone());
+        let details: Vec<&str> = answer["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["code"] == "STORED")
+            .map(|g| g["detail"].as_str().unwrap())
+            .collect();
+        let kept = [
+            "1 bad range",
+            "mentions something outside your grants",
+            "2 no occurrences",
+        ];
+        assert_eq!(details, kept, "{hidden_in}: {answer}");
+    }
 }
