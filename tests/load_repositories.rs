@@ -802,8 +802,16 @@ fn it_starts_again_after_it_was_stopped_halfway() {
     let repo = fs::read_dir(repos).unwrap().next().unwrap().unwrap().path();
     let part = repo.join(format!("{commit}.part"));
     fs::rename(repo.join(&commit), &part).unwrap();
+    // Neither this file nor half a Git copy may end up in what it loads.
+    write_file(&part, "left_over.go", "package x\n");
+    let copies = world.path("db.sqlite.work/git");
+    let copy = fs::read_dir(&copies).unwrap().next().unwrap().unwrap();
+    let half = copy.path().with_extension("part");
+    fs::rename(copy.path(), &half).unwrap();
     assert_eq!(world.load(&["./a/lib"])["changed"], false);
-    assert!(repo.join(&commit).exists() && !part.exists());
+    assert!(repo.join(&commit).join("a.go").exists() && !part.exists());
+    assert!(!repo.join(&commit).join("left_over.go").exists());
+    assert!(copy.path().exists() && !half.exists());
 }
 
 #[test]
