@@ -49,7 +49,7 @@ Recommended post-push GitHub Ruleset on `main` (currently `rulesets: []`):
 - `src/scip.rs` → `read_scip`, `utf16_to_utf8_offset`
 - `src/supply.rs` → `read_supply`
 - `src/runtime.rs` → `read_runtime`
-- `src/ingestion.rs`, `src/model.rs`, `src/store.rs` → `manifest_ingest`
+- `src/artifact_store.rs`, `src/ingestion.rs`, `src/model.rs`, `src/store.rs` → `manifest_ingest`
 - `src/auth.rs`, `src/api.rs` → `verify_cursor`
 - `src/release.rs` → `receipt_envelopes`
 - `src/mcp.rs`, `src/engine.rs`, `src/search.rs` → `mcp_jsonrpc`

@@ -701,7 +701,7 @@ fn analyze_dirty_file(
     }
     let inserted_lines = base_text
         .as_deref()
-        .map(|bt| crate::oracle::changed_lines(Some(bt), &cur_text));
+        .map(|bt| crate::syntax::changed_lines(Some(bt), &cur_text));
     acc.behavioral.extend(extract_behavioral_guards(
         rel,
         &cur_text,

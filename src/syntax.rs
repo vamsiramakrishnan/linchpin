@@ -3,6 +3,7 @@
 //! guard detection, byte-span mutation generation, and algebraic equivalence proving.
 
 use serde::{Deserialize, Serialize};
+use similar::{ChangeTag, TextDiff};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Language, Node, Parser};
 
@@ -1377,4 +1378,35 @@ pub fn file_and_decl_ast_meta(rel_path: &str, source: &str, def_lines_0: &[i32])
         decls,
         ts_extends,
     }
+}
+
+/// Returns 1-based line numbers changed relative to `base_text` (or all non-blank/comment lines).
+pub fn changed_lines(base_text: Option<&str>, target_text: &str) -> BTreeSet<usize> {
+    let mut lines = BTreeSet::new();
+    match base_text {
+        Some(base) => {
+            let diff = TextDiff::from_lines(base, target_text);
+            for change in diff.iter_all_changes() {
+                if change.tag() == ChangeTag::Insert {
+                    if let Some(idx) = change.new_index() {
+                        lines.insert(idx + 1);
+                    }
+                }
+            }
+        }
+        None => {
+            for (idx, line) in target_text.lines().enumerate() {
+                let t = line.trim();
+                if !t.is_empty()
+                    && !t.starts_with("//")
+                    && !t.starts_with('#')
+                    && !t.starts_with("/*")
+                    && !t.starts_with('*')
+                {
+                    lines.insert(idx + 1);
+                }
+            }
+        }
+    }
+    lines
 }

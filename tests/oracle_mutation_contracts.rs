@@ -9,7 +9,8 @@
 //!   returns `ENOTDIR` (ignored) and `remove_pycache` hits `read_dir` error (ignored).
 
 use linchpin::model::{sha256_hex, LinchpinError};
-use linchpin::oracle::{changed_lines, run_oracle, OracleOptions};
+use linchpin::oracle::{run_oracle, OracleOptions};
+use linchpin::syntax::changed_lines;
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;

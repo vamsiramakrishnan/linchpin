@@ -2,6 +2,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod api;
+pub mod artifact_store;
 pub mod auth;
 pub mod checks;
 pub mod engine;
