@@ -484,7 +484,6 @@ pub fn resolve_refs_paged(
             }
         }
         work.missing_impl_gaps(symbol, &related_seen)?;
-        work.skipped_file_gaps(symbol)?;
         work.ts_structural_gaps(symbol)?;
     }
     let mut reached_repos: BTreeSet<String> = BTreeSet::new();
