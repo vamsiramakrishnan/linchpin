@@ -28,7 +28,7 @@ Static workflow audit: `zizmor .github/workflows` reported `0` findings across `
 
 Triggered daily (`cron: "0 3 * * *"`) and on `workflow_dispatch`:
 
-- `full-mutants`: 4-shard matrix (`1/4`..`4/4`), `cargo mutants --test-tool nextest --shard "${SHARD}" --timeout 60 -C --locked` (`timeout-minutes: 90`).
+- `mutant-shards` + `full-mutants`: `cargo mutants --test-tool nextest --shard "${SHARD}" --timeout 60 -C --locked` over 48 shards, numbered `0/48` to `47/48`. Eight run each night (`timeout-minutes: 110`), rotating by date, so every mutant runs every 6 nights. The full set is about 3,100 mutants at about 67s each, or 57 machine-hours.
 - `long-fuzz`: 9-target matrix (`read_scip`, `utf16_to_utf8_offset`, `read_supply`, `read_runtime`, `manifest_ingest`, `verify_cursor`, `receipt_envelopes`, `mcp_jsonrpc`, `extract_exports`), 600s each (`timeout-minutes: 25`).
 - `system-tests`: `cargo build --locked --release && cargo test --locked --release --test system_tests -- --nocapture` (`timeout-minutes: 20`).
 - `coverage`: `cargo llvm-cov nextest --locked --all-targets --summary-only` (`timeout-minutes: 20`).
