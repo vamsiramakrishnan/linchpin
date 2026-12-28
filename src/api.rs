@@ -5,6 +5,7 @@ use crate::auth::{
     sign_cursor, sign_refs_cursor, verify_cursor, verify_refs_cursor, AuthorizedScope, GrantPolicy,
     MetricsRegistry, Principal, WeightedFairQueue,
 };
+use crate::breaks::breaks;
 use crate::engine::{diff, query, scoped_view, QueryRequest};
 use crate::model::{digest, LinchpinError, Operation};
 use crate::search::{run_refs, run_search, run_zoekt_search, RefsRequest};
@@ -180,7 +181,7 @@ async fn guard_middleware(
         .filter(|s| {
             matches!(
                 *s,
-                "views" | "query" | "diff" | "search" | "refs" | "capsule"
+                "views" | "query" | "diff" | "breaks" | "search" | "refs" | "capsule"
             )
         })
         .unwrap_or("other");
@@ -463,6 +464,33 @@ async fn post_diff(
 }
 
 #[derive(Deserialize)]
+struct BreaksBody {
+    view: String,
+    repo: String,
+    #[serde(default = "def_n::<500>")]
+    limit: usize,
+    #[serde(default)]
+    require_complete: bool,
+}
+
+async fn post_breaks(
+    State(state): State<AppState>,
+    Extension(caller): Extension<CallerContext>,
+    Json(body): Json<BreaksBody>,
+) -> Response {
+    strict_json_resp(
+        breaks(
+            state.store.as_ref(),
+            &body.view,
+            &body.repo,
+            body.limit,
+            &caller.scope,
+        ),
+        body.require_complete,
+    )
+}
+
+#[derive(Deserialize)]
 struct SearchBody {
     view: String,
     text: String,
@@ -640,6 +668,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/v1/views/{*name}", get(get_view))
         .route("/v1/query", post(post_query))
         .route("/v1/diff", post(post_diff))
+        .route("/v1/breaks", post(post_breaks))
         .route("/v1/search", post(post_search))
         .route("/v1/refs", post(post_refs))
         .route("/v1/capsule", post(post_capsule))

@@ -39,6 +39,7 @@ Next: [use it on your own code](docs/getting-started.md).
 | See who uses a function, type or field | `refs` |
 | Find a function by name | `search` |
 | See what a change affects in other repositories | `diff` |
+| See which projects break if they move to a new version | `breaks` |
 | Learn what to merge first when a change spans repositories | `wave` |
 | Find tests that still pass when your changed lines are broken | `oracle` |
 | Run the checks you choose, and sign the result | `verify-pr` |
@@ -82,7 +83,7 @@ Each question started a new Linchpin process on a 4-core cloud machine. Most of 
 
 ## What it doesn't do yet
 
-- It shows what a change affects, but it can't yet tell you which of those projects will stop working. [We tried it](docs/agent-trial.md#a-harder-question-what-breaks).
+- It finds what breaks an upgrade by comparing names and types. It doesn't compile or run the projects, so it can't see code that still compiles but behaves differently.
 - It doesn't watch your repositories. You prepare the data and load it yourself.
 - It has been tested on large projects only in Go and TypeScript.
 - It keeps its data in one SQLite database on one machine.

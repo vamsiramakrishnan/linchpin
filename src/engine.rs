@@ -55,7 +55,7 @@ pub fn open_store_readonly() -> Result<Box<dyn Store>> {
     open_store_mode(true)
 }
 
-fn is_evidence_row(r: &Value) -> bool {
+pub(crate) fn is_evidence_row(r: &Value) -> bool {
     r.get("status").and_then(Value::as_str) == Some("evidence")
         && r.get("repo")
             .and_then(Value::as_str)
@@ -181,7 +181,7 @@ pub fn filter_view_for_scope(mut data: Value, scope: &AuthorizedScope) -> Value 
     data
 }
 
-fn check_bounds(depth: usize, limit: usize) -> Result<()> {
+pub(crate) fn check_bounds(depth: usize, limit: usize) -> Result<()> {
     if !(1..=32).contains(&depth) || !(1..=5000).contains(&limit) {
         return Err(LinchpinError::Usage(
             "depth must be 1..32 and limit must be 1..5000".to_string(),
@@ -364,7 +364,7 @@ pub fn edge_to_json(bid: &str, e: &Edge, row: &Value) -> Value {
     })
 }
 
-enum PinBindingStatus {
+pub(crate) enum PinBindingStatus {
     Immediate,
     VerifiedAtPinnedCommit {
         eff_prov: String,
@@ -402,13 +402,13 @@ pub struct Investigation<'a> {
     non_alias_type_cache: BTreeMap<String, Option<bool>>,
     skipped_files_cache: Option<Vec<(String, crate::model::SkippedFileRecord)>>,
     pub owners: BTreeMap<String, Option<String>>,
-    kept_rows: Vec<Value>,
+    pub(crate) kept_rows: Vec<Value>,
     historical_cache: BTreeMap<(String, String), Vec<Value>>,
     pub upgrade_consumers: BTreeMap<(String, String), String>,
     checked_pin_pairs: BTreeSet<(String, String)>,
 }
 
-fn go_pkg_of(join_key_or_sym: &str) -> String {
+pub(crate) fn go_pkg_of(join_key_or_sym: &str) -> String {
     let raw = join_key_or_sym
         .strip_prefix("scip-join:")
         .or_else(|| join_key_or_sym.strip_prefix("scip:"))
@@ -455,7 +455,7 @@ fn go_pkg_of(join_key_or_sym: &str) -> String {
     desc[..last_slash].trim_matches('`').to_string()
 }
 
-fn go_is_exported(name: &str) -> bool {
+pub(crate) fn go_is_exported(name: &str) -> bool {
     name.chars().next().is_some_and(char::is_uppercase)
 }
 
@@ -472,7 +472,7 @@ fn short_type_name(sym: &str) -> String {
     }
 }
 
-fn scip_symbol_ident_and_role(sym: &str) -> (String, bool, bool) {
+pub(crate) fn scip_symbol_ident_and_role(sym: &str) -> (String, bool, bool) {
     let is_pkg = sym.ends_with('/');
     if is_pkg {
         return (String::new(), false, true);
@@ -1184,7 +1184,7 @@ impl<'a> Investigation<'a> {
         Ok(())
     }
 
-    fn resolve_historical_targets(
+    pub(crate) fn resolve_historical_targets(
         &mut self,
         provider_repo: &str,
         pinned_sha: &str,
@@ -1215,7 +1215,10 @@ impl<'a> Investigation<'a> {
             .any(|(_, e)| edge_allowed(&e, &self.scope, &self.denied_nodes)))
     }
 
-    fn find_pin_key_for_provider(src_row: &Value, prov_repo: &str) -> Option<(String, String)> {
+    pub(crate) fn find_pin_key_for_provider(
+        src_row: &Value,
+        prov_repo: &str,
+    ) -> Option<(String, String)> {
         let pins = src_row.get("pins")?.as_object()?;
         if let Some(v) = pins.get(prov_repo).and_then(Value::as_str) {
             let redirected = matches!(
@@ -1239,7 +1242,7 @@ impl<'a> Investigation<'a> {
         None
     }
 
-    fn check_pin_binding(
+    pub(crate) fn check_pin_binding(
         &mut self,
         src_repo: &str,
         prov_key: &str,

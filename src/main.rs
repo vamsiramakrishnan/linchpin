@@ -6,6 +6,7 @@
 use clap::{Parser, Subcommand};
 use linchpin::api::{create_router, AppState};
 use linchpin::auth::{AuthorizedScope, GrantPolicy, MetricsRegistry, WeightedFairQueue};
+use linchpin::breaks::breaks;
 use linchpin::checks::{load_plan, read_results, run_selected};
 use linchpin::engine::{diff, open_store, open_store_readonly, query, scoped_view, QueryRequest};
 use linchpin::ingestion::ingest;
@@ -121,6 +122,17 @@ enum Commands {
         brief: bool,
         #[arg(long, default_value_t = 6)]
         depth: usize,
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
+        #[arg(long)]
+        require_complete: bool,
+    },
+    /// List the projects that break when they move to the version of a repository in a view
+    Breaks {
+        repo: String,
+        #[arg(long)]
+        view: String,
+        /// The most names to list
         #[arg(long, default_value_t = 500)]
         limit: usize,
         #[arg(long)]
@@ -294,7 +306,7 @@ enum Commands {
         #[arg(long, default_value_t = 8765)]
         port: u16,
     },
-    /// Start the persistent warm stdio MCP server (9 read-only tools)
+    /// Start the persistent warm stdio MCP server (10 read-only tools)
     Mcp {
         #[arg(long)]
         workspace_root: Option<PathBuf>,
@@ -487,6 +499,15 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
             } else {
                 res
             }
+        }
+        Commands::Breaks {
+            repo,
+            view,
+            limit,
+            require_complete,
+        } => {
+            strict = require_complete;
+            breaks(open_store()?.as_ref(), &view, &repo, limit, scope)?
         }
         Commands::Ingest { manifest, base } => {
             require_unrestricted(scope)?;
@@ -781,6 +802,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
         | Commands::Refs { .. }
         | Commands::Query { .. }
         | Commands::Diff { .. }
+        | Commands::Breaks { .. }
         | Commands::Ingest { .. }
         | Commands::View { .. }
         | Commands::Pointer { .. } => run_query_cmd(cmd, &scope).await?,

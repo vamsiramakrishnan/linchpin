@@ -9,7 +9,7 @@ We asked an agent 20 questions, each once with Linchpin and once without, on 28 
 | One repository, 10 questions | 8 | 9 |
 | Twelve repositories, 10 questions | 10 | 10 |
 
-We then tried a harder question: [which projects break if they move to the newest version of the library?](#a-harder-question-what-breaks) Linchpin doesn't answer that well yet.
+We then tried a harder question: [which projects break if they move to the newest version of the library?](#a-harder-question-what-breaks) Linchpin couldn't answer that well, so we added a command that can.
 
 ## First trial: one repository
 
@@ -124,15 +124,33 @@ A list of uses doesn't tell you which projects will stop working. So we moved ea
 
 **One project of 11 stopped compiling:** haproxy_exporter. It uses the package `promlog`, which the newest version no longer has.
 
-| | Projects it pointed to | Was haproxy_exporter one of them? |
+When we first asked this, `linchpin diff` pointed to five projects. haproxy_exporter was one of them, but not in the list of builds that may break. So we added a command for this question:
+
+```bash
+linchpin breaks prometheus/common --view org
+```
+
+| | Projects that break |
+| --- | --- |
+| The Go compiler | haproxy_exporter |
+| `linchpin breaks` | haproxy_exporter |
+
+It also shows the names that are gone and the lines that use them. It says "no break found" for the other 10. With the maps already loaded, an answer took 0.20 s (median of 9 runs, 0.19 to 0.20 s). Reading the maps is what takes the time.
+
+### A bigger test
+
+One right answer proves little. So we moved each project to each of the seven versions we had, older ones too. That gave 66 moves.
+
+| Linchpin's answer | Moves | What the compiler said |
 | --- | --- | --- |
-| The Go compiler | 1 | yes |
-| `linchpin diff` today | 5 | yes, but not in its list of builds that may break |
-| Names a project uses that are gone from the new version, from the same maps | 2 | yes |
+| Breaks | 26 | All 26 break |
+| No break found | 35 | All 35 compile |
+| May break | 4 | All 4 compile |
+| Not checked | 1 | It compiles |
 
-Linchpin's maps already hold what is needed: a list of removed names pointed to two projects. The other one, alertmanager, still compiles, because its name had moved and the old name still works. `linchpin diff` doesn't use this yet. It lists every project that uses something that changed, and it marked these answers as not complete.
+The four "may break" answers are moves back to an older version, where a type has fewer methods. That can stop a project from compiling, but here it didn't. The one it didn't check has files for other systems that mention a changed name, and those files aren't in the map.
 
-This was one library and one move for each project, so it shows a gap in Linchpin and not how often it happens. We couldn't fully compile one part of snmp_exporter, because it needs a C library that our machine didn't have.
+This was one Go library, and we fixed Linchpin along the way when these moves gave needless warnings. So expect it to do a little worse on other libraries. We haven't tested it on a large TypeScript project. Three projects have parts that don't compile on our machine at any version, because they need a C library or built web files. We left those errors out.
 
 ## Limits
 

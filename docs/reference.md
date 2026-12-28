@@ -53,6 +53,9 @@ export LINCHPIN_DB=/tmp/linchpin.sqlite
 # upgrade_impact lists repositories that are affected when they move to the new version
 ./target/release/linchpin diff demo head demo/pricing --brief --require-complete
 
+# Which projects break if they move to the version of demo/pricing in `head`?
+./target/release/linchpin breaks demo/pricing --view head --require-complete
+
 # Collect the code around one function, small enough to give to an agent
 ./target/release/linchpin capsule --view demo --focus demo/pricing/index.ts#quote
 
@@ -76,6 +79,20 @@ export LINCHPIN_HMAC_KEY=dev-secret
 ```
 
 `quality.toml` lists the checks and `presubmit.toml` says when to run them. The ones in this repository check Linchpin itself, so write your own. Replace the parts in `<angle brackets>`. `verify-pr`, `replay` and `verify-rollout` need `LINCHPIN_HMAC_KEY` unless you pass `--allow-unsigned-local`.
+
+## What `breaks` tells you
+
+Ask it before you release a new version of a shared repository, or before you move others to it. Load a view with the new version of that repository and the projects that use it. Load a view with each older version that the projects still use, too.
+
+| List | What it means |
+| --- | --- |
+| `breaks` | The project uses a Go name or package that the new version no longer has. |
+| `may_break` | Something the project uses changed. Compile the project to be sure. |
+| `not_checked` | Something was missing, so there is no answer. `gaps` says what. |
+| `no_break_found` | Nothing the project uses changed in a way that Linchpin can see. |
+| `up_to_date` | The project already uses this version. |
+
+It doesn't replace a compiler. It looks only at a project's own code, and not at its other libraries. It also misses Go code that fills a struct without naming the fields, and code that still compiles but behaves differently.
 
 ## Repository names
 
@@ -102,7 +119,7 @@ Repos are named `host/path`, for example `github.com/acme/api` or `gitlab.com/gr
 
 ## MCP server
 
-`linchpin mcp` gives an agent nine tools that only read: `view`, `query`, `diff`, `search`, `refs`, `linchpin_capsule`, `linchpin_overlay`, `linchpin_wave` and `linchpin_bisect`. Add `"--workspace-root", "/path/to/workspace"` to its arguments, or set `LINCHPIN_WORKSPACE_ROOT`, to let `linchpin_overlay` read your uncommitted edits. The [README](../README.md#use-it-with-a-coding-agent) has the settings.
+`linchpin mcp` gives an agent ten tools that only read: `view`, `query`, `diff`, `breaks`, `search`, `refs`, `linchpin_capsule`, `linchpin_overlay`, `linchpin_wave` and `linchpin_bisect`. Add `"--workspace-root", "/path/to/workspace"` to its arguments, or set `LINCHPIN_WORKSPACE_ROOT`, to let `linchpin_overlay` read your uncommitted edits. The [README](../README.md#use-it-with-a-coding-agent) has the settings.
 
 ## Work on Linchpin itself
 

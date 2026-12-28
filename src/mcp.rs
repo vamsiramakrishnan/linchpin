@@ -2,6 +2,7 @@
 //! Opens the read-only store once at startup and exposes strictly 9 read-only tools.
 
 use crate::auth::AuthorizedScope;
+use crate::breaks::breaks;
 use crate::engine::{diff, query, scoped_view, QueryRequest};
 use crate::model::{ConfinedDir, LinchpinError, Operation, Result};
 use crate::primitives::{
@@ -65,6 +66,15 @@ struct DiffArgs {
     #[serde(default = "def_n::<6>")]
     #[schemars(range(min = 1, max = 32))]
     depth: usize,
+    #[serde(default = "def_n::<500>")]
+    #[schemars(range(min = 1, max = 5000))]
+    limit: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct BreaksArgs {
+    view: String,
+    repo: String,
     #[serde(default = "def_n::<500>")]
     #[schemars(range(min = 1, max = 5000))]
     limit: usize,
@@ -185,6 +195,10 @@ pub fn tool_definitions() -> Value {
             "diff",
             "Compare repo across base and head views to compute cross-repo blast radius and gaps.",
         ),
+        tool_def::<BreaksArgs>(
+            "breaks",
+            "List which projects break, may break or could not be checked when each moves from the version of `repo` it uses to the version in the view, with the names and places responsible.",
+        ),
         tool_def::<SearchArgs>(
             "search",
             "Discover SCIP definition candidates or Zoekt file matches inside a pinned view.",
@@ -256,6 +270,11 @@ async fn dispatch_tool(
             check_range("depth", a.depth, 1, 32)?;
             check_range("limit", a.limit, 1, 5000)?;
             diff(store, &a.view, &a.head, &a.repo, a.depth, a.limit, scope)
+        }
+        "breaks" => {
+            let a: BreaksArgs = parse_args(args)?;
+            check_range("limit", a.limit, 1, 5000)?;
+            breaks(store, &a.view, &a.repo, a.limit, scope)
         }
         "search" => {
             let a: SearchArgs = parse_args(args)?;

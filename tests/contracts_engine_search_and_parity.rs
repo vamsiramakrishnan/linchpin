@@ -846,6 +846,21 @@ async fn parity_diff() {
 }
 
 #[tokio::test]
+async fn parity_breaks() {
+    assert_parity(
+        "breaks",
+        &["breaks", "demo/pricing", "--view", "head"],
+        None,
+        "POST",
+        "/v1/breaks",
+        Some(json!({"view": "head", "repo": "demo/pricing"})),
+        "breaks",
+        json!({"view": "head", "repo": "demo/pricing"}),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn parity_search() {
     assert_parity(
         "search",

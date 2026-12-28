@@ -1,0 +1,788 @@
+//! Which projects break when they move to the version of a library in a view.
+//!
+//! Each project is compared at the version it uses now. A name counts as broken only when it is
+//! certain: a Go package or a package-level Go name that the new version no longer has. Anything
+//! that needs a compiler to settle is listed as `may_break`, and a project that could not be
+//! compared in full is `not_checked`, never fine.
+
+use crate::auth::AuthorizedScope;
+use crate::engine::{
+    check_bounds, edge_allowed, go_is_exported, go_pkg_of, is_evidence_row,
+    scip_symbol_ident_and_role, Investigation, PinBindingStatus,
+};
+use crate::model::{
+    parse_scip_symbol, repo_id, split_file_id, symbol_join_key, symbol_package_key, Edge,
+    EpistemicCoverage, Gap, PackageKey, Result, SkippedFileRecord, SymbolMeta,
+};
+use crate::store::Store;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+const FIELD: i32 = 15;
+const INTERFACE: i32 = 21;
+const METHOD: i32 = 26;
+const STRUCT: i32 = 49;
+const TYPE_ALIAS: i32 = 55;
+const INTERFACE_METHOD: i32 = 67;
+/// Places listed for each name. `uses` counts all of them.
+const PLACES: usize = 5;
+/// An alias can point to an alias. A longer chain is not followed.
+const ALIAS_HOPS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Removed,
+    MemberRemoved,
+    SignatureChanged,
+    SignatureUnknown,
+    AccessChanged,
+    NewMethodRequired,
+    UsesChangedType,
+}
+
+impl Change {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Removed => "removed",
+            Self::MemberRemoved => "member_removed",
+            Self::SignatureChanged => "signature_changed",
+            Self::SignatureUnknown => "signature_unknown",
+            Self::AccessChanged => "access_changed",
+            Self::NewMethodRequired => "new_method_required",
+            Self::UsesChangedType => "uses_changed_type",
+        }
+    }
+}
+
+struct Difference {
+    change: Change,
+    certain: bool,
+    before: String,
+    after: String,
+}
+
+/// What one version of the library defines. Names are join keys, so versions can be compared.
+struct Version<'a> {
+    store: &'a dyn Store,
+    batches: Vec<String>,
+    /// Where each name is defined: its file and line.
+    defined: BTreeMap<String, Vec<(String, i64)>>,
+    metas: BTreeMap<String, SymbolMeta>,
+    members: BTreeMap<String, BTreeSet<String>>,
+    packages: BTreeSet<PackageKey>,
+    skipped: Vec<SkippedFileRecord>,
+}
+
+impl<'a> Version<'a> {
+    fn load(w: &Investigation<'a>, rows: &[Value]) -> Result<Self> {
+        let mut batches = Vec::new();
+        let mut files = Vec::new();
+        for row in rows {
+            let indexed = row["status"].as_str() == Some("indexed");
+            if let Some(id) = row["batch"].as_str().filter(|_| indexed) {
+                batches.push(id.to_string());
+                files.extend(row["files"].as_object().into_iter().flatten().map(|f| f.0));
+            }
+        }
+        let files: Vec<String> = files.into_iter().cloned().collect();
+        let mut version = Self {
+            store: w.store,
+            defined: BTreeMap::new(),
+            metas: BTreeMap::new(),
+            members: BTreeMap::new(),
+            packages: BTreeSet::new(),
+            skipped: Vec::new(),
+            batches,
+        };
+        for id in &version.batches {
+            let facts = w.store.facts(id)?;
+            for edge in facts.lookup(&files, true, Some(&["defined_in"]))? {
+                if !edge_allowed(&edge, &w.scope, &w.denied_nodes) {
+                    continue;
+                }
+                version.packages.extend(symbol_package_key(&edge.src));
+                let at = (edge.dst.clone(), line_of(&edge));
+                let key = symbol_join_key(&edge.src);
+                version.defined.entry(key).or_default().push(at);
+            }
+            for meta in facts.symbol_metas()? {
+                if !version.defined.contains_key(&meta.join_key) {
+                    continue;
+                }
+                if !meta.enclosing_type.is_empty() {
+                    let members = version.members.entry(meta.enclosing_type.clone());
+                    members.or_default().insert(meta.join_key.clone());
+                }
+                version.metas.insert(meta.join_key.clone(), meta);
+            }
+            version.skipped.extend_from_slice(facts.skipped_files());
+        }
+        Ok(version)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.defined.contains_key(name)
+    }
+
+    /// The type that `name` stands for, following aliases. None if one leads out of the library.
+    fn resolve_type(&self, name: &str) -> Result<Option<String>> {
+        let mut name = name.to_string();
+        for _ in 0..ALIAS_HOPS {
+            let Some(meta) = self.metas.get(&name).filter(|m| is_alias(m)) else {
+                return Ok(Some(name));
+            };
+            let Some(target) = alias_target(&meta.signature) else {
+                return Ok(None);
+            };
+            let mut found = BTreeSet::new();
+            for (file, line) in self.defined.get(&name).into_iter().flatten() {
+                let file = std::slice::from_ref(file);
+                let kinds = Some(["references"].as_slice());
+                for (_, edge) in self
+                    .store
+                    .lookup(&self.batches, file, false, kinds, usize::MAX)?
+                {
+                    let key = symbol_join_key(&edge.dst);
+                    let (ident, member, package) = scip_symbol_ident_and_role(&edge.dst);
+                    let fits = ident == target && !member && !package && key.ends_with('#');
+                    if fits && line_of(&edge) == *line && self.has(&key) {
+                        found.insert(key);
+                    }
+                }
+            }
+            match (found.pop_first(), found.is_empty()) {
+                (Some(only), true) => name = only,
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where to find `name` in this version: itself, or the same member of the type its own type
+    /// is now an alias of.
+    fn find(&self, name: &str) -> Result<Option<String>> {
+        if self.has(name) {
+            return Ok(Some(name.to_string()));
+        }
+        let Some((owner, member)) = split_member(name) else {
+            return Ok(None);
+        };
+        if !self.metas.get(owner).is_some_and(is_alias) {
+            return Ok(None);
+        }
+        let moved = self.resolve_type(owner)?.map(|t| format!("{t}{member}"));
+        Ok(moved.filter(|m| self.has(m)))
+    }
+
+    /// Whether a file that was not read may still define `name`.
+    fn may_hide(&self, name: &str) -> bool {
+        let (ident, _, package) = scip_symbol_ident_and_role(name);
+        self.skipped.iter().any(|file| {
+            unreadable(file) || (!package && mentions(file, &ident)) || (package && is_go(name))
+        })
+    }
+}
+
+/// What changed between the version a project uses and the new one.
+struct Comparison<'a> {
+    old: Version<'a>,
+    /// Changed and removed names, other than new interface methods.
+    changed: BTreeMap<String, Difference>,
+    /// Interfaces that ask for more than before.
+    grown: BTreeMap<String, Difference>,
+}
+
+impl<'a> Comparison<'a> {
+    fn new(old: Version<'a>, new: &Version<'a>, new_is_whole: bool) -> Result<Self> {
+        let mut changed = BTreeMap::new();
+        let mut grown = BTreeMap::new();
+        let mut changed_types = BTreeSet::new();
+        for name in old.defined.keys() {
+            let before = old.metas.get(name);
+            let signature = |m: Option<&SymbolMeta>| m.map(|m| oneline(&m.signature));
+            let Some(found) = new.find(name)? else {
+                let member = split_member(name).is_some();
+                let hidden = !new_is_whole || new.may_hide(name);
+                let difference = Difference {
+                    change: if member {
+                        Change::MemberRemoved
+                    } else {
+                        Change::Removed
+                    },
+                    certain: is_go(name) && !member && !hidden,
+                    before: signature(before).unwrap_or_default(),
+                    after: String::new(),
+                };
+                changed.insert(name.clone(), difference);
+                continue;
+            };
+            let (Some(before), Some(after)) = (before, new.metas.get(&found)) else {
+                // A package has no signature to compare.
+                if !name.ends_with('/') {
+                    let unknown = uncertain(Change::SignatureUnknown, before, None);
+                    changed.insert(name.clone(), unknown);
+                }
+                continue;
+            };
+            if let Some(change) = compare(&old, before, new, after)? {
+                changed.insert(name.clone(), uncertain(change, Some(before), Some(after)));
+            }
+            let dropped = |t: &String| !after.embedded_types.contains(t);
+            if before.embedded_types.iter().any(dropped) {
+                changed_types.insert(name.clone());
+            }
+            if before.kind == INTERFACE && grew(&old, before, new, after) {
+                let difference = uncertain(Change::NewMethodRequired, Some(before), Some(after));
+                grown.insert(name.clone(), difference);
+            }
+        }
+        for name in changed.keys().chain(grown.keys()) {
+            // A lost or changed member changes its type.
+            match split_member(name) {
+                Some((owner, _)) if !is_go(name) || go_fits_by(&old, name) => {
+                    changed_types.insert(owner.to_string());
+                }
+                Some(_) => {}
+                None => {
+                    changed_types.insert(name.clone());
+                }
+            }
+        }
+        let reached = reached_by_types(&old, changed_types);
+        for name in reached {
+            let meta = old.metas.get(&name);
+            let because_of_type = || uncertain(Change::UsesChangedType, meta, None);
+            changed.entry(name).or_insert_with(because_of_type);
+        }
+        Ok(Self {
+            old,
+            changed,
+            grown,
+        })
+    }
+}
+
+fn uncertain(
+    change: Change,
+    before: Option<&SymbolMeta>,
+    after: Option<&SymbolMeta>,
+) -> Difference {
+    let text = |m: Option<&SymbolMeta>| m.map(|m| oneline(&m.signature)).unwrap_or_default();
+    Difference {
+        change,
+        certain: false,
+        before: text(before),
+        after: text(after),
+    }
+}
+
+/// Whether a Go type can stop fitting an interface when it loses this member: a method that other
+/// packages can call, or a type it includes.
+fn go_fits_by(version: &Version<'_>, name: &str) -> bool {
+    let (ident, _, _) = scip_symbol_ident_and_role(name);
+    let kind = version.metas.get(name).map_or(0, |m| m.kind);
+    let method = name.ends_with("().") || matches!(kind, METHOD | INTERFACE_METHOD);
+    (method && go_is_exported(&ident)) || go_includes(version, name)
+}
+
+/// Whether `name` is a type that a Go struct includes, and not a field with a name of its own.
+fn go_includes(version: &Version<'_>, name: &str) -> bool {
+    let is_field = version.metas.get(name).is_some_and(|m| m.kind == FIELD);
+    let owner = split_member(name).and_then(|(owner, _)| version.metas.get(owner));
+    let Some(owner) = owner.filter(|_| is_field) else {
+        return false;
+    };
+    let (ident, _, _) = scip_symbol_ident_and_role(name);
+    // An included type stands alone on its line: `Base`, `*Base` or `pkg.Base[int]`.
+    let included = owner.signature.lines().any(|line| {
+        let mut words = line.split('`').next().unwrap_or("").split_whitespace();
+        let ty = words.next().unwrap_or("").trim_start_matches('*');
+        let ty = ty.split('[').next().unwrap_or(ty);
+        words.next().is_none() && ty.rsplit('.').next() == Some(&ident)
+    });
+    included || owner.sig_truncated
+}
+
+/// A project can depend on a type it never names, such as when it passes a function's result to an
+/// interface. So a changed type also reaches every name whose signature mentions it, and every type
+/// that includes it.
+fn reached_by_types(old: &Version<'_>, types: BTreeSet<String>) -> BTreeSet<String> {
+    let mut reached = BTreeSet::new();
+    let mut queue: Vec<String> = types.into_iter().filter(|t| t.ends_with('#')).collect();
+    let mut seen: BTreeSet<String> = queue.iter().cloned().collect();
+    while let Some(ty) = queue.pop() {
+        let (ident, _, _) = scip_symbol_ident_and_role(&ty);
+        for (name, meta) in old.metas.iter().filter(|(n, _)| is_go(n) == is_go(&ty)) {
+            let includes = meta.embedded_types.contains(&ty);
+            let shape = shape(meta);
+            let mentions = includes
+                || if is_go(name) {
+                    go_mentions(old, without_receiver(&shape), &ty, name)
+                } else {
+                    has_word(&shape, &ident)
+                };
+            if *name == ty || !mentions || !reached.insert(name.clone()) {
+                continue;
+            }
+            let owner = match split_member(name) {
+                Some(_) if is_go(name) && !go_includes(old, name) => continue,
+                Some((owner, _)) => owner,
+                None => name.as_str(),
+            };
+            if owner.ends_with('#') && seen.insert(owner.to_string()) {
+                queue.push(owner.to_string());
+            }
+        }
+        reached.insert(ty);
+    }
+    reached
+}
+
+/// Whether the signature of `name` mentions the Go type `ty`: `Config` within its package, and
+/// `log.Config` elsewhere.
+fn go_mentions(version: &Version<'_>, signature: &str, ty: &str, name: &str) -> bool {
+    let (ident, _, _) = scip_symbol_ident_and_role(ty);
+    let package = ty.rfind('/').map_or(ty, |at| &ty[..=at]);
+    let declared = version.metas.get(package).map(|m| m.signature.as_str());
+    let same_package = go_pkg_of(ty) == go_pkg_of(name);
+    signature
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .map(|word| word.trim_start_matches('.'))
+        .any(|word| match word.split_once('.') {
+            None => same_package && word == ident,
+            // Without the package's own name, any package may be meant.
+            Some((qualifier, last)) => {
+                let named = declared.and_then(|d| d.strip_prefix("package "));
+                last == ident && named.is_none_or(|n| n.trim() == qualifier)
+            }
+        })
+}
+
+/// `func (*File).Close() error` without the `func (*File).`
+fn without_receiver(signature: &str) -> &str {
+    let method = signature.strip_prefix("func (");
+    let after = method.and_then(|m| m.split_once(")."));
+    after.map_or(signature, |(_, rest)| rest)
+}
+
+fn compare(
+    old: &Version<'_>,
+    before: &SymbolMeta,
+    new: &Version<'_>,
+    after: &SymbolMeta,
+) -> Result<Option<Change>> {
+    let access = |m: &SymbolMeta| m.access_modifier.clone();
+    if !access(before).is_empty() && !access(after).is_empty() && access(before) != access(after) {
+        return Ok(Some(Change::AccessChanged));
+    }
+    if before.signature.is_empty() || after.signature.is_empty() {
+        let same_body = !before.ast_hash.is_empty() && before.ast_hash == after.ast_hash;
+        return Ok((!same_body).then_some(Change::SignatureUnknown));
+    }
+    if before.kind == after.kind && shape(before) == shape(after) {
+        let cut = before.sig_truncated || after.sig_truncated;
+        let unclear = cut && before.ast_hash != after.ast_hash;
+        return Ok(unclear.then_some(Change::SignatureUnknown));
+    }
+    if is_alias(before) || is_alias(after) {
+        let real = |v: &Version<'_>, m: &SymbolMeta| -> Result<Option<(i32, String)>> {
+            let real = v.resolve_type(&m.join_key)?;
+            let meta = real.and_then(|name| v.metas.get(&name));
+            // The alias and the type it stands for may have different names.
+            Ok(meta.map(|m| (m.kind, without_name(&shape(m)))))
+        };
+        if let (Some(a), Some(b)) = (real(old, before)?, real(new, after)?) {
+            if a == b {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(Change::SignatureChanged))
+}
+
+/// Whether the new interface has a member, or embeds a type, that the old one did not.
+fn grew(old: &Version<'_>, before: &SymbolMeta, new: &Version<'_>, after: &SymbolMeta) -> bool {
+    let tails = |v: &Version<'_>, m: &SymbolMeta| -> BTreeSet<String> {
+        let members = v.members.get(&m.join_key).into_iter().flatten();
+        members
+            .filter_map(|name| split_member(name))
+            .map(|(_, tail)| tail.to_string())
+            .collect()
+    };
+    let new_type = |t: &String| !before.embedded_types.contains(t);
+    !tails(new, after).is_subset(&tails(old, before)) || after.embedded_types.iter().any(new_type)
+}
+
+/// The `at`th field of a symbol or its join key: 1 is the package manager and 2 the package.
+fn field(name: &str, at: usize) -> &str {
+    name.splitn(4, ' ').nth(at).unwrap_or("")
+}
+
+fn is_go(name: &str) -> bool {
+    field(name, 1) == "gomod"
+}
+
+fn is_alias(meta: &SymbolMeta) -> bool {
+    meta.kind == TYPE_ALIAS && is_go(&meta.join_key)
+}
+
+/// The last name in `type A = pkg.B`, or None if the right side is more than a name.
+fn alias_target(signature: &str) -> Option<String> {
+    let (_, target) = signature.split_once('=')?;
+    let name = target.trim();
+    let name = name.rsplit_once('.').map_or(name, |(_, last)| last);
+    let plain = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    plain.then(|| name.to_string())
+}
+
+/// `Type#` and `member`, for a member of a type.
+fn split_member(name: &str) -> Option<(&str, &str)> {
+    let at = name.rfind('#')? + 1;
+    (at < name.len()).then(|| name.split_at(at))
+}
+
+fn oneline(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The part of a signature that code outside the library depends on. The fields and methods in the
+/// body of a Go type are compared one by one, and only where a project uses them.
+fn shape(meta: &SymbolMeta) -> String {
+    let text = oneline(&meta.signature);
+    let has_body = is_go(&meta.join_key) && matches!(meta.kind, STRUCT | INTERFACE);
+    match text.split_once('{') {
+        Some((head, _)) if has_body => head.trim_end().to_string(),
+        _ => text,
+    }
+}
+
+/// `type A string` without the `A`.
+fn without_name(shape: &str) -> String {
+    let mut words = shape.splitn(3, ' ');
+    match (words.next(), words.next(), words.next()) {
+        (Some("type"), Some(_), rest) => rest.unwrap_or_default().to_string(),
+        _ => shape.to_string(),
+    }
+}
+
+fn has_word(text: &str, word: &str) -> bool {
+    !word.is_empty()
+        && text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .any(|w| w == word)
+}
+
+fn line_of(edge: &Edge) -> i64 {
+    edge.proof["range"][0].as_i64().unwrap_or(-1)
+}
+
+fn mentions(file: &SkippedFileRecord, ident: &str) -> bool {
+    !ident.is_empty() && file.identifiers.iter().any(|i| i == ident)
+}
+
+fn unreadable(file: &SkippedFileRecord) -> bool {
+    let unread = ["oversized_or_binary", "parse_error"];
+    file.flags.iter().any(|f| unread.contains(&f.as_str()))
+}
+
+/// Whether a file of a project that was not read may use one of the names.
+fn may_use<'n>(file: &SkippedFileRecord, mut names: impl Iterator<Item = &'n String>) -> bool {
+    names.any(|name| {
+        let (ident, member, package) = scip_symbol_ident_and_role(name);
+        if is_go(name) && !package && !go_is_exported(&ident) {
+            return false;
+        }
+        let imported = if is_go(name) {
+            file.imports.contains(&go_pkg_of(name))
+        } else {
+            let library = field(name, 2);
+            let inside = format!("{library}/");
+            let mut imports = file.imports.iter();
+            imports.any(|i| i == library || i.starts_with(&inside))
+        };
+        (imported && (package || unreadable(file) || mentions(file, &ident)))
+            || (member && mentions(file, &ident))
+    })
+}
+
+/// A name as people write it: `example.org/lib/log.New`, or `index.ts#quote` outside Go.
+fn readable(symbol: &str) -> String {
+    let descriptor = parse_scip_symbol(symbol).map_or(symbol, |p| p.descriptor);
+    let mut path = Vec::new();
+    let mut name = String::new();
+    let mut part = String::new();
+    let mut quoted = false;
+    for c in descriptor.chars() {
+        match c {
+            '`' => quoted = !quoted,
+            '/' if !quoted => path.push(std::mem::take(&mut part)),
+            '#' | '.' if !quoted => {
+                if !part.is_empty() {
+                    if !name.is_empty() {
+                        name.push('.');
+                    }
+                    name.push_str(&std::mem::take(&mut part));
+                }
+            }
+            '(' | ')' if !quoted => {}
+            _ => part.push(c),
+        }
+    }
+    let path = path.join("/");
+    let separator = if is_go(symbol) { "." } else { "#" };
+    match (path.is_empty(), name.is_empty()) {
+        (false, false) => format!("{path}{separator}{name}"),
+        (false, true) => path,
+        _ => name,
+    }
+}
+
+/// Everything found out about one target of one project.
+#[derive(Default)]
+struct Finding {
+    names: Vec<Value>,
+    certain: bool,
+    gaps: Vec<Gap>,
+    truncated: bool,
+}
+
+fn check_project(
+    w: &Investigation<'_>,
+    row: &Value,
+    batch: &str,
+    comparison: &Comparison<'_>,
+    new: &Version<'_>,
+    room: &mut usize,
+) -> Result<Finding> {
+    let facts = w.store.facts(batch)?;
+    let ours = |symbol: &str| {
+        symbol_package_key(symbol).is_some_and(|p| comparison.old.packages.contains(&p))
+    };
+    let mut wanted = Vec::new();
+    let mut unknown = Vec::new();
+    for symbol in facts.symbols().filter(|s| ours(s)) {
+        let name = symbol_join_key(symbol);
+        if comparison.changed.contains_key(&name) || comparison.grown.contains_key(&name) {
+            wanted.push(name);
+        } else if !comparison.old.has(&name) && !new.has(&name) {
+            unknown.push(name);
+        }
+    }
+    let uses = |names: &[String], kind: &str| -> Result<BTreeMap<String, Vec<Edge>>> {
+        let mut found: BTreeMap<String, Vec<Edge>> = BTreeMap::new();
+        for edge in facts.lookup(names, true, Some(&[kind]))? {
+            if edge_allowed(&edge, &w.scope, &w.denied_nodes) {
+                let name = symbol_join_key(&edge.dst);
+                found.entry(name).or_default().push(edge);
+            }
+        }
+        Ok(found)
+    };
+    let mut finding = Finding::default();
+    let mut add = |difference: &Difference, edges: &[Edge], finding: &mut Finding| {
+        if *room == 0 {
+            finding.truncated = true;
+        } else {
+            *room -= 1;
+            finding.names.push(name_json(difference, edges));
+        }
+        finding.certain |= difference.certain;
+    };
+    for (name, edges) in uses(&wanted, "references")? {
+        if let Some(difference) = comparison.changed.get(&name) {
+            add(difference, &edges, &mut finding);
+        }
+    }
+    for (name, edges) in uses(&wanted, "implements")? {
+        if let Some(difference) = comparison.grown.get(&name) {
+            add(difference, &edges, &mut finding);
+        }
+    }
+    for edges in uses(&unknown, "references")?.into_values() {
+        let Some(edge) = edges.into_iter().next() else {
+            continue;
+        };
+        let detail = "in neither version of the library, so it could not be compared";
+        finding
+            .gaps
+            .push(Gap::new("UNINDEXED_SYMBOL", edge.dst, detail));
+    }
+    let repo = row["repo"].as_str().unwrap_or("");
+    for file in facts.skipped_files() {
+        if may_use(
+            file,
+            comparison.changed.keys().chain(comparison.grown.keys()),
+        ) {
+            let node = crate::model::file_id(repo, &file.path)?;
+            if crate::engine::node_allowed(&node, &w.scope, &w.denied_nodes) {
+                let detail = format!("skipped file may use a changed name: {}", file.path);
+                finding
+                    .gaps
+                    .push(Gap::new("SKIPPED_FILE_MATCH", node, detail));
+            }
+        }
+    }
+    Ok(finding)
+}
+
+fn name_json(difference: &Difference, edges: &[Edge]) -> Value {
+    let symbol = edges.first().map_or("", |e| e.dst.as_str());
+    let mut places: BTreeSet<(String, i64)> = BTreeSet::new();
+    let mut types: BTreeSet<String> = BTreeSet::new();
+    for edge in edges {
+        if edge.kind == "implements" {
+            types.insert(readable(&edge.src));
+        } else if let Some((_, path)) = split_file_id(&edge.src) {
+            places.insert((path, line_of(edge) + 1));
+        }
+    }
+    let mut out = json!({
+        "name": readable(symbol),
+        "symbol": symbol,
+        "change": difference.change.as_str(),
+        "uses": edges.len(),
+    });
+    if types.is_empty() {
+        let first = places.into_iter().take(PLACES);
+        out["used_at"] = first
+            .map(|(file, line)| json!({"file": file, "line": line}))
+            .collect();
+    } else {
+        out["implemented_by"] = types.into_iter().take(PLACES).collect();
+    }
+    for (key, text) in [("before", &difference.before), ("after", &difference.after)] {
+        if !text.is_empty() {
+            out[key] = json!(text);
+        }
+    }
+    out
+}
+
+/// Compares every project in `view` that uses `repo` at the version it uses now with the version
+/// of `repo` in the view.
+pub fn breaks(
+    store: &dyn Store,
+    view: &str,
+    repo: &str,
+    limit: usize,
+    scope: &AuthorizedScope,
+) -> Result<Value> {
+    check_bounds(1, limit)?;
+    let mut w = Investigation::open(store, view, limit, scope)?;
+    let repo = w.names.key(repo);
+    let library = w.repos.get(&repo_id(&repo)?).cloned().unwrap_or_default();
+    let mut lists: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    if library.is_empty() {
+        let detail = "repository missing from view";
+        w.gaps.insert(Gap::new("UNINDEXED", &repo, detail));
+    } else {
+        let new = Version::load(&w, &library)?;
+        let whole = library
+            .iter()
+            .all(|r| r["status"].as_str() == Some("indexed"));
+        let mut comparisons: BTreeMap<String, Comparison<'_>> = BTreeMap::new();
+        let mut room = limit;
+        for row in w.kept_rows.clone() {
+            if is_evidence_row(&row) || row["repo"].as_str() == Some(&repo) {
+                continue;
+            }
+            check_row(
+                &mut w,
+                &row,
+                &repo,
+                (&new, whole),
+                &mut comparisons,
+                &mut room,
+                &mut lists,
+            )?;
+        }
+    }
+    let coverage = w.coverage();
+    let mut answer = json!({
+        "view": w.name,
+        "repo": repo,
+        "commit": library.first().map(|r| r["commit"].clone()),
+        "coverage": coverage.as_str(),
+        "gaps": w.gaps,
+        "truncated": w.truncated,
+        "scope_restricted": !w.scope.is_unrestricted(),
+    });
+    for list in [
+        "breaks",
+        "may_break",
+        "not_checked",
+        "no_break_found",
+        "up_to_date",
+    ] {
+        answer[list] = json!(lists.remove(list).unwrap_or_default());
+    }
+    Ok(w.names.render(answer))
+}
+
+fn check_row<'a>(
+    w: &mut Investigation<'a>,
+    row: &Value,
+    library: &str,
+    (new, whole): (&Version<'a>, bool),
+    comparisons: &mut BTreeMap<String, Comparison<'a>>,
+    room: &mut usize,
+    lists: &mut BTreeMap<&str, Vec<Value>>,
+) -> Result<()> {
+    let project = row["repo"].as_str().unwrap_or("");
+    let batch = row["batch"].as_str();
+    let batch = batch.filter(|_| row["status"].as_str() == Some("indexed"));
+    let pin = Investigation::find_pin_key_for_provider(row, library);
+    let mut entry = json!({"repo": project, "target": row["target"]});
+    if pin.is_none() {
+        // Without a map, nothing says that this project uses the library. The view already
+        // reports the missing map.
+        let Some(id) = batch else {
+            return Ok(());
+        };
+        let used = w.store.batch_package_versions(id)?;
+        if !used.keys().any(|package| new.packages.contains(package)) {
+            return Ok(());
+        }
+    }
+    let (key, raw) = match &pin {
+        Some((key, raw)) => (key.as_str(), Some(raw.as_str())),
+        None => (library, None),
+    };
+    let list = match w.check_pin_binding(project, key, raw)? {
+        PinBindingStatus::Unverified { .. } => "not_checked",
+        PinBindingStatus::Immediate => "up_to_date",
+        PinBindingStatus::VerifiedAtPinnedCommit { pinned_sha, .. } => {
+            entry["uses_commit"] = json!(pinned_sha);
+            if let Some(id) = batch {
+                if !comparisons.contains_key(&pinned_sha) {
+                    let rows = w.resolve_historical_targets(library, &pinned_sha)?;
+                    let old = Version::load(w, &rows)?;
+                    let comparison = Comparison::new(old, new, whole)?;
+                    comparisons.insert(pinned_sha.clone(), comparison);
+                }
+                let finding = check_project(w, row, id, &comparisons[&pinned_sha], new, room)?;
+                let complete =
+                    EpistemicCoverage::from_state(finding.gaps.is_empty(), finding.truncated);
+                w.gaps.extend(finding.gaps);
+                w.truncated |= finding.truncated;
+                let list = if finding.certain {
+                    "breaks"
+                } else if !finding.names.is_empty() {
+                    "may_break"
+                } else if complete.is_complete() {
+                    "no_break_found"
+                } else {
+                    "not_checked"
+                };
+                if !finding.names.is_empty() {
+                    entry["names"] = json!(finding.names);
+                }
+                list
+            } else {
+                "not_checked"
+            }
+        }
+    };
+    lists.entry(list).or_default().push(entry);
+    Ok(())
+}

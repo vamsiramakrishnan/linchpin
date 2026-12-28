@@ -3,6 +3,10 @@
 All notable changes to `linchpin` are documented in this file.
 CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/receipt schemas are preserved across `0.3.0` → `0.4.0`.
 
+## [Unreleased]
+
+- Added `breaks`, on the command line, over HTTP at `/v1/breaks` and as the tenth MCP tool. It lists which projects break, may break or could not be checked when each moves from the version of a repository it uses to the version in a view, with the names and places responsible.
+
 ## [0.6.0] - 2026-12-28
 
 - **Breaking:** repos are now identified by host and full path, at any depth, such as `gitlab.com/group/sub/api`. File IDs use `//` after the repo: `file:demo/shop//checkout.ts`. Databases from 0.5.0 and earlier are refused with a message to ingest again.

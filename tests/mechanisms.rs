@@ -661,7 +661,7 @@ fn verdict_envelope_rejects_extra_injected_field() {
 fn mcp_tool_definitions_match_readonly_object_schema_contract() {
     let tools = tool_definitions();
     let arr = tools.as_array().unwrap();
-    assert_eq!(arr.len(), 9);
+    assert_eq!(arr.len(), 10);
     for t in arr {
         assert_eq!(t["annotations"]["readOnlyHint"], true);
         assert_eq!(t["annotations"]["destructiveHint"], false);
