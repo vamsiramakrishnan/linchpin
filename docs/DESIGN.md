@@ -32,7 +32,7 @@ Single sign-on, permission sync and audit logs stay in the open-source version (
 
 - **`view` / `snapshot`:** An immutable named manifest fixing one primary commit per repo and the exact target fact-file SHA-256s/batches used to answer queries.
 - **`pointer`:** A mutable named alias (`prod`, `main`) swapped atomically via compare-and-swap (CAS) to point at an immutable `view`, with append-only `pointer_history`.
-- **`batch`:** Content-addressed ID for a target's ingested edge/gap set (`src/ingestion.rs:79`).
+- **`batch`:** Content-addressed ID for everything ingested for a target: edges, gaps, signatures and unread files (`freeze_target` in `src/ingestion.rs`).
 - **`manifest`:** JSON input file describing a view's targets, commits, checksums, pins, and evidence sources.
 - **`capsule`:** Token-budgeted subgraph around a focus symbol or file position (`src/primitives.rs`).
 - **`overlay`:** Uncommitted working-tree diff projected onto a base view (`src/primitives.rs`).
