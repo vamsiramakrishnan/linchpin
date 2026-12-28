@@ -205,21 +205,22 @@
                   <td data-label="Compared against">gopls (200 symbols)</td>
                   <td data-label="Missed callers" class="num-zero">0 / 200</td>
                   <td data-label="Flagged incomplete">14.5% (29 / 200)</td>
-                  <td data-label="Query speed">48 ms median</td>
+                  <td data-label="Query speed">48 ms median (40–320)</td>
                 </tr>
                 <tr>
                   <th scope="row">TypeORM (TypeScript)</th>
                   <td data-label="Compared against">tsserver (200 symbols)</td>
                   <td data-label="Missed callers" class="num-zero">0 / 200</td>
                   <td data-label="Flagged incomplete">16.0% (32 / 200)</td>
-                  <td data-label="Query speed">46 ms median</td>
+                  <td data-label="Query speed">46 ms median (39–514)</td>
                 </tr>
               </tbody>
             </table>
           </div>
 
           <p class="proof-callout">Earlier builds missed 46 callers in that TypeORM sample before constructor, overload, and interface-extends fixes landed. The ~1 in 6 incomplete flags come from missing cross-package links, dynamic object literals, or platform-skipped files. Cross-repo commit-pin checks are verified separately by integration tests.</p>
-          <p class="proof-callout">Large symbols return in full: TypeORM’s <code>DataSource</code> paginates all <strong>2,213 references</strong> across 12 pages at <strong>58 ms median per page</strong> (new process each time) with zero dropped callers.</p>
+          <p class="proof-callout">Large symbols return in full: TypeORM’s <code>DataSource</code> paginates all <strong>2,213 references</strong> across 12 pages at <strong>58 ms median per page</strong> (54–81 ms over 5 passes, 60 pages) with zero dropped callers.</p>
+          <p class="proof-callout">Query speed is the median and range over 200 queries, one per symbol, on a 4-core cloud machine. Every query and page is a new process, and most of its time goes to opening the fact file. A running server opens that file once.</p>
         </section>
 
         <section id="quickstart" class="fold-section fold-section--bar" aria-labelledby="qs-heading">
