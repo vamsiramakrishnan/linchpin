@@ -6,7 +6,7 @@ use crate::auth::AuthorizedScope;
 use crate::model::{
     decode_fixed, env_get, file_id, is_valid_edge_kind, parse_scip_symbol, repo_id, service_id,
     split_file_id, symbol_join_key, symbol_package_key, Edge, EpistemicCoverage, Gap,
-    LinchpinError, Operation, PackageVersionsMap, Result,
+    LinchpinError, NodeId, Operation, PackageVersionsMap, Result,
 };
 use crate::repos::RepoDirectory;
 use crate::store::{SQLiteStore, Store};
@@ -172,11 +172,9 @@ pub fn filter_view_for_scope(mut data: Value, scope: &AuthorizedScope) -> Value 
             if let Some(files) = t.get_mut("files").and_then(Value::as_object_mut) {
                 files.retain(|k, _| node_allowed(k, scope, &denied_nodes));
             }
-            if let Some(gaps) = t.get_mut("gaps").and_then(Value::as_array_mut) {
-                gaps.retain(|g| {
-                    serde_json::from_value::<Gap>(g.clone())
-                        .is_ok_and(|gap| gap_allowed(&gap, scope, &denied_nodes, &denied_repos))
-                });
+            if t.get("gaps").is_some_and(Value::is_array) {
+                let gaps: Vec<Gap> = visible_gaps(t, scope, &denied_nodes, &denied_repos).collect();
+                t["gaps"] = json!(gaps);
             }
         }
     }
@@ -218,7 +216,6 @@ fn is_denied_node(id: &str, denied_nodes: &BTreeSet<String>) -> bool {
 }
 
 pub fn node_allowed(node: &str, scope: &AuthorizedScope, denied_nodes: &BTreeSet<String>) -> bool {
-    use crate::model::NodeId;
     if scope.is_unrestricted() {
         return true;
     }
@@ -269,6 +266,47 @@ fn detail_tokens_allowed(
     true
 }
 
+/// Replaces a detail that names something hidden.
+const HIDDEN_DETAIL: &str = "mentions something outside your grants";
+
+/// The gaps stored with a row that the caller may see, as the caller may see them.
+///
+/// A gap about something hidden is dropped, so that it looks as if it did not exist. A gap in one
+/// of the caller's own repos always stays, because without it an incomplete answer would look
+/// complete: only its detail is withheld. Evidence rows cover many repos, so theirs is dropped.
+fn visible_gaps<'a>(
+    row: &'a Value,
+    scope: &'a AuthorizedScope,
+    denied_nodes: &'a BTreeSet<String>,
+    denied_repos: &'a BTreeSet<String>,
+) -> impl Iterator<Item = Gap> + 'a {
+    let repo = row.get("repo").and_then(Value::as_str).unwrap_or("");
+    let own = !is_evidence_row(row);
+    let gaps = row.get("gaps").and_then(Value::as_array);
+    gaps.into_iter().flatten().filter_map(move |g| {
+        let mut gap = serde_json::from_value::<Gap>(g.clone()).ok()?;
+        let about_own = own && {
+            let target = gap.target.strip_prefix(repo);
+            target.is_some_and(|rest| rest.starts_with(':'))
+                || (matches!(
+                    NodeId::parse(&gap.target),
+                    NodeId::Repo(_) | NodeId::File(_)
+                ) && node_allowed(&gap.target, scope, denied_nodes))
+        };
+        if about_own {
+            if !text_allowed(&gap.detail, scope, denied_nodes, denied_repos) {
+                gap.detail = HIDDEN_DETAIL.to_string();
+            }
+            return Some(gap);
+        }
+        gap_allowed(&gap, scope, denied_nodes, denied_repos).then_some(gap)
+    })
+}
+
+/// Whether a caller may see a gap that comes from data about many repos.
+///
+/// Do not use this for gaps that a query finds in what the caller can already see. A name there
+/// may match a hidden repo by chance, and dropping the gap would tell the caller that it exists.
 fn gap_allowed(
     gap: &Gap,
     scope: &AuthorizedScope,
@@ -279,28 +317,30 @@ fn gap_allowed(
         return true;
     }
     let target_dec = decode_fixed(&gap.target);
-    let detail_dec = decode_fixed(&gap.detail);
-    if [&gap.target, &target_dec, &gap.detail, &detail_dec]
+    [&gap.target, &target_dec].into_iter().all(|target| {
+        !scope.mentions_denied_repo(target) && node_allowed(target, scope, denied_nodes)
+    }) && !denied_repos.iter().any(|r| decode_fixed(r) == target_dec)
+        && text_allowed(&gap.detail, scope, denied_nodes, denied_repos)
+}
+
+/// Whether free text names nothing that is hidden from the caller.
+fn text_allowed(
+    text: &str,
+    scope: &AuthorizedScope,
+    denied_nodes: &BTreeSet<String>,
+    denied_repos: &BTreeSet<String>,
+) -> bool {
+    if scope.is_unrestricted() {
+        return true;
+    }
+    let decoded = decode_fixed(text);
+    let names_denied = |d: &String| {
+        !d.is_empty() && (text.contains(d.as_str()) || decoded.contains(&decode_fixed(d)))
+    };
+    [text, &decoded]
         .into_iter()
-        .any(|text| scope.mentions_denied_repo(text))
-    {
-        return false;
-    }
-    if denied_repos
-        .iter()
-        .any(|r| r == &gap.target || decode_fixed(r) == target_dec)
-        || !node_allowed(&gap.target, scope, denied_nodes)
-        || !node_allowed(&target_dec, scope, denied_nodes)
-    {
-        return false;
-    }
-    if denied_nodes.iter().chain(denied_repos.iter()).any(|d| {
-        !d.is_empty() && (gap.detail.contains(d.as_str()) || detail_dec.contains(&decode_fixed(d)))
-    }) {
-        return false;
-    }
-    detail_tokens_allowed(&gap.detail, scope, denied_nodes)
-        && detail_tokens_allowed(&detail_dec, scope, denied_nodes)
+        .all(|t| !scope.mentions_denied_repo(t) && detail_tokens_allowed(t, scope, denied_nodes))
+        && !denied_nodes.iter().chain(denied_repos).any(names_denied)
 }
 
 pub(crate) fn edge_allowed(
@@ -934,18 +974,9 @@ impl<'a> Investigation<'a> {
                 batches.push(bid.to_string());
             }
             let mut row_had_gap = false;
-            for g in r
-                .get("gaps")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Ok(gap) = serde_json::from_value::<Gap>(g.clone()) {
-                    if gap_allowed(&gap, &scope, &denied_nodes, &denied_repos) {
-                        row_had_gap = true;
-                        gaps.insert(gap);
-                    }
-                }
+            for gap in visible_gaps(r, &scope, &denied_nodes, &denied_repos) {
+                row_had_gap = true;
+                gaps.insert(gap);
             }
             if is_evidence_row(r) {
                 continue;
@@ -2234,9 +2265,7 @@ impl<'a> Investigation<'a> {
             sym,
             format!("possible unlinked {role}: {shown}{extra}"),
         );
-        if gap_allowed(&gap, &self.scope, &self.denied_nodes, &self.denied_repos) {
-            self.gaps.insert(gap);
-        }
+        self.gaps.insert(gap);
     }
 
     /// Check skipped unindexed source files for possible references to `sym` (PR 5
@@ -2390,9 +2419,7 @@ impl<'a> Investigation<'a> {
             }
         }
         for gap in to_insert {
-            if gap_allowed(&gap, &self.scope, &self.denied_nodes, &self.denied_repos) {
-                self.gaps.insert(gap);
-            }
+            self.gaps.insert(gap);
         }
         Ok(())
     }
@@ -2440,9 +2467,7 @@ impl<'a> Investigation<'a> {
                 sym,
                 "anonymous TypeScript object/type literal symbol cannot be proven structurally complete",
             );
-            if gap_allowed(&gap, &self.scope, &self.denied_nodes, &self.denied_repos) {
-                self.gaps.insert(gap);
-            }
+            self.gaps.insert(gap);
             return Ok(());
         }
         // Rule 4B: TS property (ends with `.` and not `().`).
@@ -2491,9 +2516,7 @@ impl<'a> Investigation<'a> {
                         "possible unlinked object-literal property `{prop_name}` in referencing file"
                     ),
                 );
-                if gap_allowed(&gap, &self.scope, &self.denied_nodes, &self.denied_repos) {
-                    self.gaps.insert(gap);
-                }
+                self.gaps.insert(gap);
                 return Ok(());
             }
             if m.symbol.ends_with('#') && m.join_key != enc_jk && hop2_types.len() < 32 {
@@ -2537,9 +2560,7 @@ impl<'a> Investigation<'a> {
                         "possible unlinked object-literal property `{prop_name}` in 2-hop referencing file"
                     ),
                 );
-                if gap_allowed(&gap, &self.scope, &self.denied_nodes, &self.denied_repos) {
-                    self.gaps.insert(gap);
-                }
+                self.gaps.insert(gap);
                 return Ok(());
             }
         }
@@ -2703,7 +2724,9 @@ impl<'a> Investigation<'a> {
             "scope_restricted": !self.scope.is_unrestricted(),
             "gaps": gaps,
         });
-        if let Some(exec) = self.store.execution_stats() {
+        if let Some(mut exec) = self.store.execution_stats() {
+            exec.decoded_targets
+                .retain(|[repo, _]| self.scope.allows_repo(repo));
             obj["execution"] = json!(exec);
         }
         obj
