@@ -346,48 +346,48 @@ pub fn resolve_refs_paged(
             "symbol": symbol,
             "definition": def_loc,
         }));
-        if crate::model::parse_scip_symbol(symbol).is_some_and(|p| p.scheme == "scip-typescript") {
-            if work.definitions.get(symbol).is_some_and(Option::is_some) {
-                let defs_raw = work.store.lookup(
-                    &work.scip_batches,
-                    std::slice::from_ref(symbol),
-                    false,
-                    Some(&["defined_in"]),
-                    64,
-                )?;
-                let same_file_defs: Vec<(String, Edge)> = defs_raw
-                    .into_iter()
-                    .filter(|(_, e)| {
-                        e.src == *symbol
-                            && crate::engine::edge_allowed(e, &work.scope, &work.denied_nodes)
-                    })
-                    .collect();
-                if same_file_defs.len() > 1 {
-                    for (b, e) in same_file_defs {
-                        if let Some(arr) = e.proof.get("range").and_then(Value::as_array) {
-                            if arr.len() == 4 {
-                                let start =
-                                    (arr[0].as_i64().unwrap_or(-1), arr[1].as_i64().unwrap_or(-1));
-                                let end =
-                                    (arr[2].as_i64().unwrap_or(-1), arr[3].as_i64().unwrap_or(-1));
-                                if start <= cursor && cursor < end {
-                                    continue;
-                                }
+        if crate::model::parse_scip_symbol(symbol).is_some_and(|p| p.scheme == "scip-typescript")
+            && work.definitions.get(symbol).is_some_and(Option::is_some)
+        {
+            let defs_raw = work.store.lookup(
+                &work.scip_batches,
+                std::slice::from_ref(symbol),
+                false,
+                Some(&["defined_in"]),
+                64,
+            )?;
+            let same_file_defs: Vec<(String, Edge)> = defs_raw
+                .into_iter()
+                .filter(|(_, e)| {
+                    e.src == *symbol
+                        && crate::engine::edge_allowed(e, &work.scope, &work.denied_nodes)
+                })
+                .collect();
+            if same_file_defs.len() > 1 {
+                for (b, e) in same_file_defs {
+                    if let Some(arr) = e.proof.get("range").and_then(Value::as_array) {
+                        if arr.len() == 4 {
+                            let start =
+                                (arr[0].as_i64().unwrap_or(-1), arr[1].as_i64().unwrap_or(-1));
+                            let end =
+                                (arr[2].as_i64().unwrap_or(-1), arr[3].as_i64().unwrap_or(-1));
+                            if start <= cursor && cursor < end {
+                                continue;
                             }
                         }
-                        let rkey = e
-                            .proof
-                            .get("range")
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
-                        if !seen_refs.insert((b.clone(), e.dst.clone(), symbol.clone(), rkey)) {
-                            continue;
-                        }
-                        let mut loc = location(work, &b, &e);
-                        loc["symbol"] = json!(symbol);
-                        loc["relation"] = json!("overload");
-                        rows_out.push((RefsCursorKey::from_loc(&loc), loc));
                     }
+                    let rkey = e
+                        .proof
+                        .get("range")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    if !seen_refs.insert((b.clone(), e.dst.clone(), symbol.clone(), rkey)) {
+                        continue;
+                    }
+                    let mut loc = location(work, &b, &e);
+                    loc["symbol"] = json!(symbol);
+                    loc["relation"] = json!("overload");
+                    rows_out.push((RefsCursorKey::from_loc(&loc), loc));
                 }
             }
         }
