@@ -2,7 +2,7 @@
 
 use crate::model::{part, sha256_hex, Batch, ConfinedDir, Edge, Gap, LinchpinError, Result};
 use packageurl::PackageUrl;
-use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde_json::{json, Value};
@@ -119,23 +119,50 @@ fn npm_purl(name: &str, version: &str) -> Result<String> {
     require_purl(Some(&format!("pkg:npm/{encoded}@{version}")), Some(version))
 }
 
-fn parse_npm_node(node: &Value, proof: &Value, out: &mut Batch) -> Option<String> {
-    if node.get("extraneous").and_then(Value::as_bool) == Some(true) {
+/// The package name in a registry address, such as `@acme/ui` in
+/// `https://registry.npmjs.org/@acme/ui/-/ui-3.0.0.tgz`.
+fn npm_name_from_registry(resolved: &str) -> Option<String> {
+    let address = url::Url::parse(resolved).ok()?;
+    let (package, _) = address.path().split_once("/-/")?;
+    let package = percent_decode_str(package).decode_utf8().ok()?;
+    let (before, name) = package.rsplit_once('/')?;
+    let scope = before.rsplit('/').next().filter(|s| s.starts_with('@'));
+    match scope {
+        Some(scope) => Some(format!("{scope}/{name}")),
+        None => Some(name.to_string()).filter(|n| !n.is_empty()),
+    }
+}
+
+/// Reads one package from `npm ls --json`. `label` is the name its parent uses, which can be an
+/// alias, so it only ever names a gap. npm leaves out the real name unless `--long` is given.
+fn parse_npm_node(node: &Value, label: &str, proof: &Value, out: &mut Batch) -> Option<String> {
+    let flag = |key: &str| node.get(key).and_then(Value::as_bool) == Some(true);
+    // npm writes `{}` for an optional package that isn't installed on this system.
+    if flag("extraneous") || node.as_object().is_some_and(|o| o.is_empty()) {
         return None;
     }
-    let name = node.get("name").and_then(Value::as_str)?;
-    let version = node.get("version").and_then(Value::as_str)?;
-    let src = match npm_purl(name, version) {
-        Ok(p) => p,
-        Err(err) => {
-            out.gaps
-                .push(Gap::new("unresolved_package", name, err.to_string()));
-            return None;
+    let name = match jstr(node, "name") {
+        Some(name) => Some(name.to_string()),
+        None => jstr(node, "resolved").and_then(npm_name_from_registry),
+    };
+    let src = match (name.as_deref(), jstr(node, "version")) {
+        _ if flag("missing") => Err("npm lists it as missing".to_string()),
+        (None, _) => Err("npm gave no package name. Use `npm ls --all --json --long`".to_string()),
+        (_, None) => Err("npm gave no version".to_string()),
+        (Some(name), Some(version)) => npm_purl(name, version).map_err(|e| e.to_string()),
+    };
+    let src = match src {
+        Ok(purl) => Some(purl),
+        Err(why) => {
+            let target = name.as_deref().unwrap_or(label);
+            out.gaps.push(Gap::new("unresolved_package", target, why));
+            None
         }
     };
     if let Some(deps) = node.get("dependencies").and_then(Value::as_object) {
-        for dep in deps.values() {
-            if let Some(dst) = parse_npm_node(dep, proof, out) {
+        for (label, dep) in deps {
+            let dst = parse_npm_node(dep, label, proof, out);
+            if let (Some(src), Some(dst)) = (&src, dst) {
                 let mut edge_proof = proof.clone();
                 edge_proof["source"] = json!("npm-ls");
                 out.edges
@@ -143,7 +170,7 @@ fn parse_npm_node(node: &Value, proof: &Value, out: &mut Batch) -> Option<String
             }
         }
     }
-    Some(src)
+    src
 }
 
 fn parse_bazel(data: &[u8], workspace: &str, proof: &Value, out: &mut Batch) -> Result<()> {
@@ -501,7 +528,7 @@ fn read_build(cfg: &Value, root: &Path) -> Result<Batch> {
     if let Some(npm_path) = obj.get("npm").and_then(Value::as_str) {
         let (bytes, proof) = read_artifact(root, npm_path)?;
         let doc: Value = serde_json::from_slice(&bytes)?;
-        parse_npm_node(&doc, &proof, &mut out);
+        parse_npm_node(&doc, npm_path, &proof, &mut out);
     }
     if let Some(bazel_path) = obj.get("bazel").and_then(Value::as_str) {
         let ws = obj
