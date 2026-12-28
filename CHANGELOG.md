@@ -8,6 +8,7 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 - Added `linchpin load`. It fetches Go repositories, makes a map of each module, works out which version of each other they use, and loads everything, older versions included. Run it again to pick up new commits.
 - Added text search. `search --mode text` and `--mode regex` find lines in every file of the repositories that `load` fetched, at the commits it loaded. No other server is needed.
 - **Breaking:** removed `--zoekt` and the `zoekt` field of `search`, which needed a Zoekt server that you ran yourself. Use `--mode text`. Databases from earlier versions are refused with a message to load again.
+- Added `linchpin activity`, also as an MCP tool and `POST /v1/activity`. For a repository or file it shows the latest changes, their pull requests, the issues those closed, open issues about a name, and build results. It reads them from github.com when you ask, and says what it couldn't read.
 - Targets of a version 2 manifest can each name their own `host`.
 - Added `partial_files` to manifest targets: files that the map covers only in part, because a dependency was missing or the code didn't compile. Answers mention them when they matter.
 - Fixed unread Go files in folders named `build`, `dist` or `target`. They were passed over, so an answer could be called complete without them.

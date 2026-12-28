@@ -155,6 +155,8 @@ Add Linchpin to your agent's MCP settings as shown in the [README](../README.md#
 
 > The linchpin tools know where our code is, who uses it and what depends on it. Use view `main`. Our repositories are `acme/pricing` and `acme/shop`. `refs` takes a file, line and column.
 
+An agent can also ask why code is the way it is: which pull requests changed a file, which issues they closed, and whether the builds passed. That comes from GitHub, so put a `GITHUB_TOKEN` that can only read next to `LINCHPIN_DB` in the settings. The [reference](reference.md#see-what-happened-around-code) shows the answer.
+
 ## 6. Add packages, security notices and services
 
 This part is optional. The [reference](reference.md#packages-security-notices-and-services) says which files Linchpin reads and what you can ask about them.

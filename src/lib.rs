@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod activity;
 pub mod api;
 pub mod artifact_store;
 pub mod auth;
