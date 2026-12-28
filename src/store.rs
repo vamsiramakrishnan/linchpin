@@ -403,11 +403,39 @@ fn ensure_schema(conn: &mut Connection) -> Result<()> {
 
 /// Record the names a manifest gives its repos. A name that another repo had moves to the new
 /// one. The old row stays, so the old repo's past names can still be hidden from callers.
+///
+/// A name moves one way only. Grants follow names, so if an old manifest took one back, callers
+/// granted the repo that has it now would see the other repo instead.
 fn save_repos(conn: &Connection, manifest: &Value) -> Result<()> {
     let Some(repos) = manifest.get("repos") else {
         return Ok(());
     };
     for r in Vec::<RepoRecord>::deserialize(repos)? {
+        let taken: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM repo_aliases
+                            WHERE host = ?1 AND path = ?2 AND repo_key <> ?3 AND active = 1)",
+            params![r.host, r.path, r.repo_key],
+            |row| row.get(0),
+        )?;
+        let had_it: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM repo_aliases
+                            WHERE host = ?1 AND path = ?2 AND repo_key = ?3)",
+            params![r.host, r.path, r.repo_key],
+            |row| row.get(0),
+        )?;
+        let name = RepoName::new(&r.host, &r.path)?;
+        // Without an ID, a name always gives the same key. So another repo that has it has an ID.
+        if taken && r.host_repo_id.is_none() {
+            return Err(LinchpinError::Usage(format!(
+                "{name} was ingested with a host_repo_id. Give it in this manifest too"
+            )));
+        }
+        if taken && had_it {
+            return Err(LinchpinError::Usage(format!(
+                "{name} is the name of another repo now. If this manifest is old, use the \
+                 name the repo has today"
+            )));
+        }
         conn.execute(
             "INSERT INTO repos(repo_key, host, host_repo_id, path) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(repo_key) DO UPDATE SET path = excluded.path",

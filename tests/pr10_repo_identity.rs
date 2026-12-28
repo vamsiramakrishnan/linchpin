@@ -505,6 +505,101 @@ fn a_repo_that_takes_over_a_name_starts_afresh() {
 }
 
 #[test]
+fn a_repo_that_gains_an_id_replaces_its_old_rows() {
+    let calls = |f: &Fixture, view: &str| {
+        let used = ask(&f.store, view, Operation::Reverse, QUOTE, &everyone()).unwrap();
+        assert_eq!(used["coverage"], "indexed_scope", "{used}");
+        used["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "references")
+            .count()
+    };
+    let rows = |f: &Fixture, view: &str, repo: &str| {
+        let view = scoped_view(&f.store, view, &everyone()).unwrap();
+        let targets = view["targets"].as_array().unwrap();
+        targets.iter().filter(|t| t["repo"] == repo).count()
+    };
+    let f = Fixture::new();
+    let api = "github.com/acme/api";
+    let before = vec![pricing("acme/api", None), shop("acme/web", None, api)];
+    f.ingest("v1", "github.com", before, None);
+    let found = calls(&f, "v1");
+    assert!(found > 0);
+
+    // The caller's pin still means the same repo once that repo has an ID.
+    let api_with_id = vec![pricing("acme/api", Some("1"))];
+    f.ingest("v2", "github.com", api_with_id, Some("v1"));
+    assert_eq!(rows(&f, "v2", api), 1);
+    assert_eq!(calls(&f, "v2"), found);
+
+    // The caller gets an ID and stops calling `quote`.
+    let mut web = pricing("acme/web", Some("2"));
+    web["target"] = shop("acme/web", None, api)["target"].clone();
+    f.ingest("v3", "github.com", vec![web], Some("v2"));
+    assert_eq!(rows(&f, "v3", "github.com/acme/web"), 1);
+
+    // A later view may start from one made before the IDs.
+    let api_with_id = vec![pricing("acme/api", Some("1"))];
+    f.ingest("v4", "github.com", api_with_id, Some("v1"));
+    assert_eq!(rows(&f, "v4", api), 1);
+}
+
+#[test]
+fn a_target_left_out_when_a_repo_gains_an_id_is_reported() {
+    let f = Fixture::new();
+    let mut other = pricing("acme/api", None);
+    other["target"] = json!("other");
+    let before = vec![pricing("acme/api", None), other];
+    f.ingest("v1", "github.com", before, None);
+    let after = vec![pricing("acme/api", Some("1"))];
+    let out = f.ingest("v2", "github.com", after, Some("v1"));
+    assert_eq!(out["unindexed"], json!(["github.com/acme/api:other"]));
+}
+
+#[test]
+fn a_repo_with_an_id_must_keep_giving_it() {
+    let f = Fixture::new();
+    f.ingest(
+        "v1",
+        "github.com",
+        vec![pricing("acme/api", Some("1"))],
+        None,
+    );
+    let path = f.write("v2", "github.com", vec![pricing("acme/api", None)]);
+    let err = ingest(&f.store, &path, None).unwrap_err().to_string();
+    assert!(
+        err.contains("github.com/acme/api") && err.contains("host_repo_id"),
+        "{err}"
+    );
+    assert!(f.store.view("v2").is_err());
+}
+
+#[test]
+fn an_old_manifest_does_not_take_a_name_back() {
+    let f = Fixture::new();
+    let scope = grant(&["github.com/acme/tools"]);
+    // Repo 1 was `acme/tools`. It is `acme/secret` now, and repo 2 has the name.
+    let private = |name: &str| shop(name, Some("1"), "github.com/x/y");
+    f.ingest("old", "github.com", vec![private("acme/tools")], None);
+    let now = vec![private("acme/secret"), pricing("acme/tools", Some("2"))];
+    f.ingest("now", "github.com", now, None);
+    let before = scoped_view(&f.store, "now", &scope).unwrap();
+
+    let path = f.write("again", "github.com", vec![private("acme/tools")]);
+    let err = ingest(&f.store, &path, None).unwrap_err().to_string();
+    assert!(err.contains("github.com/acme/tools"), "{err}");
+    // The name of the repo that has it stays out of the message.
+    assert!(!err.contains("secret"), "{err}");
+    assert_eq!(scoped_view(&f.store, "now", &scope).unwrap(), before);
+
+    // Its facts can still be ingested under the name it has now.
+    f.ingest("again", "github.com", vec![private("acme/secret")], None);
+    assert_eq!(scoped_view(&f.store, "now", &scope).unwrap(), before);
+}
+
+#[test]
 fn a_pin_means_the_same_repo_whenever_that_repo_is_ingested() {
     let f = Fixture::new();
     f.ingest(

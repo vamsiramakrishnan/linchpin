@@ -138,6 +138,42 @@ impl RepoRecord {
     }
 }
 
+/// Repos that a manifest gives an ID for the first time: the key each had without one, and its
+/// key now.
+pub(crate) struct NewIds(BTreeMap<String, String>);
+
+impl NewIds {
+    pub fn new(records: &[RepoRecord]) -> Result<Self> {
+        let mut keys = BTreeMap::new();
+        for r in records.iter().filter(|r| r.host_repo_id.is_some()) {
+            let name = RepoName::new(&r.host, &r.path)?;
+            keys.insert(RepoRecord::new(&name, None).repo_key, r.repo_key.clone());
+        }
+        Ok(Self(keys))
+    }
+
+    /// Give a row of the view being extended the new keys. Otherwise the repo's old rows would
+    /// stay beside its new ones, and pins on it would no longer match.
+    pub fn apply(&self, row: &mut Value) {
+        let new = |key: &str| self.0.get(key).map_or(key, String::as_str).to_string();
+        if let Some(repo) = row["repo"].as_str().map(new) {
+            row["repo"] = json!(repo);
+        }
+        if let Some(pins) = row.get_mut("pins").and_then(Value::as_object_mut) {
+            *pins = std::mem::take(pins)
+                .into_iter()
+                .map(|(repo, spec)| {
+                    let spec = match spec.as_str().and_then(replaced_repo) {
+                        Some((repo, sha)) => json!(format!("replace:{}@{sha}", new(repo))),
+                        None => spec,
+                    };
+                    (new(&repo), spec)
+                })
+                .collect();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Names {
     current: RepoName,

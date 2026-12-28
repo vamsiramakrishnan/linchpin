@@ -5,7 +5,7 @@ use crate::model::{
     validate_edge_signature, validate_sha, Batch, Edge, Gap, LinchpinError, Result,
     SkippedFileRecord,
 };
-use crate::repos::{identify, IdentifiedManifest};
+use crate::repos::{identify, IdentifiedManifest, NewIds};
 use crate::runtime::read_runtime;
 use crate::scip::read_scip_bytes_with_docs;
 use crate::store::Store;
@@ -705,7 +705,7 @@ pub fn ingest(store: &dyn Store, manifest_path: &Path, base: Option<&str>) -> Re
         .and_then(Value::as_str)
         .ok_or_else(|| LinchpinError::Usage("manifest missing view name".to_string()))?;
     part(name)?;
-    let parent: Vec<Value> = match base {
+    let mut parent: Vec<Value> = match base {
         Some(b) => store.view(b)?["targets"]
             .as_array()
             .cloned()
@@ -718,6 +718,8 @@ pub fn ingest(store: &dyn Store, manifest_path: &Path, base: Option<&str>) -> Re
         records,
         directory,
     } = identify(&doc, store.repos()?)?;
+    let new_ids = NewIds::new(&records)?;
+    parent.iter_mut().for_each(|row| new_ids.apply(row));
     let mut updates: BTreeSet<String> = items
         .iter()
         .filter_map(|r| r.get("repo").and_then(Value::as_str).map(String::from))
