@@ -87,7 +87,7 @@ fn publish_diamond_view(store: &SQLiteStore, with_cycle: bool) {
         "ba".to_string(),
         Batch {
             edges: vec![
-                Edge::new(sym, "defined_in", "file:org/a/a.ts", json!({"line": 1})),
+                Edge::new(sym, "defined_in", "file:org/a//a.ts", json!({"line": 1})),
                 Edge::new(
                     "pkg:npm/%40org/a@1.0.0",
                     "built_from",
@@ -101,7 +101,7 @@ fn publish_diamond_view(store: &SQLiteStore, with_cycle: bool) {
     );
     let mut b_edges = vec![
         Edge::new(
-            "file:org/b/b.ts",
+            "file:org/b//b.ts",
             "references",
             sym,
             json!({"path": "b.ts"}),
@@ -141,7 +141,7 @@ fn publish_diamond_view(store: &SQLiteStore, with_cycle: bool) {
         Batch {
             edges: vec![
                 Edge::new(
-                    "file:org/c/c.ts",
+                    "file:org/c//c.ts",
                     "references",
                     sym,
                     json!({"path": "c.ts"}),
@@ -196,10 +196,10 @@ fn publish_diamond_view(store: &SQLiteStore, with_cycle: bool) {
         "version": 1,
         "view": view_name,
         "targets": [
-            target_row("org/a", "ba", vec!["file:org/a/a.ts"], json!({})),
-            target_row("org/b", bb_id, vec!["file:org/b/b.ts"], pin_a.clone()),
-            target_row("org/c", "bc", vec!["file:org/c/c.ts"], pin_a),
-            target_row("org/d", "bd", vec!["file:org/d/d.ts"], json!({})),
+            target_row("org/a", "ba", vec!["file:org/a//a.ts"], json!({})),
+            target_row("org/b", bb_id, vec!["file:org/b//b.ts"], pin_a.clone()),
+            target_row("org/c", "bc", vec!["file:org/c//c.ts"], pin_a),
+            target_row("org/d", "bd", vec!["file:org/d//d.ts"], json!({})),
         ],
     });
     store.publish(view_name, &manifest, &batches).unwrap();
@@ -915,7 +915,7 @@ fn overlay_reports_removed_for_deleted_export_vs_head() {
     store
         .publish(
             "ov",
-            &json!({"version": 1, "view": "ov", "targets": [target_row("org/r", "br", vec!["file:org/r/index.ts"], json!({}))]}),
+            &json!({"version": 1, "view": "ov", "targets": [target_row("org/r", "br", vec!["file:org/r//index.ts"], json!({}))]}),
             &BTreeMap::from([("br".to_string(), Batch::default())]),
         )
         .unwrap();
@@ -944,7 +944,7 @@ fn wave_orders_downstream_node_after_cycle() {
         "ca".to_string(),
         Batch {
             edges: vec![
-                Edge::new(sym, "defined_in", "file:org/a/a.ts", json!({"line": 1})),
+                Edge::new(sym, "defined_in", "file:org/a//a.ts", json!({"line": 1})),
                 Edge::new(
                     "pkg:npm/%40org/a@1.0.0",
                     "built_from",
@@ -961,7 +961,7 @@ fn wave_orders_downstream_node_after_cycle() {
         Batch {
             edges: vec![
                 Edge::new(
-                    "file:org/b/b.ts",
+                    "file:org/b//b.ts",
                     "references",
                     sym,
                     json!({"path": "b.ts"}),
@@ -1039,10 +1039,10 @@ fn wave_orders_downstream_node_after_cycle() {
                 "version": 1,
                 "view": "cyc2",
                 "targets": [
-                    target_row("org/a", "ca", vec!["file:org/a/a.ts"], json!({})),
-                    target_row("org/b", "cb", vec!["file:org/b/b.ts"], pin_a),
-                    target_row("org/c", "cc", vec!["file:org/c/c.ts"], json!({})),
-                    target_row("org/d", "cd", vec!["file:org/d/d.ts"], json!({})),
+                    target_row("org/a", "ca", vec!["file:org/a//a.ts"], json!({})),
+                    target_row("org/b", "cb", vec!["file:org/b//b.ts"], pin_a),
+                    target_row("org/c", "cc", vec!["file:org/c//c.ts"], json!({})),
+                    target_row("org/d", "cd", vec!["file:org/d//d.ts"], json!({})),
                 ]
             }),
             &batches,

@@ -7,6 +7,7 @@ use crate::model::{
     canonical, digest, file_id, repo_id, scip_descriptor_tail, sha256_hex, ConfinedDir, Gap,
     LinchpinError, Result,
 };
+use crate::repos::RepoDirectory;
 use crate::search::resolve_refs;
 use crate::store::Store;
 use crate::syntax::extract_behavioral_guards;
@@ -65,25 +66,35 @@ fn range_1based(proof: &Value, i: usize) -> i64 {
         + 1
 }
 
-fn find_file_owner(work: &Investigation<'_>, spec: &str) -> Option<(String, String)> {
+/// The repo and path that `<repo>/<path>` or `<repo>//<path>` names. Repo names can nest, so a
+/// single slash can fit two repos. That is reported as a gap, not guessed.
+fn find_file_owner(work: &mut Investigation<'_>, spec: &str) -> Option<(String, String)> {
+    let mut owners = BTreeSet::new();
     for row in work.rows.values() {
         if row.get("status").and_then(Value::as_str) != Some("indexed") {
             continue;
         }
         let repo = row.get("repo").and_then(Value::as_str).unwrap_or("");
-        if let Some(rel) = spec.strip_prefix(&format!("{repo}/")) {
-            if let Ok(fid) = file_id(repo, rel) {
-                if row
-                    .get("files")
-                    .and_then(Value::as_object)
-                    .is_some_and(|m| m.contains_key(&fid))
-                {
-                    return Some((repo.to_string(), rel.to_string()));
-                }
+        let files = row.get("files").and_then(Value::as_object);
+        for name in work.names.spellings(repo) {
+            let Some(rest) = spec.strip_prefix(&format!("{name}/")) else {
+                continue;
+            };
+            let rel = rest.strip_prefix('/').unwrap_or(rest);
+            if file_id(repo, rel).is_ok_and(|id| files.is_some_and(|m| m.contains_key(&id))) {
+                owners.insert((repo.to_string(), rel.to_string()));
             }
         }
     }
-    None
+    if owners.len() > 1 {
+        work.gaps.insert(Gap::new(
+            "AMBIGUOUS_FOCUS",
+            spec,
+            "path fits more than one repository, write it as repo//path",
+        ));
+        return None;
+    }
+    owners.pop_first()
 }
 
 fn resolve_hash_focus(work: &mut Investigation<'_>, spec: &str) -> Result<Option<String>> {
@@ -234,7 +245,11 @@ fn load_design_docs(workspace_root: Option<&Path>, symbol_hint: &str) -> Vec<Str
     hits
 }
 
-fn mapped_checks(policy_path: Option<&Path>, repos: &[String]) -> Vec<String> {
+fn mapped_checks(
+    policy_path: Option<&Path>,
+    names: &RepoDirectory,
+    repos: &[String],
+) -> Vec<String> {
     let Some(doc) = policy_path
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
@@ -259,9 +274,9 @@ fn mapped_checks(policy_path: Option<&Path>, repos: &[String]) -> Vec<String> {
     if let Some(repo_tbl) = doc.get("repos").and_then(toml::Value::as_table) {
         for repo in repos {
             for name in repo_tbl
-                .get(repo)
-                .and_then(toml::Value::as_array)
-                .into_iter()
+                .iter()
+                .filter(|(name, _)| names.key(name) == *repo)
+                .filter_map(|(_, checks)| checks.as_array())
                 .flatten()
                 .filter_map(toml::Value::as_str)
             {
@@ -397,7 +412,7 @@ pub fn capsule(
                                 "PIN_MISMATCH"
                             };
                             pins_map.insert(
-                                c_repo.clone(),
+                                work.names.name(&c_repo),
                                 json!({
                                     "repo": c_repo, "provider": def_repo, "pinned_sha": pin, "provider_sha": def_sha,
                                     "status": status,
@@ -420,7 +435,7 @@ pub fn capsule(
                                 for (_, e) in &ctor_raw {
                                     if crate::engine::edge_allowed(
                                         e,
-                                        work.scope,
+                                        &work.scope,
                                         &work.denied_nodes,
                                     ) {
                                         work.definitions
@@ -542,7 +557,7 @@ pub fn capsule(
         .as_deref()
         .map(|s| scip_descriptor_tail(s).trim_end_matches("()."))
         .unwrap_or(opts.focus);
-    let mut payload = json!({
+    let payload = json!({
         "view": opts.view,
         "focus": opts.focus,
         "symbol": first_symbol,
@@ -555,10 +570,12 @@ pub fn capsule(
         "verified_callers": if wanted.contains("callers") { callers } else { Vec::new() },
         "pins": if wanted.contains("pins") { pins_map.into_values().collect::<Vec<_>>() } else { Vec::new() },
         "design_docs": if wanted.contains("design_invariants") { load_design_docs(opts.workspace_root, sym_hint) } else { Vec::new() },
-        "mapped_checks": if wanted.contains("tests") { mapped_checks(opts.presubmit_policy, &repos) } else { Vec::new() },
+        "mapped_checks": if wanted.contains("tests") { mapped_checks(opts.presubmit_policy, &work.names, &repos) } else { Vec::new() },
         "blind_spots": blind_spots,
         "gaps": gaps,
     });
+    // The budget and the digest both describe the answer as printed.
+    let mut payload = work.names.render(payload);
     fit_token_budget(&mut payload, opts.max_tokens);
     if payload["truncated"].as_bool() == Some(true)
         && payload["coverage"].as_str() == Some("indexed_scope")
@@ -583,12 +600,12 @@ fn infer_overlay_repo(work: &Investigation<'_>, rel_paths: &[String]) -> Result<
                 .is_some_and(|fid| files.is_some_and(|m| m.contains_key(&fid)))
         });
         if all_present {
-            cands.insert(repo.to_string());
+            cands.insert(work.names.name(repo));
         }
     }
     let mut it = cands.iter().cloned();
     if let (Some(only), None) = (it.next(), it.next()) {
-        return Ok(only);
+        return Ok(work.names.key(&only));
     }
     Err(LinchpinError::Usage(format!(
         "cannot uniquely infer repo for {rel_paths:?}; found {cands:?}"
@@ -714,7 +731,7 @@ fn analyze_dirty_file(
             let consumer = work.rows[&r_bid]["repo"].as_str().unwrap_or("");
             if consumer != target_repo {
                 acc.exposed
-                    .entry(consumer.to_string())
+                    .entry(work.names.name(consumer))
                     .or_default()
                     .insert(r_edge.proof["path"].as_str().unwrap_or("").to_string());
             }
@@ -752,7 +769,7 @@ pub fn overlay(
     }
     let mut work = Investigation::open(store, opts.base_view, 500, scope)?;
     let target_repo = match opts.repo {
-        Some(r) => r.to_string(),
+        Some(r) => work.names.key(r),
         None => infer_overlay_repo(&work, opts.dirty_paths)?,
     };
     let bids = indexed_batches(&work, &target_repo)?;
@@ -798,7 +815,7 @@ pub fn overlay(
             })
         })
         .collect();
-    Ok(json!({
+    Ok(work.names.render(json!({
         "overlay_id": ov_id,
         "base_view": opts.base_view,
         "repo": target_repo,
@@ -810,7 +827,7 @@ pub fn overlay(
         "coverage": summary["coverage"],
         "gaps": summary["gaps"],
         "recommended_next_call": format!("linchpin check rebuild --overlay {ov_id}"),
-    }))
+    })))
 }
 
 pub struct WaveOptions<'a> {
@@ -1105,12 +1122,12 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
         "wave": 1, "repo": provider_repo, "kind": "additive_api", "max_lines": opts.max_lines_per_pr,
         "proof": format!("Backwards-compatible additive change for intent={}", opts.intent),
     })];
-    let mut ordered: Vec<(usize, &String)> = consumers
+    let mut ordered: Vec<(usize, String, &String)> = consumers
         .iter()
-        .map(|c| (layer.get(c).copied().unwrap_or(1), c))
+        .map(|c| (layer.get(c).copied().unwrap_or(1), work.names.name(c), c))
         .collect();
     ordered.sort();
-    for (hop, consumer) in ordered {
+    for (hop, _, consumer) in ordered {
         let (files, count) = by_repo
             .get(consumer)
             .map(|(fs, cnt)| (fs.iter().cloned().collect::<Vec<_>>(), *cnt))
@@ -1131,12 +1148,12 @@ pub fn wave(store: &dyn Store, opts: &WaveOptions<'_>, scope: &AuthorizedScope) 
         "wave": retire_wave, "repo": provider_repo, "kind": "retire_deprecated", "max_lines": opts.max_lines_per_pr,
         "gate": format!("UNLOCKED_WHEN certified_refs({symbol}) == 0 && gaps == 0"), "blocked_by_gaps": blocked,
     }));
-    Ok(json!({
+    Ok(work.names.render(json!({
         "view": opts.view, "symbol": symbol, "provider_repo": provider_repo, "intent": opts.intent,
         "max_lines_per_pr": opts.max_lines_per_pr, "reach_repos": reach,
         "requires_design_doc": reach >= opts.design_doc_threshold,
         "coverage": summary["coverage"], "gaps": summary["gaps"], "waves": waves,
-    }))
+    })))
 }
 
 struct RuntimeRepos {
@@ -1317,7 +1334,7 @@ pub fn bisect(
         suspects.push((
             -score,
             hop_distance,
-            repo.clone(),
+            base_work.names.name(repo),
             json!({
                 "repo": repo,
                 "score": score,
@@ -1347,7 +1364,7 @@ pub fn bisect(
             all_gaps.push(g);
         }
     }
-    Ok(json!({
+    Ok(base_work.names.render(json!({
         "service": service,
         "fault_span": fault_span,
         "matched_spans": if head.spans.is_empty() { base.spans } else { head.spans },
@@ -1358,7 +1375,7 @@ pub fn bisect(
         "rollback_target": {"view": base_view, "commits": rollback_commits},
         "coverage": coverage,
         "gaps": all_gaps,
-    }))
+    })))
 }
 
 #[cfg(test)]

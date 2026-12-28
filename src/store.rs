@@ -5,6 +5,7 @@ use crate::model::{
     canonical, parse_scip_symbol, part, symbol_join_key, symbol_package_key, Batch, Edge, Gap,
     LinchpinError, Result,
 };
+use crate::repos::{RepoDirectory, RepoName, RepoRecord};
 use jiff::Timestamp;
 use r2d2::{ManageConnection, Pool};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -41,6 +42,8 @@ pub trait Store: Send + Sync {
         batches: &BTreeMap<String, Batch>,
     ) -> Result<()>;
     fn view(&self, name: &str) -> Result<Value>;
+    /// Every repo this store has seen, with all its names.
+    fn repos(&self) -> Result<RepoDirectory>;
     fn list_views(&self) -> Result<Vec<String>>;
     fn resolve_view_name(&self, name: &str) -> Result<String>;
     fn set_pointer(
@@ -255,9 +258,11 @@ impl SQLiteStore {
                 conn.execute_batch(mode)?;
                 Ok(())
             });
-        let first = manager.connect()?;
-        if !is_ro {
-            ensure_schema(&first)?;
+        let mut first = manager.connect()?;
+        if is_ro {
+            is_new_database(&first)?;
+        } else {
+            ensure_schema(&mut first)?;
         }
         let pool = Pool::builder()
             .max_size(8)
@@ -279,7 +284,7 @@ impl SQLiteStore {
             .build(manager)
             .map_err(|e| LinchpinError::Storage(format!("sqlite pool error: {e}")))?;
         ensure_schema(
-            &*pool
+            &mut *pool
                 .get()
                 .map_err(|e| LinchpinError::Storage(format!("sqlite pool error: {e}")))?,
         )?;
@@ -304,44 +309,61 @@ fn query_opt<T: rusqlite::types::FromSql>(
     Ok(conn.query_row(sql, [p], |r| r.get(0)).optional()?)
 }
 
-fn has_table(conn: &Connection, name: &str) -> bool {
-    matches!(
-        query_opt::<i64>(
-            conn,
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            name
-        ),
-        Ok(Some(_))
-    )
+/// Written to `PRAGMA user_version`. Raise it whenever stored IDs or tables change.
+const SCHEMA_VERSION: i64 = 2;
+
+/// Whether the database is new and needs its tables. One that another version wrote is refused:
+/// its IDs differ, so queries would miss facts without saying so.
+fn is_new_database(conn: &Connection) -> Result<bool> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == SCHEMA_VERSION {
+        return Ok(false);
+    }
+    let objects: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+    if version == 0 && objects == 0 {
+        return Ok(true);
+    }
+    Err(LinchpinError::Usage(format!(
+        "database has format {version}, this linchpin needs {SCHEMA_VERSION}. \
+         Move it away and ingest your manifests again"
+    )))
 }
 
-fn ensure_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY);
-         CREATE TABLE IF NOT EXISTS facts(
+fn ensure_schema(conn: &mut Connection) -> Result<()> {
+    if !is_new_database(conn)? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Another process may have created the tables while this one waited for the lock.
+    if !is_new_database(&tx)? {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "CREATE TABLE batches(id TEXT PRIMARY KEY);
+         CREATE TABLE facts(
              batch TEXT REFERENCES batches(id), src TEXT, kind TEXT, dst TEXT, proof TEXT,
              PRIMARY KEY (src, kind, dst, proof, batch)
          ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS inbound ON facts(dst, kind, src, batch);
-         CREATE TABLE IF NOT EXISTS symbol_join_keys(
+         CREATE INDEX inbound ON facts(dst, kind, src, batch);
+         CREATE TABLE symbol_join_keys(
              join_key TEXT NOT NULL,
              symbol TEXT NOT NULL,
              PRIMARY KEY (join_key, symbol)
          ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS views(name TEXT PRIMARY KEY, body TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS view_pointers(
+         CREATE TABLE views(name TEXT PRIMARY KEY, body TEXT NOT NULL);
+         CREATE TABLE view_pointers(
              alias TEXT PRIMARY KEY,
              view_name TEXT NOT NULL REFERENCES views(name),
              updated_at TEXT NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS pointer_history(
+         CREATE TABLE pointer_history(
              seq INTEGER PRIMARY KEY AUTOINCREMENT,
              alias TEXT NOT NULL,
              old_view TEXT,
              new_view TEXT NOT NULL,
              updated_at TEXT NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS symbol_meta(
+         CREATE TABLE symbol_meta(
              batch TEXT NOT NULL REFERENCES batches(id),
              join_key TEXT NOT NULL,
              symbol TEXT NOT NULL,
@@ -351,15 +373,16 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
              enclosing_type TEXT NOT NULL,
              method_name TEXT NOT NULL,
              embedded_types TEXT NOT NULL,
-             def_file TEXT NOT NULL DEFAULT '',
-             ast_hash TEXT NOT NULL DEFAULT '',
-             access_modifier TEXT NOT NULL DEFAULT '',
-             sig_truncated INTEGER NOT NULL DEFAULT 0,
+             def_file TEXT NOT NULL,
+             ast_hash TEXT NOT NULL,
+             access_modifier TEXT NOT NULL,
+             sig_truncated INTEGER NOT NULL,
              PRIMARY KEY (batch, join_key)
          ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS sm_enclosing ON symbol_meta(batch, enclosing_type);
-         CREATE INDEX IF NOT EXISTS sm_method ON symbol_meta(batch, method_name);
-         CREATE TABLE IF NOT EXISTS skipped_files(
+         CREATE INDEX sm_enclosing ON symbol_meta(batch, enclosing_type);
+         CREATE INDEX sm_file ON symbol_meta(batch, def_file);
+         CREATE INDEX sm_method ON symbol_meta(batch, method_name);
+         CREATE TABLE skipped_files(
              batch TEXT NOT NULL REFERENCES batches(id),
              path TEXT NOT NULL,
              language TEXT NOT NULL,
@@ -370,107 +393,58 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
              flags TEXT NOT NULL,
              PRIMARY KEY (batch, path)
          ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS batch_pkg_versions(
+         CREATE TABLE batch_pkg_versions(
              batch TEXT NOT NULL REFERENCES batches(id),
              scheme TEXT NOT NULL,
              manager TEXT NOT NULL,
              package_name TEXT NOT NULL,
              version TEXT NOT NULL,
              PRIMARY KEY (batch, scheme, manager, package_name, version)
-         ) WITHOUT ROWID;",
+         ) WITHOUT ROWID;
+         CREATE TABLE repos(
+             repo_key TEXT PRIMARY KEY,
+             host TEXT NOT NULL,
+             host_repo_id TEXT,
+             path TEXT NOT NULL,
+             UNIQUE (host, host_repo_id)
+         );
+         CREATE TABLE repo_aliases(
+             host TEXT NOT NULL,
+             path TEXT NOT NULL,
+             repo_key TEXT NOT NULL REFERENCES repos(repo_key),
+             active INTEGER NOT NULL,
+             PRIMARY KEY (host, path, repo_key)
+         ) WITHOUT ROWID;
+         CREATE UNIQUE INDEX one_holder ON repo_aliases(host, path) WHERE active = 1;",
     )?;
-    // Idempotent migration for pre-PR-6 symbol_meta tables.
-    let mut existing_cols = BTreeSet::new();
-    {
-        let mut stmt = conn.prepare("PRAGMA table_info(symbol_meta)")?;
-        let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
-        for n in names {
-            existing_cols.insert(n?);
-        }
-    }
-    for (col, ddl) in [
-        (
-            "def_file",
-            "ALTER TABLE symbol_meta ADD COLUMN def_file TEXT NOT NULL DEFAULT ''",
-        ),
-        (
-            "ast_hash",
-            "ALTER TABLE symbol_meta ADD COLUMN ast_hash TEXT NOT NULL DEFAULT ''",
-        ),
-        (
-            "access_modifier",
-            "ALTER TABLE symbol_meta ADD COLUMN access_modifier TEXT NOT NULL DEFAULT ''",
-        ),
-        (
-            "sig_truncated",
-            "ALTER TABLE symbol_meta ADD COLUMN sig_truncated INTEGER NOT NULL DEFAULT 0",
-        ),
-    ] {
-        if !existing_cols.contains(col) {
-            conn.execute_batch(ddl)?;
-        }
-    }
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS sm_file ON symbol_meta(batch, def_file);")?;
-    // Idempotent backfill for databases created before symbol_join_keys existed.
-    let has_keys: Option<i64> = conn
-        .query_row("SELECT 1 FROM symbol_join_keys LIMIT 1", [], |r| r.get(0))
-        .optional()?;
-    if has_keys.is_none() {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT src FROM facts WHERE src LIKE 'scip:%'
-             UNION
-             SELECT DISTINCT dst FROM facts WHERE dst LIKE 'scip:%'",
-        )?;
-        let syms: Vec<String> = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut ins = conn.prepare_cached(
-            "INSERT OR IGNORE INTO symbol_join_keys(join_key, symbol) VALUES (?1, ?2)",
-        )?;
-        for sym in syms {
-            ins.execute(params![symbol_join_key(&sym), sym])?;
-        }
-    }
-    // Idempotent backfill for databases created before batch_pkg_versions existed.
-    let has_pkg_vers: Option<i64> = conn
-        .query_row("SELECT 1 FROM batch_pkg_versions LIMIT 1", [], |r| r.get(0))
-        .optional()?;
-    if has_pkg_vers.is_none() {
-        let has_refs: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM facts WHERE kind = 'references' LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if has_refs.is_some() {
-            let mut stmt =
-                conn.prepare("SELECT DISTINCT batch, dst FROM facts WHERE kind = 'references'")?;
-            let rows: Vec<(String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut ins = conn.prepare_cached(
-                "INSERT OR IGNORE INTO batch_pkg_versions(batch, scheme, manager, package_name, version)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            let mut seen_pv = BTreeSet::new();
-            for (bid, dst) in rows {
-                if let (Some(pk), Some(parsed)) =
-                    (symbol_package_key(&dst), parse_scip_symbol(&dst))
-                {
-                    let key = (bid, pk.0, pk.1, pk.2, parsed.version.to_string());
-                    if seen_pv.insert(key.clone()) {
-                        ins.execute(params![key.0, key.1, key.2, key.3, key.4])?;
-                    }
-                }
-            }
-        }
-    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 
-fn has_pointer_table(conn: &Connection) -> bool {
-    has_table(conn, "view_pointers")
+/// Record the names a manifest gives its repos. A name that another repo had moves to the new
+/// one. The old row stays, so the old repo's past names can still be hidden from callers.
+fn save_repos(conn: &Connection, manifest: &Value) -> Result<()> {
+    let Some(repos) = manifest.get("repos") else {
+        return Ok(());
+    };
+    for r in Vec::<RepoRecord>::deserialize(repos)? {
+        conn.execute(
+            "INSERT INTO repos(repo_key, host, host_repo_id, path) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(repo_key) DO UPDATE SET path = excluded.path",
+            params![r.repo_key, r.host, r.host_repo_id, r.path],
+        )?;
+        conn.execute(
+            "UPDATE repo_aliases SET active = 0 WHERE host = ?1 AND path = ?2 AND repo_key <> ?3",
+            params![r.host, r.path, r.repo_key],
+        )?;
+        conn.execute(
+            "INSERT INTO repo_aliases(host, path, repo_key, active) VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT DO UPDATE SET active = 1",
+            params![r.host, r.path, r.repo_key],
+        )?;
+    }
+    Ok(())
 }
 
 fn verify_view_batches(conn: &Connection, view_name: &str) -> Result<()> {
@@ -547,9 +521,7 @@ impl Store for SQLiteStore {
         let body = canonical(manifest);
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if has_pointer_table(&tx)
-            && query_opt::<i64>(&tx, "SELECT 1 FROM view_pointers WHERE alias = ?", name)?.is_some()
-        {
+        if query_opt::<i64>(&tx, "SELECT 1 FROM view_pointers WHERE alias = ?", name)?.is_some() {
             return Err(LinchpinError::Usage(format!(
                 "immutable view name collides with existing pointer alias: {name:?}"
             )));
@@ -663,6 +635,7 @@ impl Store for SQLiteStore {
                 }
             }
         }
+        save_repos(&tx, manifest)?;
         tx.execute(
             "INSERT INTO views(name, body) VALUES (?, ?)",
             params![name, body],
@@ -675,15 +648,33 @@ impl Store for SQLiteStore {
         let conn = self.conn()?;
         let body = match query_opt::<String>(&conn, "SELECT body FROM views WHERE name = ?", name)? {
             Some(b) => Some(b),
-            None if has_pointer_table(&conn) => query_opt(
+            None => query_opt(
                 &conn,
                 "SELECT v.body FROM view_pointers p JOIN views v ON v.name = p.view_name WHERE p.alias = ?",
                 name,
             )?,
-            None => None,
         };
         body.map(|s| Ok(serde_json::from_str(&s)?))
             .unwrap_or_else(|| Err(LinchpinError::NotFound(name.to_string())))
+    }
+
+    fn repos(&self) -> Result<RepoDirectory> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT a.repo_key, a.host, a.path, a.active, a.path = r.path
+             FROM repo_aliases a JOIN repos r USING (repo_key)
+             ORDER BY a.repo_key, a.host, a.path",
+        )?;
+        let rows: Vec<(String, String, String, bool, bool)> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = RepoDirectory::default();
+        for (key, host, path, active, current) in rows {
+            out.add_alias(&key, RepoName::new(&host, &path)?, active, current);
+        }
+        Ok(out)
     }
 
     fn list_views(&self) -> Result<Vec<String>> {
@@ -700,15 +691,14 @@ impl Store for SQLiteStore {
         if let Some(n) = query_opt(&conn, "SELECT name FROM views WHERE name = ?", name)? {
             return Ok(n);
         }
-        if has_pointer_table(&conn) {
-            if let Some(n) = query_opt(
-                &conn,
-                "SELECT view_name FROM view_pointers WHERE alias = ?",
-                name,
-            )? {
-                return Ok(n);
-            }
+        if let Some(n) = query_opt(
+            &conn,
+            "SELECT view_name FROM view_pointers WHERE alias = ?",
+            name,
+        )? {
+            return Ok(n);
         }
+
         Err(LinchpinError::NotFound(name.to_string()))
     }
 
@@ -729,9 +719,6 @@ impl Store for SQLiteStore {
 
     fn get_pointer(&self, alias: &str) -> Result<PointerInfo> {
         let conn = self.conn()?;
-        if !has_pointer_table(&conn) {
-            return Err(LinchpinError::NotFound(alias.to_string()));
-        }
         let row: Option<(String, String, String)> = conn
             .query_row(
                 "SELECT alias, view_name, updated_at FROM view_pointers WHERE alias = ?",
@@ -797,7 +784,7 @@ impl Store for SQLiteStore {
         let side = if reverse { "dst" } else { "src" };
         let conn = self.conn()?;
         let mut expanded: BTreeSet<String> = nodes.iter().cloned().collect();
-        if nodes.iter().any(|n| n.starts_with("scip:")) && has_table(&conn, "symbol_join_keys") {
+        if nodes.iter().any(|n| n.starts_with("scip:")) {
             let keys: Vec<String> = nodes
                 .iter()
                 .filter(|n| n.starts_with("scip:"))
@@ -846,39 +833,24 @@ impl Store for SQLiteStore {
     fn batch_package_versions(&self, batch_id: &str) -> Result<PackageVersionsMap> {
         let conn = self.conn()?;
         let mut out = PackageVersionsMap::new();
-        if has_table(&conn, "batch_pkg_versions") {
-            let mut stmt = conn.prepare_cached(
-                "SELECT scheme, manager, package_name, version
+        let mut stmt = conn.prepare_cached(
+            "SELECT scheme, manager, package_name, version
                  FROM batch_pkg_versions
                  WHERE batch = ?1",
-            )?;
-            let rows = stmt.query_map([batch_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (scheme, manager, pkg_name, ver) = row?;
-                out.entry((scheme, manager, pkg_name))
-                    .or_default()
-                    .insert(ver);
-            }
-            return Ok(out);
-        }
-        let mut stmt = conn.prepare_cached(
-            "SELECT DISTINCT dst FROM facts WHERE batch = ?1 AND kind = 'references'",
         )?;
-        let syms = stmt.query_map([batch_id], |r| r.get::<_, String>(0))?;
-        for sym in syms {
-            let sym = sym?;
-            if let (Some(pk), Some(parsed)) = (symbol_package_key(&sym), parse_scip_symbol(&sym)) {
-                out.entry(pk)
-                    .or_default()
-                    .insert(parsed.version.to_string());
-            }
+        let rows = stmt.query_map([batch_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (scheme, manager, pkg_name, ver) = row?;
+            out.entry((scheme, manager, pkg_name))
+                .or_default()
+                .insert(ver);
         }
         Ok(out)
     }
@@ -898,7 +870,7 @@ impl Store for SQLiteStore {
                     .iter()
                     .all(|b| p.loaded_batches.contains(b))
             });
-            if !warm && has_table(&conn, "symbol_join_keys") {
+            if !warm {
                 let jk = symbol_join_key(symbol);
                 let mut q = conn.prepare_cached(
                     "SELECT DISTINCT batch FROM facts
@@ -949,9 +921,6 @@ impl Store for SQLiteStore {
             return Ok(Vec::new());
         }
         let conn = self.conn()?;
-        if !has_table(&conn, "symbol_meta") {
-            return Ok(Vec::new());
-        }
         let mut stmt = conn.prepare_cached(
             "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
                     embedded_types, def_file, ast_hash, access_modifier, sig_truncated
@@ -976,9 +945,6 @@ impl Store for SQLiteStore {
             return Ok(Vec::new());
         }
         let conn = self.conn()?;
-        if !has_table(&conn, "symbol_meta") {
-            return Ok(Vec::new());
-        }
         let mut stmt = conn.prepare_cached(
             "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
                     embedded_types, def_file, ast_hash, access_modifier, sig_truncated
@@ -1003,9 +969,6 @@ impl Store for SQLiteStore {
             return Ok(Vec::new());
         }
         let conn = self.conn()?;
-        if !has_table(&conn, "symbol_meta") {
-            return Ok(Vec::new());
-        }
         let mut stmt = conn.prepare_cached(
             "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
                     embedded_types, def_file, ast_hash, access_modifier, sig_truncated
@@ -1029,9 +992,6 @@ impl Store for SQLiteStore {
             return Ok(Vec::new());
         }
         let conn = self.conn()?;
-        if !has_table(&conn, "symbol_meta") {
-            return Ok(Vec::new());
-        }
         let mut stmt = conn.prepare_cached(
             "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
                     embedded_types, def_file, ast_hash, access_modifier, sig_truncated
@@ -1053,9 +1013,6 @@ impl Store for SQLiteStore {
             return Ok(Vec::new());
         }
         let conn = self.conn()?;
-        if !has_table(&conn, "symbol_meta") {
-            return Ok(Vec::new());
-        }
         let mut stmt = conn.prepare_cached(
             "SELECT batch, join_key, symbol, kind, signature, doc_sig, enclosing_type, method_name,
                     embedded_types, def_file, ast_hash, access_modifier, sig_truncated
@@ -1079,9 +1036,6 @@ impl Store for SQLiteStore {
             return Ok(Vec::new());
         }
         let conn = self.conn()?;
-        if !has_table(&conn, "skipped_files") {
-            return Ok(Vec::new());
-        }
         let mut stmt = conn.prepare_cached(
             "SELECT batch, path, language, reason, package_name, imports, identifiers, flags
              FROM skipped_files
@@ -1257,7 +1211,7 @@ mod tests {
         let sym = "scip:test pkg 1.0 a().";
         let batch = Batch {
             edges: vec![Edge::new(
-                "file:demo/a/index.ts",
+                "file:demo/a//index.ts",
                 "references",
                 sym,
                 json!({}),

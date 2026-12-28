@@ -16,7 +16,7 @@
     },
     {
       "type": "string",
-      "pattern": "^file:.+"
+      "pattern": "^file:(?:[^/]+/)*[^/]+//(?:[^/]+/)*[^/]+$"
     },
     {
       "type": "string",

@@ -148,10 +148,10 @@ fn pr8b_ts_class_new_constructor_refs_explicit_and_implicit_and_pins() {
     let imp_sym = "scip:scip-typescript npm @acme/lib 1.0.0 `lib.ts`/ImplicitBox#";
     let imp_ctor =
         "scip:scip-typescript npm @acme/lib 1.0.0 `lib.ts`/ImplicitBox#`<constructor>`().";
-    let f_lib = "file:acme/lib/lib.ts";
-    let f_app = "file:acme/app/app.ts";
-    let f_unpinned = "file:acme/unpinned/u.ts";
-    let f_secret = "file:acme/secret/s.ts";
+    let f_lib = "file:acme/lib//lib.ts";
+    let f_app = "file:acme/app//app.ts";
+    let f_unpinned = "file:acme/unpinned//u.ts";
+    let f_secret = "file:acme/secret//s.ts";
 
     let lib_edges = vec![
         Edge::new(
@@ -384,7 +384,7 @@ fn pr8b_ts_class_new_constructor_refs_explicit_and_implicit_and_pins() {
 #[test]
 fn pr8b_ts_sibling_implements_only_for_is_reference_true() {
     let store = SQLiteStore::open_memory().unwrap();
-    let f_ts = "file:acme/ts/drivers.ts";
+    let f_ts = "file:acme/ts//drivers.ts";
     let ts_iface = "scip:scip-typescript npm @acme/ts 1.0.0 `drivers.ts`/Driver#";
     let ts_iface_m = "scip:scip-typescript npm @acme/ts 1.0.0 `drivers.ts`/Driver#run().";
     let ts_a = "scip:scip-typescript npm @acme/ts 1.0.0 `drivers.ts`/ImplA#";
@@ -392,7 +392,7 @@ fn pr8b_ts_sibling_implements_only_for_is_reference_true() {
     let ts_b = "scip:scip-typescript npm @acme/ts 1.0.0 `drivers.ts`/ImplB#";
     let ts_b_m = "scip:scip-typescript npm @acme/ts 1.0.0 `drivers.ts`/ImplB#run().";
 
-    let f_go = "file:acme/go/drivers.go";
+    let f_go = "file:acme/go//drivers.go";
     let go_iface_m = "scip:scip-go gomod example.com/g v1.0.0 `example.com/g`/Runner#Run().";
     let go_a_m = "scip:scip-go gomod example.com/g v1.0.0 `example.com/g`/GoA#Run().";
     let go_b_m = "scip:scip-go gomod example.com/g v1.0.0 `example.com/g`/GoB#Run().";
@@ -740,13 +740,13 @@ fn pr8b_ts_anonymous_and_unlinked_object_literal_gaps_and_b5() {
     let db = db_path.to_str().unwrap();
     let store = SQLiteStore::open(db).unwrap();
 
-    let f_post = "file:acme/app/Post.ts";
-    let f_hop1 = "file:acme/app/hop1.ts";
-    let f_e2 = "file:acme/app/TestEntity2.ts";
-    let f_e1 = "file:acme/app/TestEntity1.ts";
-    let f_test = "file:acme/app/test.ts";
-    let f_anon = "file:acme/app/anon.ts";
-    let f_sec = "file:acme/secret/sec.ts";
+    let f_post = "file:acme/app//Post.ts";
+    let f_hop1 = "file:acme/app//hop1.ts";
+    let f_e2 = "file:acme/app//TestEntity2.ts";
+    let f_e1 = "file:acme/app//TestEntity1.ts";
+    let f_test = "file:acme/app//test.ts";
+    let f_anon = "file:acme/app//anon.ts";
+    let f_sec = "file:acme/secret//sec.ts";
 
     let s_post = "scip:scip-typescript npm @acme/app 1.0.0 `Post.ts`/Post#";
     let s_post_id = "scip:scip-typescript npm @acme/app 1.0.0 `Post.ts`/Post#id.";
@@ -1070,10 +1070,10 @@ fn pr8b_ts_anonymous_and_unlinked_object_literal_gaps_and_b5() {
 fn pr8b_ts_same_file_overloads_resolve_and_include_sibling_overloads_while_cross_file_stays_ambiguous(
 ) {
     let store = SQLiteStore::open_memory().unwrap();
-    let f_repo = "file:acme/app/Repo.ts";
-    let f_app = "file:acme/app/app.ts";
-    let f_a = "file:acme/app/a.ts";
-    let f_b = "file:acme/app/b.ts";
+    let f_repo = "file:acme/app//Repo.ts";
+    let f_app = "file:acme/app//app.ts";
+    let f_a = "file:acme/app//a.ts";
+    let f_b = "file:acme/app//b.ts";
     let s_save = "scip:scip-typescript npm @acme/app 1.0.0 `Repo.ts`/Repo#save().";
     let s_dup = "scip:scip-typescript npm @acme/app 1.0.0 `a.ts`/dup().";
 
@@ -1190,7 +1190,7 @@ fn pr8b_ts_same_file_overloads_resolve_and_include_sibling_overloads_while_cross
 #[test]
 fn pr8b_ts_structural_gaps_does_not_falsely_truncate_high_ref_types() {
     let store = SQLiteStore::open_memory().unwrap();
-    let f_big = "file:acme/app/BigType.ts";
+    let f_big = "file:acme/app//BigType.ts";
     let s_big = "scip:scip-typescript npm @acme/app 1.0.0 `BigType.ts`/BigType#";
     let s_clean = "scip:scip-typescript npm @acme/app 1.0.0 `BigType.ts`/BigType#clean.";
     let mut edges = vec![
@@ -1217,7 +1217,7 @@ fn pr8b_ts_structural_gaps_does_not_falsely_truncate_high_ref_types() {
     files.insert(f_big.to_string(), json!(FSHA));
     for i in 0..300usize {
         let path = format!("use_{i}.ts");
-        let fnode = format!("file:acme/app/{path}");
+        let fnode = format!("file:acme/app//{path}");
         files.insert(fnode.clone(), json!(FSHA));
         edges.push(Edge::new(
             "repo:acme/app",

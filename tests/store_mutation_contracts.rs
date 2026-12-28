@@ -26,6 +26,9 @@ impl Store for StubStore {
     fn view(&self, _: &str) -> Result<Value> {
         Ok(json!({}))
     }
+    fn repos(&self) -> Result<linchpin::repos::RepoDirectory> {
+        Ok(linchpin::repos::RepoDirectory::default())
+    }
     fn list_views(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
@@ -83,7 +86,7 @@ fn roaring_candidate_ref_batches_distinguishes_distinct_symbols() {
     });
     let b1 = Batch {
         edges: vec![Edge::new(
-            "file:demo/a/a.ts",
+            "file:demo/a//a.ts",
             "references",
             "scip:sym_a",
             json!({}),
@@ -93,7 +96,7 @@ fn roaring_candidate_ref_batches_distinguishes_distinct_symbols() {
     };
     let b2 = Batch {
         edges: vec![Edge::new(
-            "file:demo/b/b.ts",
+            "file:demo/b//b.ts",
             "references",
             "scip:sym_b",
             json!({}),
@@ -173,7 +176,7 @@ fn sqlite_store_open_enforces_uri_and_readonly_mode_flags() {
 }
 
 #[test]
-fn sqlite_store_handles_legacy_readonly_db_without_pointer_table() {
+fn a_database_from_an_older_version_is_refused_not_misread() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("legacy.sqlite");
     let conn = Connection::open(&db).unwrap();
@@ -193,20 +196,27 @@ fn sqlite_store_handles_legacy_readonly_db_without_pointer_table() {
     .unwrap();
     drop(conn);
 
-    let ro = SQLiteStore::open(&format!("file:{}?mode=ro", db.display())).unwrap();
-    assert!(ro.view("v1").is_ok());
-    assert!(matches!(
-        ro.view("missing"),
-        Err(LinchpinError::NotFound(_))
-    ));
-    assert!(matches!(
-        ro.get_pointer("live"),
-        Err(LinchpinError::NotFound(_))
-    ));
-    assert!(matches!(
-        ro.resolve_view_name("missing"),
-        Err(LinchpinError::NotFound(_))
-    ));
+    let before = std::fs::read(&db).unwrap();
+
+    for uri in [
+        format!("file:{}?mode=ro", db.display()),
+        db.display().to_string(),
+    ] {
+        let Err(LinchpinError::Usage(why)) = SQLiteStore::open(&uri) else {
+            panic!("{uri} was opened");
+        };
+        assert!(why.contains("ingest your manifests again"), "{why}");
+    }
+    let tables: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 3, "the refused database gained tables");
+    assert_eq!(std::fs::read(&db).unwrap().len(), before.len());
 }
 
 #[test]
@@ -295,7 +305,7 @@ fn artifact_store_reads_supply_runtime_layers_filters_prefixes_and_reports_extra
     let _ = store
         .lookup(
             &all_bids,
-            &["file:demo/shop/checkout.ts".to_string()],
+            &["file:demo/shop//checkout.ts".to_string()],
             false,
             None,
             10,

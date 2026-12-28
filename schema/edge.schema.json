@@ -69,7 +69,7 @@
         },
         "src": {
           "type": "string",
-          "pattern": "^file:.+"
+          "pattern": "^file:(?:[^/]+/)*[^/]+//(?:[^/]+/)*[^/]+$"
         },
         "dst": {
           "type": "string",
@@ -88,7 +88,7 @@
         },
         "dst": {
           "type": "string",
-          "pattern": "^file:.+"
+          "pattern": "^file:(?:[^/]+/)*[^/]+//(?:[^/]+/)*[^/]+$"
         }
       }
     },
@@ -118,7 +118,7 @@
         },
         "dst": {
           "type": "string",
-          "pattern": "^file:.+"
+          "pattern": "^file:(?:[^/]+/)*[^/]+//(?:[^/]+/)*[^/]+$"
         }
       }
     },

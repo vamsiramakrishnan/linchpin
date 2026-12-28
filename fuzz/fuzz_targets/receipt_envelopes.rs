@@ -71,6 +71,9 @@ impl Store for NoopStore {
     fn view(&self, name: &str) -> Result<Value> {
         Err(LinchpinError::NotFound(name.to_string()))
     }
+    fn repos(&self) -> Result<linchpin::repos::RepoDirectory> {
+        Ok(linchpin::repos::RepoDirectory::default())
+    }
     fn list_views(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
     }

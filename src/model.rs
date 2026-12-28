@@ -357,8 +357,36 @@ pub fn repo_id(repo: &str) -> Result<String> {
     Ok(format!("repo:{}", relative(repo)?))
 }
 
+/// `file:<repo>//<path>`. The double slash marks where the repo ends, so a repo named `acme/api`
+/// never shares a prefix with files of `acme/api/secret`.
 pub fn file_id(repo: &str, path: &str) -> Result<String> {
-    Ok(format!("file:{}/{}", relative(repo)?, relative(path)?))
+    Ok(format!("file:{}//{}", relative(repo)?, relative(path)?))
+}
+
+/// The decoded repo and path of a file ID. `None` unless exactly one `//` separates two valid
+/// parts, both as written and once every escape is decoded.
+pub fn split_file_id(id: &str) -> Option<(String, String)> {
+    let split = |s: &str| -> Option<(String, String)> {
+        let (repo, path) = s.strip_prefix("file:")?.split_once("//")?;
+        relative(repo).ok()?;
+        relative(path).ok()?;
+        Some((repo.to_string(), path.to_string()))
+    };
+    split(id)?;
+    split(&decode_fixed(id))
+}
+
+/// Undo percent-encoding until nothing changes, so that nested escapes cannot hide a name.
+pub fn decode_fixed(s: &str) -> String {
+    let mut cur = s.to_string();
+    for _ in 0..8 {
+        let next = percent_decode_str(&cur).decode_utf8_lossy().into_owned();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
 }
 
 /// Validates a SCIP global symbol (with or without leading `scip:`) against the SCIP symbol
@@ -544,6 +572,11 @@ pub fn validate_edge_signature(edge: &Edge) -> Result<()> {
             "invalid observation kind or direction: {}",
             edge.kind
         )));
+    }
+    for id in [&edge.src, &edge.dst] {
+        if id.starts_with("file:") && split_file_id(id).is_none() {
+            return Err(LinchpinError::Usage(format!("invalid file node id: {id}")));
+        }
     }
     if dst_prefix == "contract" {
         let first = dst_body.split('/').next().unwrap_or("");

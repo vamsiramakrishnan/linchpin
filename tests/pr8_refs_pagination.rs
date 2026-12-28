@@ -25,7 +25,7 @@ const SHA_DENIED: &str = "2222222222222222222222222222222222222222";
 const FILE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SYM: &str = "scip:scip-typescript npm @acme/lib 1.0.0 `lib.ts`/DataSource#";
 const SYM_OTHER: &str = "scip:scip-typescript npm @acme/lib 1.0.0 `lib.ts`/other().";
-const FILE_NODE: &str = "file:acme/lib/lib.ts";
+const FILE_NODE: &str = "file:acme/lib//lib.ts";
 
 fn setup_255_refs_db() -> (TempDir, String, Arc<SQLiteStore>) {
     let dir = TempDir::new().unwrap();
@@ -68,7 +68,7 @@ fn setup_255_refs_db() -> (TempDir, String, Arc<SQLiteStore>) {
     let denied_edges = vec![Edge::new(
         "repo:secret/hidden",
         "includes",
-        "file:secret/hidden/secret.ts",
+        "file:secret/hidden//secret.ts",
         json!({"path": "secret.ts"}),
     )];
     let manifest = json!({
@@ -92,7 +92,7 @@ fn setup_255_refs_db() -> (TempDir, String, Arc<SQLiteStore>) {
                 "status": "indexed",
                 "verified": true,
                 "batch": "b_secret",
-                "files": { "file:secret/hidden/secret.ts": FILE_SHA },
+                "files": { "file:secret/hidden//secret.ts": FILE_SHA },
                 "gaps": [],
             }
         ]

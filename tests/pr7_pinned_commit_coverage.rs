@@ -46,7 +46,7 @@ fn publish_view_with_shop_pin(store: &SQLiteStore, view_name: &str, shop_pin: Va
     let mut head = store.view("head").unwrap();
     head["view"] = json!(view_name);
     for t in head["targets"].as_array_mut().unwrap() {
-        if t["repo"] == "demo/shop" {
+        if t["repo"] == json!(store.repos().unwrap().key("demo/shop")) {
             t["pins"] = json!({"demo/pricing": shop_pin});
         }
     }
@@ -289,7 +289,7 @@ fn pr7_unrelated_stale_pin_does_not_taint_unreached_queries() {
         "commit": OTHER_LIB_SHA,
         "status": "indexed",
         "batch": "b_other_lib",
-        "files": {"file:demo/other_lib/lib.ts": "a".repeat(64)},
+        "files": {"file:demo/other_lib//lib.ts": "a".repeat(64)},
         "gaps": [],
     }));
     v["targets"].as_array_mut().unwrap().push(json!({
@@ -299,14 +299,14 @@ fn pr7_unrelated_stale_pin_does_not_taint_unreached_queries() {
         "status": "indexed",
         "batch": "b_other_con",
         "pins": {"demo/other_lib": MISSING_SHA},
-        "files": {"file:demo/other_consumer/app.ts": "b".repeat(64)},
+        "files": {"file:demo/other_consumer//app.ts": "b".repeat(64)},
         "gaps": [],
     }));
     let b_other_lib = Batch {
         edges: vec![Edge::new(
             "scip:scip-typescript npm @demo/other 1.0.0 `lib.ts`/helper().",
             "defined_in",
-            "file:demo/other_lib/lib.ts",
+            "file:demo/other_lib//lib.ts",
             json!({"path": "lib.ts", "range": [0, 0, 0, 6], "position_encoding": 2}),
         )],
         ..Default::default()
@@ -466,7 +466,7 @@ fn pr7_c4_pin_specs_classify_immediate_replace_and_unpinned_range() {
         "gaps": [],
     }));
     for t in alt_view["targets"].as_array_mut().unwrap() {
-        if t["repo"] == "demo/shop" {
+        if t["repo"] == json!(store.repos().unwrap().key("demo/shop")) {
             t["pins"] = json!({"demo/pricing": format!("replace:demo/alt@{ALT_LIB_SHA}")});
         }
     }
@@ -512,7 +512,7 @@ fn pr7_c4_pin_specs_classify_immediate_replace_and_unpinned_range() {
     let mut alt_bad = alt_view.clone();
     alt_bad["view"] = json!("v_alt_bad");
     for t in alt_bad["targets"].as_array_mut().unwrap() {
-        if t["repo"] == "demo/shop" {
+        if t["repo"] == json!(store.repos().unwrap().key("demo/shop")) {
             t["pins"] = json!({"demo/pricing": format!("replace:demo/alt@{MISSING_SHA}")});
         }
     }

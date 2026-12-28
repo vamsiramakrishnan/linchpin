@@ -22,8 +22,8 @@ const FILE_SHA_1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const FILE_SHA_2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SYM_QUOTE: &str = "scip:scip-typescript npm @demo/pricing 1.0.0 `index.ts`/quote().";
 const SYM_LOCAL: &str = "scip:scip-typescript npm @demo/shop 1.0.0 `checkout.ts`/local().";
-const PRICING_FILE: &str = "file:demo/pricing/index.ts";
-const SHOP_FILE: &str = "file:demo/shop/checkout.ts";
+const PRICING_FILE: &str = "file:demo/pricing//index.ts";
+const SHOP_FILE: &str = "file:demo/shop//checkout.ts";
 
 const ENV_CLEAR: &[&str] = &[
     "LINCHPIN_DB",
@@ -62,6 +62,9 @@ impl Store for CountingStore {
     }
     fn view(&self, name: &str) -> linchpin::model::Result<Value> {
         self.inner.view(name)
+    }
+    fn repos(&self) -> linchpin::model::Result<linchpin::repos::RepoDirectory> {
+        self.inner.repos()
     }
     fn list_views(&self) -> linchpin::model::Result<Vec<String>> {
         self.inner.list_views()
@@ -530,7 +533,7 @@ fn repository_projection_returns_cross_repo_edges_and_drops_self_loops_and_unind
         "targets": [
             {"repo": "demo/pricing", "target": "ts", "status": "indexed", "batch": "b-p", "commit": SHA_A, "files": {PRICING_FILE: FILE_SHA_1}, "gaps": []},
             {"repo": "demo/shop", "target": "ts", "status": "indexed", "batch": "b-s", "commit": SHA_B, "pins": {"demo/pricing": SHA_A}, "files": {SHOP_FILE: FILE_SHA_1}, "gaps": []},
-            {"repo": "demo/ghost", "target": "ts", "status": "unindexed", "commit": SHA_B, "files": {"file:demo/ghost/a.ts": FILE_SHA_1}, "gaps": []}
+            {"repo": "demo/ghost", "target": "ts", "status": "unindexed", "commit": SHA_B, "files": {"file:demo/ghost//a.ts": FILE_SHA_1}, "gaps": []}
         ]
     });
     let b_p = vec![Edge::new(
@@ -918,9 +921,9 @@ fn diff_truncates_only_above_root_limit_and_propagates_single_side_truncation() 
             "batch": "b-base",
             "commit": SHA_A,
             "files": {
-                "file:demo/pricing/f1.ts": FILE_SHA_1,
-                "file:demo/pricing/f2.ts": FILE_SHA_1,
-                "file:demo/pricing/f3.ts": FILE_SHA_1,
+                "file:demo/pricing//f1.ts": FILE_SHA_1,
+                "file:demo/pricing//f2.ts": FILE_SHA_1,
+                "file:demo/pricing//f3.ts": FILE_SHA_1,
             },
             "gaps": []
         }]
@@ -935,8 +938,8 @@ fn diff_truncates_only_above_root_limit_and_propagates_single_side_truncation() 
             "batch": "b-head",
             "commit": SHA_B,
             "files": {
-                "file:demo/pricing/f1.ts": FILE_SHA_2,
-                "file:demo/pricing/f2.ts": FILE_SHA_2,
+                "file:demo/pricing//f1.ts": FILE_SHA_2,
+                "file:demo/pricing//f2.ts": FILE_SHA_2,
             },
             "gaps": []
         }]

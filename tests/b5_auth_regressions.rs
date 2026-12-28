@@ -194,6 +194,9 @@ fn gap_allowed_strips_raw_denied_repo_names_in_evidence_and_extra_gaps() {
         fn view(&self, n: &str) -> linchpin::model::Result<serde_json::Value> {
             self.inner.view(n)
         }
+        fn repos(&self) -> linchpin::model::Result<linchpin::repos::RepoDirectory> {
+            self.inner.repos()
+        }
         fn list_views(&self) -> linchpin::model::Result<Vec<String>> {
             self.inner.list_views()
         }
@@ -362,7 +365,7 @@ fn b5_blocks_percent_encoded_raw_at_unencoded_contract_and_delimiter_leaks() {
                     {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "blocked by @org%2Fsecret"},
                     {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "see [repo:unlisted/secret]"},
                     {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "ref=repo:unlisted/secret"},
-                    {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "at:file:unlisted/secret/a.ts"},
+                    {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "at:file:unlisted/secret//a.ts"},
                     {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "span<repo:unlisted/secret>"},
                     {"code": "UNVERIFIED_BINDING", "target": "service:prod/ns/%73hop", "detail": "pct svc"},
                     {"code": "UNVERIFIED_BINDING", "target": "service:prod/ns/@shop", "detail": "raw @ svc"},
@@ -399,7 +402,7 @@ fn b5_blocks_percent_encoded_raw_at_unencoded_contract_and_delimiter_leaks() {
         {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "blocked by org%2Fsecret"},
         {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "see [repo:unlisted/secret]"},
         {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "ref=repo:unlisted/secret"},
-        {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "at:file:unlisted/secret/a.ts"},
+        {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "at:file:unlisted/secret//a.ts"},
         {"code": "UNVERIFIED_BINDING", "target": "demo/pricing", "detail": "span<repo:unlisted/secret>"},
         {"code": "UNVERIFIED_BINDING", "target": "service:prod/ns/%73hop", "detail": "pct svc"},
         {"code": "UNVERIFIED_BINDING", "target": "service:prod/ns/@shop", "detail": "raw @ svc"},
@@ -523,7 +526,7 @@ fn b5_filter_view_drops_malformed_gaps_scrubs_files_and_restricts_evidence_statu
                 "batch": "b-spoof",
                 "status": "evidence",
                 "commit": "2222222222222222222222222222222222222222",
-                "files": {"file:demo/spoof-ev/secret.ts": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                "files": {"file:demo/spoof-ev//secret.ts": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
                 "gaps": []
             },
             {
@@ -532,8 +535,8 @@ fn b5_filter_view_drops_malformed_gaps_scrubs_files_and_restricts_evidence_statu
                 "batch": "b-supply",
                 "status": "evidence",
                 "files": {
-                    "file:demo/pricing/index.ts": "1111111111111111111111111111111111111111111111111111111111111111",
-                    "file:demo/shop/secret-file.ts": "2222222222222222222222222222222222222222222222222222222222222222"
+                    "file:demo/pricing//index.ts": "1111111111111111111111111111111111111111111111111111111111111111",
+                    "file:demo/shop//secret-file.ts": "2222222222222222222222222222222222222222222222222222222222222222"
                 },
                 "gaps": [
                     {"detail": "missing code field", "target": "demo/quoted\"repo"},
@@ -568,7 +571,7 @@ fn b5_filter_view_drops_malformed_gaps_scrubs_files_and_restricts_evidence_statu
     assert!(supply["files"]
         .as_object()
         .unwrap()
-        .contains_key("file:demo/pricing/index.ts"));
+        .contains_key("file:demo/pricing//index.ts"));
     let gaps = supply["gaps"].as_array().unwrap();
     assert_eq!(gaps.len(), 1);
     assert_eq!(gaps[0]["detail"], "keep valid");

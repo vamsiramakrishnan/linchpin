@@ -357,8 +357,8 @@ fn node_id_parse_handles_all_variants() {
         NodeId::Repo("repo:demo/pricing".to_string())
     );
     assert_eq!(
-        NodeId::parse("file:demo/pricing/index.ts"),
-        NodeId::File("file:demo/pricing/index.ts".to_string())
+        NodeId::parse("file:demo/pricing//index.ts"),
+        NodeId::File("file:demo/pricing//index.ts".to_string())
     );
     let scip = "scip:scip-typescript npm @demo/pricing 1.0.0 `index.ts`/quote().";
     assert_eq!(NodeId::parse(scip), NodeId::Scip(scip.to_string()));
@@ -478,7 +478,7 @@ fn is_valid_edge_kind_contract() {
 
 fn sample_node_for_prefix(prefix: &str) -> &'static str {
     match prefix {
-        "file" => "file:demo/shop/checkout.ts",
+        "file" => "file:demo/shop//checkout.ts",
         "scip" => "scip:scip-typescript npm @demo/pricing 1.0.0 `index.ts`/quote().",
         "repo" => "repo:demo/pricing",
         "service" => "service:prod/core/pricing",

@@ -52,6 +52,29 @@ export LINCHPIN_HMAC_KEY=dev-secret
 ./target/release/linchpin verify-rollout --project core --name pricing-prod --revision <40-hex-sha> --image <repo@sha256:...> --envelope <receipt.json> --app-file <argo.json>
 ```
 
+## Repo names
+
+Repos are named `host/path`, for example `github.com/acme/api` or `gitlab.com/group/sub/api`. A name without a host is local: `demo/shop` is `local/demo/shop`. Version 2 manifests set the host:
+
+```json
+{
+  "version": 2,
+  "view": "main",
+  "host": "github.com",
+  "targets": [
+    {
+      "repo": "acme/web",
+      "host_repo_id": "123456789",
+      "target": "web",
+      "commit": "<40-hex>",
+      "pins": {"github.com/acme/api": "<40-hex>"}
+    }
+  ]
+}
+```
+
+`host_repo_id` is the host's own ID for the repo, as a string. With it, a renamed repo keeps its history. Node IDs look like `repo:github.com/acme/web` and `file:github.com/acme/web//src/index.ts`.
+
 ## Exit Codes
 
 | Code | Meaning |

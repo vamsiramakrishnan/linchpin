@@ -7,9 +7,7 @@ use clap::{Parser, Subcommand};
 use linchpin::api::{create_router, AppState};
 use linchpin::auth::{AuthorizedScope, GrantPolicy, MetricsRegistry, WeightedFairQueue};
 use linchpin::checks::{load_plan, read_results, run_selected};
-use linchpin::engine::{
-    diff, filter_view_for_scope, open_store, open_store_readonly, query, QueryRequest,
-};
+use linchpin::engine::{diff, open_store, open_store_readonly, query, scoped_view, QueryRequest};
 use linchpin::ingestion::ingest;
 use linchpin::mcp::run_stdio_mcp;
 use linchpin::model::{env_get, LinchpinError, Operation, Result};
@@ -494,7 +492,7 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
             require_unrestricted(scope)?;
             ingest(open_store()?.as_ref(), &manifest, base.as_deref())?
         }
-        Commands::View { name } => filter_view_for_scope(open_store()?.view(&name)?, scope),
+        Commands::View { name } => scoped_view(open_store()?.as_ref(), &name, scope)?,
         Commands::Pointer { action } => {
             require_unrestricted(scope)?;
             let store = open_store()?;

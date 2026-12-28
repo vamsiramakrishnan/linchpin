@@ -6,6 +6,7 @@ use crate::model::{
     canonical, digest, parent_or_dot, parse_scip_symbol, part, symbol_join_key, symbol_package_key,
     Batch, Edge, Gap, LinchpinError, Result,
 };
+use crate::repos::{identify, IdentifiedManifest, RepoDirectory};
 use crate::runtime::read_runtime;
 use crate::store::{ExecutionStats, PackageVersionsMap, PointerInfo, Store};
 use crate::supply::read_supply;
@@ -19,6 +20,7 @@ use std::sync::Mutex;
 pub struct ArtifactStore {
     name: String,
     root: PathBuf,
+    repos: RepoDirectory,
     info: Vec<Value>,
     pending: BTreeMap<String, (String, Value)>,
     materialized: Mutex<BTreeMap<String, Batch>>,
@@ -39,12 +41,10 @@ impl ArtifactStore {
         let mut pending = BTreeMap::new();
         let mut materialized = BTreeMap::new();
 
-        for raw in doc
-            .get("targets")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        let IdentifiedManifest {
+            targets, directory, ..
+        } = identify(&doc, RepoDirectory::default())?;
+        for raw in &targets {
             let (row, batch) = build_target(raw, &root, false)?;
             let bid = row["batch"].as_str().unwrap_or("").to_string();
             materialized.insert(bid.clone(), batch);
@@ -73,6 +73,7 @@ impl ArtifactStore {
         Ok(Self {
             name,
             root,
+            repos: directory,
             info,
             pending,
             materialized: Mutex::new(materialized),
@@ -132,6 +133,10 @@ impl Store for ArtifactStore {
             "targets": self.info,
             "mode": "artifacts",
         }))
+    }
+
+    fn repos(&self) -> Result<RepoDirectory> {
+        Ok(self.repos.clone())
     }
 
     fn list_views(&self) -> Result<Vec<String>> {

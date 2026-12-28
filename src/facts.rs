@@ -8,7 +8,7 @@
 //! reproduce its proof exactly. Any other edge is stored verbatim in `METADATA`.
 
 use crate::model::{
-    canonical, file_id, parse_scip_symbol, relative, repo_id, sha256_hex, symbol_join_key,
+    canonical, file_id, parse_scip_symbol, repo_id, sha256_hex, symbol_join_key,
     symbol_package_key, Batch, Edge, LinchpinError, Result, SkippedFileRecord, SymbolMeta,
 };
 use crate::store::PackageVersionsMap;
@@ -647,12 +647,9 @@ fn def_doc(repo: &str, s: &SymbolMeta, doc_ids: &HashMap<&str, u32>) -> Option<u
         .copied()
 }
 
-/// The plain path of a file node, if the node belongs to `repo`. File IDs escape paths.
+/// The path of a file node, if the node belongs to `repo`.
 fn path_in_repo(repo: &str, node: &str) -> Option<String> {
-    let body = node.strip_prefix("file:")?;
-    let path = body
-        .strip_prefix(&relative(repo).ok()?)?
-        .strip_prefix('/')?;
+    let (_, path) = node.split_once("//")?;
     let path = percent_decode_str(path).decode_utf8().ok()?;
     file_id(repo, &path)
         .is_ok_and(|id| id == node)
@@ -1382,21 +1379,21 @@ mod tests {
             symbol: symbol.into(),
             join_key: symbol_join_key(symbol),
             method_name: method.into(),
-            def_file: "file:o/r/a.go".into(),
+            def_file: "file:o/r//a.go".into(),
             embedded_types: vec!["e".into()],
             ..Default::default()
         };
         let batch = Batch {
             edges: vec![
-                Edge::new(a, "defined_in", "file:o/r/a.go", proof(1, 1)),
-                Edge::new("file:o/r/a.go", "references", a, proof(2, 0)),
-                Edge::new("file:o/r/a.go", "references", b, proof(3, 0)),
-                Edge::new("file:o/r/a.go", "references", no_meta, proof(4, 0)),
+                Edge::new(a, "defined_in", "file:o/r//a.go", proof(1, 1)),
+                Edge::new("file:o/r//a.go", "references", a, proof(2, 0)),
+                Edge::new("file:o/r//a.go", "references", b, proof(3, 0)),
+                Edge::new("file:o/r//a.go", "references", no_meta, proof(4, 0)),
                 Edge::new(b, "implements", a, link),
                 Edge::new(
                     "repo:o/r",
                     "includes",
-                    "file:o/r/a.go",
+                    "file:o/r//a.go",
                     json!({"path": "a.go"}),
                 ),
                 Edge::new("pkg:x", "built_from", "repo:o/r", json!({})),
@@ -1410,7 +1407,7 @@ mod tests {
             ..Default::default()
         };
         let row = json!({
-            "repo": "o/r", "target": "go", "commit": "c", "files": {"file:o/r/a.go": "a".repeat(64)},
+            "repo": "o/r", "target": "go", "commit": "c", "files": {"file:o/r//a.go": "a".repeat(64)},
         });
         FactFile::build(&FactSource::from_row(&row, &batch).unwrap()).unwrap()
     }

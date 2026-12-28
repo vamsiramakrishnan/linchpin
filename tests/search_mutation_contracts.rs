@@ -82,6 +82,9 @@ impl Store for MemSearchStore {
             Err(LinchpinError::NotFound(name.to_string()))
         }
     }
+    fn repos(&self) -> Result<linchpin::repos::RepoDirectory> {
+        Ok(linchpin::repos::RepoDirectory::default())
+    }
     fn list_views(&self) -> Result<Vec<String>> {
         Ok(vec!["v".to_string()])
     }
@@ -230,7 +233,7 @@ fn search_definitions_ranks_suffix_skips_empty_ranges_and_enforces_limits_and_ga
     for (count, expect_trunc) in [(2usize, false), (10_000, false), (10_001, true)] {
         let mut files = serde_json::Map::new();
         for i in 0..count {
-            files.insert(format!("file:demo/a/f{i}.ts"), json!(FILE_SHA));
+            files.insert(format!("file:demo/a//f{i}.ts"), json!(FILE_SHA));
         }
         let store = MemSearchStore::single_target(files, Vec::new(), Vec::new());
         let res = run_search(&store, "v", "foo", None, 10, &scope).unwrap();
@@ -241,7 +244,7 @@ fn search_definitions_ranks_suffix_skips_empty_ranges_and_enforces_limits_and_ga
         );
     }
 
-    let one_file = serde_json::Map::from_iter([("file:demo/a/a.ts".to_string(), json!(FILE_SHA))]);
+    let one_file = serde_json::Map::from_iter([("file:demo/a//a.ts".to_string(), json!(FILE_SHA))]);
 
     // Pair 1 kills 81:40 (- -> +) and 78:60 (empty range skipped).
     let pair1_store = MemSearchStore::single_target(
@@ -250,12 +253,17 @@ fn search_definitions_ranks_suffix_skips_empty_ranges_and_enforces_limits_and_ga
         vec![
             def_edge(
                 "scip:xxxxxxxxxx/foo",
-                "file:demo/a/a.ts",
+                "file:demo/a//a.ts",
                 json!([0, 0, 0, 3]),
                 2,
             ),
-            def_edge("scip:foo/yyyy", "file:demo/a/a.ts", json!([1, 0, 1, 3]), 2),
-            def_edge("scip:empty/foo", "file:demo/a/a.ts", json!([2, 0, 2, 0]), 2),
+            def_edge("scip:foo/yyyy", "file:demo/a//a.ts", json!([1, 0, 1, 3]), 2),
+            def_edge(
+                "scip:empty/foo",
+                "file:demo/a//a.ts",
+                json!([2, 0, 2, 0]),
+                2,
+            ),
         ],
     );
     let r1 = run_search(&pair1_store, "v", "foo", None, 10, &scope).unwrap();
@@ -281,10 +289,10 @@ fn search_definitions_ranks_suffix_skips_empty_ranges_and_enforces_limits_and_ga
         one_file.clone(),
         Vec::new(),
         vec![
-            def_edge("a/foo/12", "file:demo/a/a.ts", json!([0, 0, 0, 3]), 2),
+            def_edge("a/foo/12", "file:demo/a//a.ts", json!([0, 0, 0, 3]), 2),
             def_edge(
                 "scip:0123456789/foo/1234",
-                "file:demo/a/a.ts",
+                "file:demo/a//a.ts",
                 json!([1, 0, 1, 3]),
                 2,
             ),
@@ -319,7 +327,7 @@ fn search_definitions_ranks_suffix_skips_empty_ranges_and_enforces_limits_and_ga
 #[test]
 fn resolve_refs_validates_encodings_cursor_bounds_malformed_ranges_and_ref_limit() {
     let scope = AuthorizedScope::unrestricted_local();
-    let files = serde_json::Map::from_iter([("file:demo/a/a.ts".to_string(), json!(FILE_SHA))]);
+    let files = serde_json::Map::from_iter([("file:demo/a//a.ts".to_string(), json!(FILE_SHA))]);
     let req =
         |line: usize, column: usize, encoding: Option<&'static str>, limit: usize| RefsRequest {
             view: "v",
@@ -344,7 +352,7 @@ fn resolve_refs_validates_encodings_cursor_bounds_malformed_ranges_and_ref_limit
         Vec::new(),
         vec![def_edge(
             "scip:s1",
-            "file:demo/a/a.ts",
+            "file:demo/a//a.ts",
             json!([0, 0, 0, 5]),
             0,
         )],
@@ -359,8 +367,8 @@ fn resolve_refs_validates_encodings_cursor_bounds_malformed_ranges_and_ref_limit
         files.clone(),
         Vec::new(),
         vec![
-            def_edge("scip:s1", "file:demo/a/a.ts", json!([0, 0, 0, 5]), 1),
-            def_edge("scip:s2", "file:demo/a/a.ts", json!([1, 0, 1, 5]), 2),
+            def_edge("scip:s1", "file:demo/a//a.ts", json!([0, 0, 0, 5]), 1),
+            def_edge("scip:s2", "file:demo/a//a.ts", json!([1, 0, 1, 5]), 2),
         ],
     );
     assert!(has_gap(
@@ -374,7 +382,7 @@ fn resolve_refs_validates_encodings_cursor_bounds_malformed_ranges_and_ref_limit
         Vec::new(),
         vec![def_edge(
             "scip:s1",
-            "file:demo/a/a.ts",
+            "file:demo/a//a.ts",
             json!([0, 1, 0, 2]),
             2,
         )],
@@ -401,7 +409,7 @@ fn resolve_refs_validates_encodings_cursor_bounds_malformed_ranges_and_ref_limit
         let s = MemSearchStore::single_target(
             files.clone(),
             Vec::new(),
-            vec![def_edge("scip:m", "file:demo/a/a.ts", range.clone(), 2)],
+            vec![def_edge("scip:m", "file:demo/a//a.ts", range.clone(), 2)],
         );
         let r = run_refs(&s, &req(1, 1, None, 10), &scope).unwrap();
         if expect_match {
@@ -424,9 +432,9 @@ fn resolve_refs_validates_encodings_cursor_bounds_malformed_ranges_and_ref_limit
         files,
         Vec::new(),
         vec![
-            def_edge("scip:sym", "file:demo/a/a.ts", json!([0, 0, 0, 5]), 2),
-            ref_edge("file:demo/a/a.ts", "scip:sym", json!([1, 0, 1, 5]), 2),
-            ref_edge("file:demo/a/a.ts", "scip:sym", json!([2, 0, 2, 5]), 2),
+            def_edge("scip:sym", "file:demo/a//a.ts", json!([0, 0, 0, 5]), 2),
+            ref_edge("file:demo/a//a.ts", "scip:sym", json!([1, 0, 1, 5]), 2),
+            ref_edge("file:demo/a//a.ts", "scip:sym", json!([2, 0, 2, 5]), 2),
         ],
     );
     let r_exact = run_refs(&refs_store, &req(1, 1, None, 2), &scope).unwrap();
@@ -558,7 +566,7 @@ async fn zoekt_search_handles_hits_limits_crashes_stale_revisions_and_2mib_cap()
             "verified": true,
             "commit": SHA_A,
             "batch": "b1",
-            "files": {"file:demo/a/a.ts": FILE_SHA},
+            "files": {"file:demo/a//a.ts": FILE_SHA},
             "gaps": []
         }]
     });

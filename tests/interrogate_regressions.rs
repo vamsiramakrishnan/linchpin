@@ -8,7 +8,7 @@ use http_body_util::BodyExt;
 use linchpin::api::{create_router, AppState};
 use linchpin::auth::{AuthorizedScope, GrantPolicy, MetricsRegistry, WeightedFairQueue};
 use linchpin::checks::{load_plan, read_results_in, run_selected_in};
-use linchpin::engine::{filter_view_for_scope, query, QueryRequest};
+use linchpin::engine::{query, scoped_view, QueryRequest};
 use linchpin::ingestion::ingest;
 use linchpin::model::{part, symbol_id, Operation};
 use linchpin::oracle::{run_oracle, OracleOptions};
@@ -52,7 +52,7 @@ fn setup_store() -> (TempDir, PathBuf, Arc<SQLiteStore>) {
     let mut unidx = store.view("head").unwrap();
     unidx["view"] = json!("head_unindexed_pin");
     for t in unidx["targets"].as_array_mut().unwrap() {
-        if t["repo"] == "demo/shop" {
+        if t["repo"] == json!(store.repos().unwrap().key("demo/shop")) {
             t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
         }
     }
@@ -172,7 +172,7 @@ async fn mint_prod_cursor(store: &SQLiteStore, app: &Router) -> Option<String> {
                 .header("x-linchpin-workload", "c")
                 .body(Body::from(
                     json!({
-                        "view": "prod", "op": "deps", "node": "file:demo/shop/checkout.ts", "page_size": 1
+                        "view": "prod", "op": "deps", "node": "file:demo/shop//checkout.ts", "page_size": 1
                     })
                     .to_string(),
                 ))
@@ -574,10 +574,10 @@ fn scoped_deps_query_scrubs_unpermitted_repo_edges() {
 
 /// Finding #5: view provider pins scrubbed for shop-only caller.
 #[test]
-fn filter_view_for_scope_scrubs_unpermitted_provider_pins() {
+fn scoped_view_scrubs_unpermitted_provider_pins() {
     let (_dir, _db, store) = setup_store();
     let scope_shop = AuthorizedScope::from_repos(BTreeSet::from(["demo/shop".to_string()]));
-    let filtered_view = filter_view_for_scope(store.view("demo").unwrap(), &scope_shop);
+    let filtered_view = scoped_view(store.as_ref(), "demo", &scope_shop).unwrap();
     assert!(!filtered_view.to_string().contains("demo/pricing"));
 }
 
@@ -688,7 +688,7 @@ async fn cursor_rejects_user_workload_delimiter_collision() {
                     .header("x-linchpin-workload", "b:c")
                     .body(Body::from(
                         json!({
-                            "view": "prod", "op": "deps", "node": "file:demo/shop/checkout.ts",
+                            "view": "prod", "op": "deps", "node": "file:demo/shop//checkout.ts",
                             "cursor": cur, "page_size": 1
                         })
                         .to_string(),
@@ -718,7 +718,7 @@ async fn cursor_rejects_flipped_view_pointer() {
                     .header("x-linchpin-workload", "c")
                     .body(Body::from(
                         json!({
-                            "view": "prod", "op": "deps", "node": "file:demo/shop/checkout.ts",
+                            "view": "prod", "op": "deps", "node": "file:demo/shop//checkout.ts",
                             "cursor": cur, "page_size": 1
                         })
                         .to_string(),

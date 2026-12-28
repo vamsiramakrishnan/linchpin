@@ -180,8 +180,8 @@ fn pr4_missing_impl_link_detected_for_direct_and_promoted_embed_and_respects_vis
     );
 
     let mut batch = build_scip_batch("example/app", &[d_disc, d_nomad]);
-    let f_disc = "file:example/app/discovery/discovery.go";
-    let f_nomad = "file:example/app/discovery/nomad/nomad.go";
+    let f_disc = "file:example/app//discovery/discovery.go";
+    let f_nomad = "file:example/app//discovery/nomad/nomad.go";
     batch.edges.push(Edge::new(
         "repo:example/app",
         "includes",
@@ -311,7 +311,7 @@ fn pr4_missing_impl_link_detected_for_direct_and_promoted_embed_and_respects_vis
         "view": "v2",
         "targets": [
             {"repo": "example/app", "target": "go", "commit": C1, "status": "indexed", "batch": "b1", "files": { f_disc: "a".repeat(64), f_nomad: "b".repeat(64) }, "gaps": []},
-            {"repo": "example/secret", "target": "go", "commit": C1, "status": "indexed", "batch": "b2", "pins": {"example/app": C1}, "files": {"file:example/secret/secret.go": "c".repeat(64)}, "gaps": []},
+            {"repo": "example/secret", "target": "go", "commit": C1, "status": "indexed", "batch": "b2", "pins": {"example/app": C1}, "files": {"file:example/secret//secret.go": "c".repeat(64)}, "gaps": []},
         ]
     });
     store
@@ -386,9 +386,9 @@ fn pr4_arity_mismatch_clears_and_go_init_resolves_without_ambiguity() {
     );
 
     let mut batch = build_scip_batch("example/app", &[d1, d2, d3]);
-    let f1 = "file:example/app/t/t.go";
-    let f2 = "file:example/app/svc/a.go";
-    let f3 = "file:example/app/svc/b.go";
+    let f1 = "file:example/app//t/t.go";
+    let f2 = "file:example/app//svc/a.go";
+    let f3 = "file:example/app//svc/b.go";
     batch.edges.push(Edge::new(
         "repo:example/app",
         "includes",
@@ -566,7 +566,7 @@ fn pr4_distinct_defined_return_types_clear_while_aliases_fail_closed() {
     );
 
     let mut batch = build_scip_batch("example/app", &[doc]);
-    let f = "file:example/app/store/store.go";
+    let f = "file:example/app//store/store.go";
     batch.edges.push(Edge::new(
         "repo:example/app",
         "includes",

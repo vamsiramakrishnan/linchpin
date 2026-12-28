@@ -2,7 +2,7 @@
 //! Opens the read-only store once at startup and exposes strictly 9 read-only tools.
 
 use crate::auth::AuthorizedScope;
-use crate::engine::{diff, filter_view_for_scope, query, QueryRequest};
+use crate::engine::{diff, query, scoped_view, QueryRequest};
 use crate::model::{ConfinedDir, LinchpinError, Operation, Result};
 use crate::primitives::{
     bisect, capsule, overlay, wave, CapsuleOptions, OverlayOptions, WaveOptions,
@@ -227,9 +227,7 @@ async fn dispatch_tool(
     match name {
         "view" => {
             let a: ViewArgs = parse_args(args)?;
-            store
-                .view(&a.name)
-                .map(|data| filter_view_for_scope(data, scope))
+            scoped_view(store, &a.name, scope)
         }
         "query" => {
             let a: QueryArgs = parse_args(args)?;

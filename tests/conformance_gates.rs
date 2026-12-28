@@ -48,7 +48,7 @@ fn setup_store() -> (TempDir, PathBuf, Arc<SQLiteStore>) {
     let mut unidx = store.view("head").unwrap();
     unidx["view"] = json!("head_unindexed_pin");
     for t in unidx["targets"].as_array_mut().unwrap() {
-        if t["repo"] == "demo/shop" {
+        if t["repo"] == json!(store.repos().unwrap().key("demo/shop")) {
             t["pins"] = json!({"demo/pricing": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"});
         }
     }
@@ -306,7 +306,7 @@ fn gate1_case5_deleted_base_symbol_retained_in_diff() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|s| s.as_str().unwrap() == "file:demo/pricing/index.ts"));
+        .any(|s| s.as_str().unwrap() == "file:demo/pricing//index.ts"));
     assert!(del_diff["base"]["edges"]
         .as_array()
         .unwrap()
@@ -498,11 +498,11 @@ fn gate3_presubmit_unmapped_repo_widens_to_fallback() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["repo"] == "demo/pricing")
+        .find(|t| t["repo"] == json!(store.repos().unwrap().key("demo/pricing")))
         .unwrap()["commit"]
         .clone();
     for t in imm["targets"].as_array_mut().unwrap() {
-        if t["repo"] == "demo/shop" {
+        if t["repo"] == json!(store.repos().unwrap().key("demo/shop")) {
             t["pins"] = json!({"demo/pricing": head_sha});
         }
     }
