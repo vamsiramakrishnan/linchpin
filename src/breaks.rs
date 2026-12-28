@@ -840,13 +840,18 @@ pub(crate) fn assess(w: &mut Investigation<'_>, repo: &str) -> Result<Assessment
         // Do not copy the file checksums and source metadata of every consumer.
         for i in 0..w.kept_rows.len() {
             let row = &w.kept_rows[i];
-            if is_evidence_row(row) || row["repo"].as_str() == Some(repo) {
+            if is_evidence_row(row) {
+                continue;
+            }
+            let pinned = Investigation::find_pin_key_for_provider(row, repo).is_some();
+            // Modules of one repo use each other as they are now, unless a pin says otherwise.
+            if row["repo"].as_str() == Some(repo) && !pinned {
                 continue;
             }
             if !row["batch"]
                 .as_str()
                 .is_some_and(|b| candidates.contains(b))
-                && Investigation::find_pin_key_for_provider(row, repo).is_none()
+                && !pinned
             {
                 continue;
             }
