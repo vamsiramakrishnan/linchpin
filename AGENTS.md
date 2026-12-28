@@ -6,7 +6,7 @@ Guidelines for agents working in this repository:
 - **HMAC Fail-Closed Receipts (B3 / B8)**: `verify-pr`, `replay`, and `verify-rollout` require `LINCHPIN_HMAC_KEY` unless `--allow-unsigned-local` is passed explicitly.
 - **No `protoc`, no shell interpolation**: Keep protobuf decoding pure-Rust via `prost` structs matching `vendor/scip/scip.proto`. Pass command argv arrays directly via `CommandWrap::with_new` without `sh -c`.
 - **Fixtures are immutable**: Never modify files under `examples/`. Verify with `git diff --exit-code -- examples`.
-- **Epistemic honesty (B2)**: Never swallow gaps (`PIN_MISMATCH`, `UNVERIFIED_BINDING`, `UNPINNED_RANGE`, `UNINDEXED`, `UNVERSIONED_SYMBOL`, `MISSING_IMPLEMENTATION_LINK`, `SKIPPED_FILE_MATCH`). Reachability-scoped strict queries return exit `3` (CLI) / HTTP `409` (API) when a reachable consumer pins an unindexed commit or unpinned range, while verified older indexed commits exit `0` and record `upgrade_impact`.
+- **Epistemic honesty (B2)**: Never swallow gaps (`PIN_MISMATCH`, `UNVERIFIED_BINDING`, `UNPINNED_RANGE`, `UNINDEXED`, `UNVERSIONED_SYMBOL`, `MISSING_IMPLEMENTATION_LINK`, `SKIPPED_FILE_MATCH`, `UNMATCHED_PACKAGE_REFERENCE`). Reachability-scoped strict queries return exit `3` (CLI) / HTTP `409` (API) when a reachable consumer pins an unindexed commit or unpinned range, while verified older indexed commits exit `0` and record `upgrade_impact`.
 - **Zero-oracle auth (B5)**: All graph/search/capsule entrypoints must require `&AuthorizedScope` and filter `denied_nodes` before returning edges, nodes, existence booleans, or gaps.
 - **Verification before commit**:
   ```bash
