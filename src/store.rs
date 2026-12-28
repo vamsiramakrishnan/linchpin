@@ -330,7 +330,7 @@ fn query_opt<T: rusqlite::types::FromSql>(
 }
 
 /// Written to `PRAGMA user_version`. Raise it whenever stored IDs or tables change.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Whether the database is new and needs its tables. One that another version wrote is refused:
 /// its IDs differ, so queries would miss facts without saying so.
@@ -385,6 +385,8 @@ fn ensure_schema(conn: &mut Connection) -> Result<()> {
              host TEXT NOT NULL,
              host_repo_id TEXT,
              path TEXT NOT NULL,
+             -- The key this repo got with its ID. NULL if it had an ID from the start or has none.
+             new_key TEXT REFERENCES repos(repo_key),
              UNIQUE (host, host_repo_id)
          );
          CREATE TABLE repo_aliases(
@@ -441,6 +443,20 @@ fn save_repos(conn: &Connection, manifest: &Value) -> Result<()> {
              ON CONFLICT(repo_key) DO UPDATE SET path = excluded.path",
             params![r.repo_key, r.host, r.host_repo_id, r.path],
         )?;
+        if let Some(old_key) = &r.old_key {
+            // Two manifests may each give the repo its ID at once. Only the first is right about
+            // which repo the old rows belong to.
+            let updated = conn.execute(
+                "UPDATE repos SET new_key = ?1
+                 WHERE repo_key = ?2 AND (new_key IS NULL OR new_key = ?1)",
+                params![r.repo_key, old_key],
+            )?;
+            if updated == 0 {
+                return Err(LinchpinError::Usage(format!(
+                    "another ingest gave {name} a different host_repo_id. Run this one again"
+                )));
+            }
+        }
         conn.execute(
             "UPDATE repo_aliases SET active = 0 WHERE host = ?1 AND path = ?2 AND repo_key <> ?3",
             params![r.host, r.path, r.repo_key],
@@ -633,6 +649,13 @@ impl Store for SQLiteStore {
         let mut out = RepoDirectory::default();
         for (key, host, path, active, current) in rows {
             out.add_alias(&key, RepoName::new(&host, &path)?, active, current);
+        }
+        let mut stmt =
+            conn.prepare_cached("SELECT repo_key, new_key FROM repos WHERE new_key IS NOT NULL")?;
+        let keys = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for row in keys {
+            let (old, new) = row?;
+            out.add_new_key(old, new);
         }
         Ok(out)
     }

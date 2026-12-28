@@ -352,8 +352,8 @@ impl Store for IngestedMidRequest<'_> {
     fn repos(&self) -> Result<RepoDirectory> {
         self.then_ingest(self.inner.repos())
     }
-    fn publish(&self, _: &str, _: &Value, _: &BTreeMap<String, Batch>) -> Result<()> {
-        unimplemented!()
+    fn publish(&self, name: &str, view: &Value, new: &BTreeMap<String, Batch>) -> Result<()> {
+        self.inner.publish(name, view, new)
     }
     fn list_views(&self) -> Result<Vec<String>> {
         self.inner.list_views()
@@ -544,6 +544,86 @@ fn a_repo_that_gains_an_id_replaces_its_old_rows() {
     let api_with_id = vec![pricing("acme/api", Some("1"))];
     f.ingest("v4", "github.com", api_with_id, Some("v1"));
     assert_eq!(rows(&f, "v4", api), 1);
+}
+
+#[test]
+fn old_pins_stay_with_the_repo_that_first_gained_an_id() {
+    let f = Fixture::new();
+    let api = "github.com/acme/api";
+    let before = vec![pricing("acme/api", None), shop("acme/web", None, api)];
+    f.ingest("v1", "github.com", before, None);
+    let first = vec![pricing("acme/api", Some("1"))];
+    f.ingest("v2", "github.com", first, Some("v1"));
+
+    // A fork with the same commit takes the name.
+    let fork = vec![pricing("acme/api", Some("2"))];
+    f.ingest("v3", "github.com", fork.clone(), Some("v2"));
+    f.ingest("v4", "github.com", fork, Some("v1"));
+    let rows = |view: &str| {
+        let view = scoped_view(&f.store, view, &everyone()).unwrap();
+        let mut rows: Vec<Value> = view["targets"].as_array().unwrap().clone();
+        rows.sort_by_key(|t| t["repo"].to_string());
+        rows
+    };
+    // In both views the caller still pins the repo it was built with, not the fork.
+    for view in ["v3", "v4"] {
+        let rows = rows(view);
+        assert_eq!(rows.len(), 3, "{view}");
+        let [fork, web, old] = &rows[..] else {
+            unreachable!()
+        };
+        assert_eq!(fork["repo"], api);
+        assert_eq!(web["repo"], "github.com/acme/web");
+        let pinned: Vec<&String> = web["pins"].as_object().unwrap().keys().collect();
+        assert_eq!(json!(pinned), json!([old["repo"]]), "{view}");
+        // Its facts use the same key as its row.
+        let files = old["files"].as_object().unwrap();
+        let prefix = format!("file:{}//", old["repo"].as_str().unwrap());
+        assert!(files.keys().all(|f| f.starts_with(&prefix)), "{old}");
+    }
+
+    // An update of the first repo replaces its old row, under whatever name it has now.
+    let renamed = vec![pricing("acme/prices", Some("1"))];
+    f.ingest("v5", "github.com", renamed, Some("v1"));
+    assert_eq!(rows("v5").len(), 2);
+    assert!(rows("v5")[1]["pins"]
+        .get("github.com/acme/prices")
+        .is_some());
+}
+
+#[test]
+fn a_repo_that_already_has_an_id_does_not_become_the_one_whose_name_it_takes() {
+    let f = Fixture::new();
+    let before = vec![
+        pricing("acme/api", None),
+        pricing("acme/fork", Some("2")),
+        shop("acme/web", None, "github.com/acme/api"),
+    ];
+    f.ingest("v1", "github.com", before, None);
+    let renamed = vec![pricing("acme/api", Some("2"))];
+    f.ingest("v2", "github.com", renamed, Some("v1"));
+    let v2 = scoped_view(&f.store, "v2", &everyone()).unwrap();
+    assert_eq!(v2["targets"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn two_ids_for_one_repo_at_once_are_refused() {
+    let f = Fixture::new();
+    f.ingest("v1", "github.com", vec![pricing("acme/api", None)], None);
+    let with_id =
+        |view: &str, id: &str| f.write(view, "github.com", vec![pricing("acme/api", Some(id))]);
+    for (id, ok) in [("1", true), ("2", false)] {
+        let f2 = Fixture::new();
+        f2.ingest("v1", "github.com", vec![pricing("acme/api", None)], None);
+        let racing = IngestedMidRequest {
+            inner: &f2.store,
+            next: with_id("v2", "1"),
+            once: Once::new(),
+        };
+        let out = ingest(&racing, &with_id("v3", id), None);
+        assert_eq!(out.is_ok(), ok, "{out:?}");
+        assert_eq!(f2.store.view("v3").is_ok(), ok);
+    }
 }
 
 #[test]

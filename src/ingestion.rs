@@ -5,7 +5,7 @@ use crate::model::{
     validate_edge_signature, validate_sha, Batch, Edge, Gap, LinchpinError, Result,
     SkippedFileRecord,
 };
-use crate::repos::{identify, IdentifiedManifest, NewIds};
+use crate::repos::{identify, IdentifiedManifest};
 use crate::runtime::read_runtime;
 use crate::scip::read_scip_bytes_with_docs;
 use crate::store::Store;
@@ -718,12 +718,13 @@ pub fn ingest(store: &dyn Store, manifest_path: &Path, base: Option<&str>) -> Re
         records,
         directory,
     } = identify(&doc, store.repos()?)?;
-    let new_ids = NewIds::new(&records)?;
-    parent.iter_mut().for_each(|row| new_ids.apply(row));
     let mut updates: BTreeSet<String> = items
         .iter()
         .filter_map(|r| r.get("repo").and_then(Value::as_str).map(String::from))
         .collect();
+    for row in &mut parent {
+        directory.update_keys(row, &updates);
+    }
     let aux: Vec<&str> = ["supply", "runtime"]
         .into_iter()
         .filter(|l| doc.get(*l).is_some())
