@@ -79,7 +79,16 @@ pub(crate) fn freeze_target(row: &mut Value, batch: &mut Batch) -> Result<()> {
     let gaps_vec: Vec<Gap> = gap_set.iter().cloned().collect();
     batch.gaps = gaps_vec.clone();
     row["gaps"] = serde_json::to_value(&gaps_vec)?;
-    let bid = digest(&json!([1, row["repo"], row["target"], edge_keys, gaps_vec]));
+    // The store keeps one copy of the facts under each ID, so the ID must cover all of them.
+    let bid = digest(&json!([
+        2,
+        row["repo"],
+        row["target"],
+        edge_keys,
+        gaps_vec,
+        batch.symbol_meta,
+        batch.skipped_files,
+    ]));
     row["batch"] = json!(bid);
     gap_set.clear();
     Ok(())

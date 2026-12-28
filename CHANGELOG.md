@@ -5,6 +5,7 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 ## [Unreleased]
 
+- Fixed old facts being used for a new commit. If a commit changed only a signature or an unread file, and no name moved, Linchpin kept the older version. `diff` could then miss a change, and an answer could be called complete when it wasn't. Load your repositories again under a new view name to get the right facts.
 - Added `partial_files` to manifest targets: files that the map covers only in part, because a dependency was missing or the code didn't compile. Answers mention them when they matter.
 - Fixed unread Go files in folders named `build`, `dist` or `target`. They were passed over, so an answer could be called complete without them.
 - Added `root` to manifest targets: the folder in the repository that the map was made in. Maps name their files from that folder, so a repository with several Go modules or TypeScript projects can now be loaded with the right file names. A target can also pin its own repository, for a module that uses an older release of the one next to it.
