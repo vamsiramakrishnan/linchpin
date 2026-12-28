@@ -165,7 +165,7 @@ A manifest can also name files about your packages and running services. `exampl
 
 | Key in the manifest | File | What it adds |
 | --- | --- | --- |
-| `supply.npm` | The output of `npm ls --all --json --long`. Without `--long`, packages are left out with no warning | Which npm package depends on which |
+| `supply.npm` | The output of `npm ls --all --json --long`. Without `--long`, npm leaves out the names of packages that come from a folder or from Git, and those become gaps | Which npm package depends on which |
 | `supply.sbom` | SPDX 2.3 or CycloneDX 1.5 files, as JSON | The packages in a build, and what they depend on |
 | `supply.osv` | The JSON output of `osv-scanner` | Security notices, and the packages they are about |
 | `supply.guac` | A GUAC query result | A second source for the links in the SBOM files |
