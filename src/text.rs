@@ -28,6 +28,8 @@ const MAX_PIECE_BYTES: usize = 64 << 20;
 const INDEX_BITS: u32 = 18;
 const INDEX_BYTES: usize = 1 << (INDEX_BITS - 3);
 const MAX_SNIPPET: usize = 200;
+/// How many pieces are searched before looking at the clock and the number of results again.
+const PIECES_AT_ONCE: usize = 16;
 const MAX_TIME: Duration = Duration::from_secs(10);
 
 pub(crate) struct Piece {
@@ -301,8 +303,13 @@ fn search_until(
         let target = request.repo.unwrap_or(request.view);
         gaps.insert(Gap::new("UNINDEXED", target, "no selected repositories"));
     }
+    let mut with_text = Vec::new();
     for (name, repo, commit) in &commits {
-        let detail = match store.text(repo, commit)? {
+        let left_out = store.text(repo, commit)?;
+        if left_out.is_some() {
+            with_text.push((name, repo, commit));
+        }
+        let detail = match left_out {
             Some(0) => continue,
             Some(left_out) => format!("files too large to search (over 10 MiB): {left_out}"),
             None => "the text of this repository was not loaded".to_string(),
@@ -315,9 +322,9 @@ fn search_until(
     // One more than asked for shows whether there are more.
     let max = request.limit + 1;
     let mut results = Vec::new();
-    'search: for (name, repo, commit) in &commits {
+    'search: for (name, repo, commit) in with_text {
         let pieces = store.text_candidates(repo, commit, &wanted.slots)?;
-        for some in pieces.chunks(threads * 2) {
+        for some in pieces.chunks(PIECES_AT_ONCE) {
             if Instant::now() >= deadline {
                 let detail = "the search took too long and stopped. Name a repository or a path";
                 gaps.insert(Gap::new("INCOMPLETE_TEXT", request.view, detail));

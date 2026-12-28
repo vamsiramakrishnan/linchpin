@@ -33,6 +33,10 @@ pub struct PointerInfo {
     pub updated_at: String,
 }
 
+fn no_text() -> LinchpinError {
+    LinchpinError::Usage("this store keeps no text".to_string())
+}
+
 pub trait Store: Send + Sync {
     fn publish(
         &self,
@@ -168,7 +172,7 @@ pub trait Store: Send + Sync {
     }
     /// Keep the text of every file in `dir`, which holds this commit. `repo` is a repo's key.
     fn put_text(&self, _repo: &str, _commit: &str, _dir: &Path) -> Result<()> {
-        Err(LinchpinError::Usage("this store keeps no text".to_string()))
+        Err(no_text())
     }
     /// How many files of a commit are missing from its text. `None` if no text was loaded.
     fn text(&self, _repo: &str, _commit: &str) -> Result<Option<u32>> {
@@ -176,7 +180,7 @@ pub trait Store: Send + Sync {
     }
     /// The pieces of a commit's text that may hold all of `slots`, in the order of their files.
     fn text_candidates(&self, _repo: &str, _commit: &str, _slots: &[usize]) -> Result<Vec<String>> {
-        Ok(Vec::new())
+        Err(no_text())
     }
     fn text_piece(&self, sha256: &str) -> Result<Vec<u8>> {
         Err(LinchpinError::Storage(format!("no text file {sha256}")))
