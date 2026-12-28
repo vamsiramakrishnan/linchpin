@@ -568,7 +568,7 @@ file:rk_9f8a...//src/quote.ts
 - **Rename:** the key stays, and both names work until another repo takes the old one.
 - **Takeover:** a repo with a different key that arrives under a used name gets the name. The old alias stays with `active = false`, so it can still be scrubbed. If the old repo has no other name, it is printed as its key.
 - **Grants** (`AuthorizedScope::resolve`) cover the repo that has the granted name now. A grant can also name a `repo_key`. When names are taken over, the most recently ingested manifest decides, so do not ingest old manifests again after a takeover.
-- **Scrubbing:** a gap is hidden if it mentions a denied repo by key or by any name it has had, with or without the host. A longer name that belongs to an allowed repo does not count as a mention.
+- **Scrubbing** covers gaps stored at ingest. One about a denied repo is dropped, and so is one in an evidence row that mentions a denied repo by key or by any name it has had, with or without the host. A longer name that belongs to an allowed repo does not count as a mention. A gap in the caller's own repo stays, and only its detail is withheld, because dropping it would make an incomplete answer look complete. Gaps that a query finds are built from what the caller can already see, so they are not scrubbed: a name in them can match a hidden repo by chance.
 - **Pins** are stored by key when the repo is known at ingest. Otherwise they keep the full name and are resolved on each read.
 - **Older databases** are refused (`PRAGMA user_version`), because their IDs would silently miss facts. There is no migration: linchpin has no users yet, so ingest the manifests again.
 

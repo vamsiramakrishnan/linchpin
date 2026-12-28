@@ -312,9 +312,8 @@ fn pr2_b5_scrubs_multiline_symbol_gap_referencing_denied_node() {
         !dumped.contains("demo/secret"),
         "B5 leaked denied repo: {dumped}"
     );
-    let pub_gaps = res["targets"][0]["gaps"].as_array().unwrap();
-    assert!(
-        pub_gaps.is_empty(),
-        "expected multiline leaky gap to be scrubbed: {pub_gaps:?}"
-    );
+    // The caller must still learn that linchpin could not read a symbol in this file.
+    let detail = "mentions something outside your grants";
+    let gap = json!({"code": "INVALID_SYMBOL", "target": f_pub, "detail": detail});
+    assert_eq!(res["targets"][0]["gaps"], json!([gap]));
 }
