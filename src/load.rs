@@ -287,17 +287,7 @@ impl Workshop<'_> {
             "pass" if done.truncated => Err("it printed too much to read".to_string()),
             "pass" => Ok(text),
             "timeout" => Err(format!("stopped after {} seconds", self.opts.timeout_secs)),
-            _ if text.contains("could not read Username") => Err(
-                "it doesn't exist, or Git has no sign-in for this server. Try `git clone` by hand"
-                    .to_string(),
-            ),
-            _ => {
-                let lines: Vec<&str> = text.lines().map(str::trim).collect();
-                let last = lines.iter().rev().filter(|l| !l.is_empty()).take(3);
-                let mut last: Vec<&str> = last.copied().collect();
-                last.reverse();
-                Err(last.join(" / ").chars().take(600).collect())
-            }
+            _ => Err(reason(&text)),
         }
     }
 
@@ -511,6 +501,19 @@ impl Workshop<'_> {
             problem,
         })
     }
+}
+
+/// Why a program failed, from what it printed.
+fn reason(text: &str) -> String {
+    if text.contains("could not read Username") {
+        return "it doesn't exist, or Git has no sign-in for this server. Try `git clone` by hand"
+            .to_string();
+    }
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let last = lines.iter().rev().filter(|l| !l.is_empty()).take(3);
+    let mut last: Vec<&str> = last.copied().collect();
+    last.reverse();
+    last.join(" / ").chars().take(600).collect()
 }
 
 fn clear(dir: &Path) -> std::result::Result<(), String> {
@@ -1174,6 +1177,15 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_is_explained_by_the_last_lines() {
+        assert_eq!(reason("a\n b\n\nc \nd\n"), "b / c / d");
+        assert_eq!(reason(""), "");
+        assert_eq!(reason(&"x".repeat(700)).len(), 600);
+        let git = "fatal: could not read Username for 'https://h': terminal prompts disabled";
+        assert!(reason(git).contains("no sign-in"));
+    }
+
+    #[test]
     fn a_release_has_the_tag_that_go_expects() {
         for (folder, path, tag) in [
             ("", "ex.org/a", "v2.0.0"),
@@ -1185,6 +1197,8 @@ mod tests {
             ("dev2", "ex.org/dev2", "dev2/v2.0.0"),
             ("v", "ex.org/v", "v/v2.0.0"),
             ("view", "ex.org/view", "view/v2.0.0"),
+            ("a2", "ex.org/a2", "a2/v2.0.0"),
+            ("subv2", "ex.org/a/v2", "subv2/v2.0.0"),
         ] {
             let module = Module {
                 folder: folder.into(),

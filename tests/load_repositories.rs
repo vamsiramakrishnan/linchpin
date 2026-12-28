@@ -737,6 +737,7 @@ fn it_explains_what_it_cannot_do() {
         (&[], "name at least one repository"),
         (&["./a/lib", "./a/lib#main"], "a/lib is listed twice"),
         (&["./a/none"], "cannot open ./a/none"),
+        (&["/usr"], "cannot name /usr"),
         (&["./a/lib#-x"], "not a branch, tag or commit"),
         (&["./a/lib#a:b"], "not a branch, tag or commit"),
         (&["./a/lib#"], "not a branch, tag or commit"),
@@ -772,6 +773,30 @@ fn it_explains_what_it_cannot_do() {
     lock.lock().unwrap();
     let said = world.refuses(&["./a/lib"]);
     assert!(said.contains("another `linchpin load`"), "{said}");
+}
+
+#[test]
+fn it_starts_again_after_it_was_stopped_halfway() {
+    let world = World::new();
+    let commit = world.commit("a/lib", &[lib(&["Calc"])]);
+    world.load(&["./a/lib"]);
+    let repos = world.path("db.sqlite.work/src");
+    let repo = fs::read_dir(repos).unwrap().next().unwrap().unwrap().path();
+    let part = repo.join(format!("{commit}.part"));
+    fs::rename(repo.join(&commit), &part).unwrap();
+    assert_eq!(world.load(&["./a/lib"])["changed"], false);
+    assert!(repo.join(&commit).exists() && !part.exists());
+}
+
+#[test]
+fn a_scip_go_that_does_not_start_is_explained() {
+    let world = World::new();
+    world.commit("a/lib", &[lib(&["Calc"])]);
+    // The first one found is the one to explain, not the places tried after it.
+    let script = "#!/bin/sh\necho needs a newer system\nexit 1\n";
+    write_file(&world.path("bin"), "scip-go", script);
+    let said = world.refuses(&["./a/lib"]);
+    assert!(said.contains("needs a newer system"), "{said}");
 }
 
 #[test]
