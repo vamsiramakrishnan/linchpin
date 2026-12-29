@@ -1084,8 +1084,11 @@ fn a_removal_is_certain_unless_a_skipped_library_file_may_hold_the_name() {
 fn a_skipped_library_file_that_only_uses_a_name_does_not_hold_it() {
     let certain = |gone: &str, defines: &[&str]| {
         let gone = go("v1", gone);
-        let old = Code::default().define(&gone, FUNC, "old");
-        let mut new = Code::within("log/").define(&go("v2", "log/Keep()."), FUNC, "kept");
+        let file = |v: &str| {
+            Code::within("log/").define(&go(v, "log/File#"), STRUCT, "type File struct{}")
+        };
+        let old = file("v1").define(&gone, FUNC, "old");
+        let mut new = file("v2");
         new.batch.skipped_files.push(SkippedFileRecord {
             path: "log/a_windows.go".into(),
             language: "go".into(),
@@ -1100,10 +1103,10 @@ fn a_skipped_library_file_that_only_uses_a_name_does_not_hold_it() {
     };
     assert!(certain("log/New().", &["Open", "File.New"]));
     assert!(!certain("log/New().", &["Open", "New"]));
+    assert!(certain("log/File#Close().", &["Close", "New.Close"]));
     assert!(!certain("log/File#Close().", &["File.Close"]));
     // The type is defined there, perhaps with a field of this name.
     assert!(!certain("log/File#Close().", &["File"]));
-    assert!(!certain("log/File#", &["File"]));
 }
 
 #[test]
@@ -2035,6 +2038,20 @@ fn a_file_outside_the_map_uses_a_method_only_after_a_dot() {
         called.app = app;
     };
     assert_eq!(list(package, &variable), "not_checked");
+    // These are not variables: a function, a field and a package.
+    for own in ["app`/errors().", "app`/State#errors.", "app/errors`/"] {
+        let other = |called: &mut Called| {
+            let own = format!("scip:scip-go gomod example.org/app v1 `example.org/{own}");
+            let app = std::mem::take(&mut called.app);
+            let mut app = app.define(&own, 0, "errors");
+            let edge = app.batch.edges.last_mut().unwrap();
+            edge.dst = "file:demo/app//main.go".into();
+            edge.proof["path"] = json!("main.go");
+            app.batch.symbol_meta.last_mut().unwrap().def_file = edge.dst.clone();
+            called.app = app;
+        };
+        assert_eq!(list(package, &other), "no_break_found", "{own}");
+    }
     // The file can't be read at all.
     let mut called = Called::new(
         "log/Config#New().",
@@ -2181,7 +2198,7 @@ fn a_type_that_moved_or_includes_another_is_not_a_renamed_one() {
 
 #[test]
 fn a_skipped_library_file_can_give_a_type_a_borrowed_field_as_a_method() {
-    let list = |words: &[&str]| {
+    let list = |words: &[&str], gaps: Value| {
         let opts = |v: &str, body: &str| {
             let text = format!("type CounterOpts struct{{ {body} }}");
             Code::within("log/").define(&go(v, "log/CounterOpts#"), STRUCT, &text)
@@ -2194,11 +2211,16 @@ fn a_skipped_library_file_can_give_a_type_a_borrowed_field_as_a_method() {
         });
         let app = Code::default().uses("demo/app", &[&go("v1", "log/CounterOpts#Help.")]);
         let case = Case::new(opts("v1", "Name string; Help string"), new);
-        let answer = case.project("demo/app", app).run();
+        let mut case = case.project("demo/app", app);
+        case.targets[0]["gaps"] = gaps;
+        let answer = case.run();
         repos(&answer, "breaks") == ["demo/app"]
     };
-    assert!(list(&["Help"]));
-    assert!(!list(&["Help", "CounterOpts"]));
+    assert!(list(&["Help"], json!([])));
+    assert!(!list(&["Help", "CounterOpts"], json!([])));
+    // Something is missing from the map of the new version.
+    let gap = json!([{"code": "MISSING", "target": "demo/lib", "detail": "x"}]);
+    assert!(!list(&["Help"], gap));
 }
 
 #[test]

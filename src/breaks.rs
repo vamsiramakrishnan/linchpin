@@ -442,7 +442,7 @@ fn renamed_types(old: &Version<'_>, new: &Version<'_>) -> BTreeMap<String, Strin
     let added = only_in(new, old);
     for gone in only_in(old, new) {
         for added in &added {
-            if gone.kind != added.kind || go_pkg_of(&gone.join_key) != go_pkg_of(&added.join_key) {
+            if go_pkg_of(&gone.join_key) != go_pkg_of(&added.join_key) {
                 continue;
             }
             let pair = BTreeMap::from([(gone.join_key.clone(), added.join_key.clone())]);
@@ -633,12 +633,11 @@ fn compare_borrowed(
             };
             if let Some(change) = change {
                 let text = |ty: &str| format!("struct field {field} {ty}");
-                let hidden = !new_is_whole || new.may_hide(&name);
                 let removed = change == Change::MemberRemoved;
                 let difference = Difference {
                     calls: Calls::SayNothing,
                     change,
-                    certain: removed && !hidden && gone_from(includes, new, &name)?,
+                    certain: removed && new_is_whole && gone_from(includes, new, &name)?,
                     gives_another: change == Change::SignatureChanged,
                     before: text(ty),
                     after: field_now.flatten().map(text).unwrap_or_default(),
@@ -1102,9 +1101,7 @@ fn check_project(
     let only_members = |names: &[&String]| {
         !names.is_empty() && names.iter().all(|n| is_go(n) && split_member(n).is_some())
     };
-    let readable = outside.iter().filter(|(_, file, names)| {
-        !has_flag(file, UNREAD) && file.path.ends_with(".go") && only_members(names)
-    });
+    let readable = outside.iter().filter(|(_, _, names)| only_members(names));
     paths.extend(readable.map(|(_, file, _)| file.path.clone()));
     let commit = row["commit"].as_str().unwrap_or("");
     let texts = read_files(w.store, project, commit, &paths)?;

@@ -159,7 +159,8 @@ pub struct Module<'a> {
     pub name: &'a str,
     /// The functions it defines, one on each line from line 3: `Calc`, or `Calc(n int)`.
     pub defines: &'a [&'a str],
-    /// The functions it calls after those, each with its module and version.
+    /// The functions it uses after those, each with its module and version. `Calc` is in a
+    /// comment, and `Calc(1)` is a call.
     pub calls: &'a [(&'a str, &'a str, &'a str)],
     pub go_mod: &'a str,
 }
@@ -247,8 +248,15 @@ impl World {
             }
             for (from, version, function) in module.calls {
                 let line = i32::try_from(text.lines().count()).unwrap();
-                uses.push(enc_occ(&[line, 0, 1], &symbol(from, version, function), 0));
-                text += "// a call\n";
+                let name = function.split('(').next().unwrap();
+                let (code, column) = if name == *function {
+                    ("// a call\n".to_string(), 0)
+                } else {
+                    (format!("func _() {{ {function} }}\n"), 11)
+                };
+                let range = [line, column, column + 1];
+                uses.push(enc_occ(&range, &symbol(from, version, name), 0));
+                text += &code;
             }
             let scip = enc_index("scip-go", "1", &[enc_doc("a.go", "go", &uses, &functions)]);
             write_file(&dir, "a.go", &text);
