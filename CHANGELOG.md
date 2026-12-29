@@ -6,6 +6,9 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 ## [Unreleased]
 
 - Added `linchpin breaks`, also as an MCP tool. Edit a Go library, run it in that folder, and it lists the loaded repositories that stop compiling because of your edit, with the file and line. You don't need to commit first. Projects that already had trouble with the loaded version are listed apart. The MCP tool needs `--workspace-root`.
+- `breaks` and `diff` now say for certain that a removed or renamed Go field or method breaks the projects that use it. Before, that was always "may break". It stays "may break" if an included type could still supply the name.
+- `breaks` and `diff` no longer warn about projects that use a renamed Go type without writing its name, as in `log.New().Info()`. If only the name of the type changed, those projects still compile.
+- Fixed a missed warning in `breaks` and `diff`. If a Go struct includes another type with a tag after it, such as `Base` with `yaml:",inline"`, a change to the included type wasn't passed on.
 - Fixed `load` for programs that carry files made by a build, such as the pages of a web app. Without those files Go refuses the package that embeds them and everything that uses it, so the main program was missing from the map. In Alertmanager 22 files were affected. Go now gets empty files in their place. Your copy of the repository isn't changed.
 - Loading a map is about a fifth faster on a computer with 4 cores, because source files are read at the same time.
 - Fixed `diff` for a library that brings along a newer version of another one. In a Go build, a project that moves to the new version gets both, but `diff` compared only the library you named. It could say "no break found" for a project that stops compiling because of the other library. It now compares both and lists the other one under `also_moves`. If the other one isn't loaded at the right commit, the project is `not_checked`.
