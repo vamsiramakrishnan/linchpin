@@ -1778,6 +1778,7 @@ impl Called {
                 language: "go".into(),
                 package_name: "app".into(),
                 identifiers: vec!["New".into()],
+                imports: vec!["example.org/lib/log".into()],
                 ..SkippedFileRecord::default()
             });
         }
@@ -1953,6 +1954,17 @@ fn a_changed_method_breaks_its_callers_but_never_clears_them() {
         called.app = app.uses("demo/app", &[&get("v1")]);
     };
     assert_eq!(list(more, &source), "may_break");
+}
+
+#[test]
+fn a_file_outside_the_map_may_call_a_changed_function() {
+    let code = "package app\nimport \"example.org/lib/log\"\nvar x = log.New(1)";
+    let (before, after) = ("func New(a int)", "func New(a, b int)");
+    let mut called = Called::new("log/New().", before, after, "");
+    called.app = called.app.uses("demo/app", &[&go("v1", "log/")]);
+    called.outside = Some(code);
+    let (list, answer) = called.list();
+    assert_eq!(list, "not_checked", "{answer}");
 }
 
 #[test]
