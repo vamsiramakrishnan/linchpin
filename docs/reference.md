@@ -104,7 +104,7 @@ Add `--require-complete` to exit with 3 when something couldn't be checked. Use 
 
 If you change what a function takes or returns, Linchpin reads each call in the other repositories. A new required argument breaks every caller. An optional one at the end breaks nobody who only calls the function. For a method, the callers can be fine while the type no longer fits an interface somewhere, so an optional argument there stays `may_break`.
 
-Linchpin compares names and signatures. It doesn't compile the other repositories, and it can't see a change in what a function does. If others changed the library since you loaded it and your folder has their changes, those count too. Run `load` again first to see only yours. We [compared it with the Go compiler](breaks-trial.md) on 32 edits.
+Linchpin compares names and signatures. It doesn't compile the other repositories, and it can't see a change in what a function does. If others changed the library since you loaded it and your folder has their changes, those count too. Run `load` again first to see only yours. We [compared it with the Go compiler](breaks-trial.md) on 80 edits to two libraries.
 
 ## Which consumers might stop compiling?
 
