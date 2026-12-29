@@ -5,12 +5,15 @@ use crate::model::{
     sha256_hex, validate_edge_signature, validate_sha, Batch, Edge, Gap, LinchpinError, Result,
     SkippedFileRecord,
 };
+use crate::parallel::{cores, in_parallel};
 use crate::repos::{identify, IdentifiedManifest};
 use crate::runtime::read_runtime;
 use crate::scip::read_scip_bytes_with_docs;
 use crate::store::Store;
 use crate::supply::{read_supply, require_purl};
-use crate::syntax::{indexed_language, summarize_skipped_file};
+use crate::syntax::{
+    file_and_decl_ast_meta, indexed_language, summarize_skipped_file, FileAstMeta,
+};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -357,18 +360,29 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
         }
         let mut extra_impl_edges: Vec<Edge> = Vec::new();
         let mut file_ast_hashes = Map::new();
-        for doc in &docs {
+        // Parsing is most of the work here, and each file is on its own.
+        let read = |doc: &String| -> Result<Option<(String, Option<FileAstMeta>)>> {
             let f = safe_join(&src_dir, doc)?;
             if !f.is_file() {
+                return Ok(None);
+            }
+            let bytes = fs::read(&f)?;
+            let meta = std::str::from_utf8(&bytes).ok().map(|text| {
+                let pairs = def_lines_by_file.get(doc).map(Vec::as_slice).unwrap_or(&[]);
+                let lines: Vec<i32> = pairs.iter().map(|(_, ln)| *ln).collect();
+                file_and_decl_ast_meta(doc, text, &lines)
+            });
+            Ok(Some((sha256_hex(&bytes), meta)))
+        };
+        for (doc, read) in docs.iter().zip(in_parallel(&docs, cores(), read)) {
+            let Some((val, meta)) = read? else {
                 return unindexed_target(
                     row,
                     repo,
                     target,
                     format!("missing indexed source: {doc}"),
                 );
-            }
-            let bytes = fs::read(&f)?;
-            let val = sha256_hex(&bytes);
+            };
             if let Some(prev) = hashes.get(doc) {
                 if prev != &val {
                     return unindexed_target(
@@ -380,10 +394,8 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
                 }
             }
             hashes.insert(doc.clone(), val);
-            if let Ok(src_text) = std::str::from_utf8(&bytes) {
+            if let Some(meta) = meta {
                 let pairs = def_lines_by_file.get(doc).map(Vec::as_slice).unwrap_or(&[]);
-                let lines: Vec<i32> = pairs.iter().map(|(_, ln)| *ln).collect();
-                let meta = crate::syntax::file_and_decl_ast_meta(doc, src_text, &lines);
                 if let Some(fh) = meta.file_hash {
                     if let Ok(fnode) = file_id(repo, doc) {
                         file_ast_hashes.insert(fnode, json!(fh));

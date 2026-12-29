@@ -3,6 +3,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+/// How many threads to use for work that only needs the processor.
+pub(crate) fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+}
+
 /// Run `work` for every item, at most `jobs` at a time. Results keep the order of the items.
 pub(crate) fn in_parallel<T: Sync, R: Send>(
     items: &[T],
@@ -36,6 +41,13 @@ pub(crate) fn in_parallel<T: Sync, R: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_uses_more_than_one_core_if_there_are_any_and_never_too_many() {
+        let there = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(cores() > 1, there > 1);
+        assert!((1..=8).contains(&cores()));
+    }
 
     #[test]
     fn work_is_shared_and_keeps_its_order() {
