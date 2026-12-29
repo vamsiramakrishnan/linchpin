@@ -8,7 +8,7 @@
 use crate::auth::AuthorizedScope;
 use crate::engine::scoped_commits;
 use crate::model::{sha256_hex, Gap, LinchpinError, Result};
-use crate::parallel::in_parallel;
+use crate::parallel::{cores, in_parallel};
 use crate::search::{SearchMode, SearchRequest};
 use crate::store::Store;
 use regex::bytes::{Regex, RegexBuilder};
@@ -317,7 +317,7 @@ fn search_until(
         gaps.insert(Gap::new("INCOMPLETE_TEXT", name, detail));
     }
 
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let threads = cores();
     let path = request.path.unwrap_or_default();
     // One more than asked for shows whether there are more.
     let max = request.limit + 1;
