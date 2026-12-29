@@ -385,6 +385,7 @@ fn brief_diff(result: &Value) -> Value {
             compatibility[format!("{key}_count")] = json!(rows.len());
         }
     }
+    compatibility["checked"] = result["compatibility"]["checked"].clone();
     let side_brief = |side: &str| {
         let gaps = result[side]["gaps"].as_array().cloned().unwrap_or_default();
         let gc = gaps.len();

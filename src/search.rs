@@ -736,5 +736,9 @@ pub fn run_refs(
         )?
         .unwrap_or_else(|| json!({"symbols": [], "results": [], "next_cursor": Value::Null}))
     };
+    let mut data = data;
+    if data["symbols"].as_array().is_some_and(|s| !s.is_empty()) {
+        data["checked"] = work.what_was_checked();
+    }
     Ok(finalize_summary(&mut work, "references", data))
 }

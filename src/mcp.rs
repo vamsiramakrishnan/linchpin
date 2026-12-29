@@ -202,7 +202,7 @@ pub fn tool_definitions() -> Value {
         ),
         tool_def::<DiffArgs>(
             "diff",
-            "Compare repo across base and head views to compute cross-repo blast radius and gaps.",
+            "See what a change to a repository affects. `compatibility` lists the projects that stop compiling when they move to the version in the head view, and `checked` says what that rests on. To check one version, give the same view twice.",
         ),
         tool_def::<SearchArgs>(
             "search",
@@ -210,7 +210,7 @@ pub fn tool_definitions() -> Value {
         ),
         tool_def::<RefsArgs>(
             "refs",
-            "Resolve an exact 1-based source position and return pin-verified compiler references.",
+            "Find every use of the name at an exact 1-based source position, across repositories, from compiler maps. `checked` says what was searched.",
         ),
         tool_def::<ActivityArgs>(
             "activity",

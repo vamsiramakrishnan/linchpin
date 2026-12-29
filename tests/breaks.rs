@@ -1518,3 +1518,52 @@ fn a_borrowed_field_of_a_changed_type_may_break() {
     );
     assert_eq!(repos(&answer, "no_break_found"), ["demo/safe"], "{answer}");
 }
+
+#[test]
+fn an_answer_says_what_it_rests_on() {
+    let gone = go("v1", "log/New().");
+    let kept = go("v1", "log/Keep().");
+    let old = Code::default()
+        .define(&gone, FUNC, "func New()")
+        .define(&kept, FUNC, "func Keep()");
+    let new = Code::default().define(&go("v2", "log/Keep()."), FUNC, "func Keep()");
+    let app = |repo: &str, name: Option<&str>| {
+        let mut app = Code::default().uses(repo, &[&kept]);
+        if let Some(name) = name {
+            app.batch.skipped_files.push(SkippedFileRecord {
+                path: "main_windows.go".into(),
+                language: "go".into(),
+                package_name: "main".into(),
+                imports: vec!["example.org/lib/log".into()],
+                identifiers: vec![name.into()],
+                ..SkippedFileRecord::default()
+            });
+        }
+        app
+    };
+    let case = Case::new(old, new)
+        .project("demo/plain", app("demo/plain", None))
+        .project("demo/safe", app("demo/safe", Some("Keep")))
+        .project("demo/unsure", app("demo/unsure", Some("New")))
+        .pinned("demo/current", Code::default(), json!({"demo/lib": NEW}));
+    let answer = case.run();
+    let checked = &answer["checked"];
+    assert_eq!(checked["compared"], 3, "{answer}");
+    assert_eq!(checked["files_outside_maps"], 2);
+    assert_eq!(checked["may_use_a_changed_name"], 1);
+    let note = checked["note"].as_str().unwrap();
+    assert!(note.contains("uses now: 3."), "{note}");
+    assert!(note.contains("may use it: 1,"), "{note}");
+
+    // Nothing that a caller may not read is counted.
+    for (repo, files) in [("demo/plain", 0), ("demo/safe", 1)] {
+        let allowed = BTreeSet::from(["demo/lib".into(), repo.into()]);
+        let answer = case.ask(100, &AuthorizedScope::from_repos(allowed));
+        let checked = &answer["checked"];
+        assert_eq!(checked["compared"], 1, "{answer}");
+        assert_eq!(checked["files_outside_maps"], files);
+        assert_eq!(checked["may_use_a_changed_name"], 0);
+        let note = checked["note"].as_str().unwrap();
+        assert_eq!(note.contains("left out"), files > 0, "{note}");
+    }
+}
