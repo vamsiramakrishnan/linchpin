@@ -443,6 +443,56 @@ fn a_problem_that_go_finds_is_reported_and_tried_again() {
 }
 
 #[test]
+fn a_package_is_mapped_without_the_files_that_a_build_makes_for_it() {
+    let world = World::new();
+    world.commit("a/lib", &[lib(&["Calc"])]);
+    world.git("a/lib", &["tag", "v1.0.0"]);
+    let calls = [("ex.org/lib", "v1.0.0", "Calc")];
+    write_file(&world.path("a/app"), "static/.gitkeep", "");
+    world.commit("a/app", &[app(&calls)]);
+    let patterns = "all:web/dist\nstatic\n";
+    fs::write(world.path("bin/embeds_ex.org_app"), patterns).unwrap();
+    let load = || {
+        let mut load = world.command(env!("CARGO_BIN_EXE_linchpin"));
+        load.args(["load", "./a/lib", "./a/app"]);
+        let out = load.env("GOFLAGS", "-mod=mod").output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
+    };
+
+    // A version of Go that doesn't accept the list leaves everything as it was.
+    fs::write(world.path("bin/refuses_overlay"), "").unwrap();
+    let report = load();
+    let reason = &report["partly_loaded"][0]["reason"];
+    assert_eq!(reason, "no matching files found", "{report}");
+
+    fs::remove_file(world.path("bin/refuses_overlay")).unwrap();
+    let report = load();
+    assert_eq!(report["partly_loaded"], json!([]), "{report}");
+    let flags = fs::read_to_string(world.path("bin/flags")).unwrap();
+    assert!(flags.starts_with("-mod=mod '-overlay=/"), "{flags}");
+    let overlay = fs::read(world.path("bin/overlay")).unwrap();
+    let overlay: Value = serde_json::from_slice(&overlay).unwrap();
+    let replaced = overlay["Replace"].as_object().unwrap();
+    let ends = |end: &str| replaced.keys().filter(|path| path.ends_with(end)).count();
+    assert_eq!((ends("/web/dist"), ends("/static/x")), (1, 1), "{overlay}");
+    assert_eq!(replaced.len(), 2);
+    for empty in replaced.values() {
+        assert_eq!(fs::read(empty.as_str().unwrap()).unwrap(), b"");
+    }
+
+    // Nothing was added to the copy of the repository, whose text can be searched.
+    let mut looked_at = 0;
+    for repo in fs::read_dir(world.path("db.sqlite.work/src")).unwrap() {
+        for commit in fs::read_dir(repo.unwrap().path()).unwrap() {
+            let dir = commit.unwrap().path();
+            assert!(!dir.join("web").exists() && !dir.join("static/x").exists());
+            looked_at += usize::from(dir.join("static/.gitkeep").exists());
+        }
+    }
+    assert_eq!(looked_at, 1);
+}
+
+#[test]
 fn a_module_without_a_map_is_reported() {
     let world = World::new();
     world.commit("a/lib", &[lib(&["Calc"])]);

@@ -65,11 +65,17 @@ static GO_COMMIT_VERSION: LazyLock<Regex> = LazyLock::new(|| {
 /// Increase this when maps are made in another way, so that old ones are not used again.
 const MAP_FORMAT: u32 = 1;
 
-/// Makes `go list` print one line for each package that has a problem: its folder, then why.
+/// Makes `go list` print one line for each package that has a problem: its folder, then why. If
+/// the problem is with the package itself, a line follows for each pattern of files it embeds.
 const PROBLEMS: &str = concat!(
     r#"{{if or .Error .DepsErrors}}problem{{"\t"}}{{.Dir}}"#,
     r#"{{with .Error}}{{"\t"}}{{printf "%q" .Err}}{{end}}"#,
     r#"{{range .DepsErrors}}{{"\t"}}{{printf "%q" .Err}}{{end}}{{end}}"#,
+    r#"{{if .Error}}"#,
+    r#"{{range .EmbedPatterns}}{{"\nembed\t"}}{{$.Dir}}{{"\t"}}{{printf "%q" .}}{{end}}"#,
+    r#"{{range .TestEmbedPatterns}}{{"\nembed\t"}}{{$.Dir}}{{"\t"}}{{printf "%q" .}}{{end}}"#,
+    r#"{{range .XTestEmbedPatterns}}{{"\nembed\t"}}{{$.Dir}}{{"\t"}}{{printf "%q" .}}{{end}}"#,
+    r#"{{end}}"#,
 );
 
 pub struct LoadOptions {
@@ -479,8 +485,16 @@ impl<'a> Workshop<'a> {
         // Without this, Go would also use a `go.work` in a folder above the work folder.
         let workspace = workspace(dir, folder);
         let go_work = workspace.as_ref().map(|file| file.to_string_lossy());
-        let env = [("GOWORK", go_work.as_deref().unwrap_or("off"))];
-        let report = self.run(&check, Some(&module_dir), &env)?;
+        let mut env = vec![("GOWORK", go_work.as_deref().unwrap_or("off"))];
+        let mut report = self.run(&check, Some(&module_dir), &env)?;
+        let overlay = self.stand_in(&missing_embeds(&report, dir), &key)?;
+        if let Some((_, flags)) = &overlay {
+            env.push(("GOFLAGS", flags));
+            match self.run(&check, Some(&module_dir), &env) {
+                Ok(better) => report = better,
+                Err(_) => drop(env.pop()),
+            }
+        }
         let (partial_files, problem) = partial_files(&report, dir)?;
         // A missing library may be there next time. Use a map with holes again only while Go
         // reports the same problems.
@@ -512,12 +526,71 @@ impl<'a> Workshop<'a> {
             }
             fs::rename(&part, &map).map_err(|e| format!("scip-go made no map: {e}"))?;
         }
+        if let Some((file, _)) = overlay {
+            fs::remove_file(file).map_err(|e| e.to_string())?;
+        }
         Ok(Map {
             file,
             partial_files,
             problem,
         })
     }
+
+    /// Makes Go act as if there were an empty file at each of these paths. Returns the list that
+    /// Go reads, and the setting that points to it. Nothing is written to the paths themselves.
+    fn stand_in(
+        &self,
+        paths: &BTreeSet<PathBuf>,
+        key: &str,
+    ) -> std::result::Result<Option<(PathBuf, String)>, String> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let empty = self.work.join("maps/empty");
+        let list = self.work.join(format!("maps/{key}.overlay.json"));
+        let replace: BTreeMap<_, _> = paths.iter().map(|path| (path, &empty)).collect();
+        fs::write(&empty, "").map_err(|e| e.to_string())?;
+        fs::write(&list, json!({"Replace": replace}).to_string()).map_err(|e| e.to_string())?;
+        let flags = self.run(&["go", "env", "GOFLAGS"], None, &[])?;
+        // Go splits this setting at spaces, except between quotes.
+        let flags = format!("{} '-overlay={}'", flags.trim(), list.display());
+        Ok(Some((list, flags)))
+    }
+}
+
+/// Files that a package embeds and that are not there, often because a build step makes them, such
+/// as the pages of a web app. Go refuses the package and every package that uses it. What is in
+/// the files makes no difference to a map.
+fn missing_embeds(report: &str, dir: &Path) -> BTreeSet<PathBuf> {
+    let mut missing = BTreeSet::new();
+    for line in report.lines() {
+        let fields = line
+            .strip_prefix("embed\t")
+            .and_then(|l| l.split_once('\t'));
+        let Some((folder, pattern)) = fields else {
+            continue;
+        };
+        // Go quotes the pattern, and JSON reads the same quotes.
+        let pattern: String = serde_json::from_str(pattern).unwrap_or_default();
+        let name = pattern.strip_prefix("all:").unwrap_or(&pattern);
+        // Any name that fits the pattern will do. A new Go file would change the package.
+        let name = name.replace(['*', '?'], "x");
+        if name.is_empty() || name.contains(['[', '\\']) || name.ends_with(".go") {
+            continue;
+        }
+        let path = Path::new(folder).join(name);
+        if !path.starts_with(dir) || path.is_file() {
+            continue;
+        }
+        // A folder can be there and hold nothing that Go would embed.
+        missing.insert(if path.is_dir() { path.join("x") } else { path });
+    }
+    let inside = |path: &PathBuf| missing.iter().any(|m| m != path && m.starts_with(path));
+    let folders: Vec<PathBuf> = missing.iter().filter(|p| inside(p)).cloned().collect();
+    for folder in folders {
+        missing.remove(&folder);
+    }
+    missing
 }
 
 /// Why a program failed, from what it printed.
@@ -1172,6 +1245,43 @@ mod tests {
         }
         let nested = read("https://git.example.org:8443/group/sub/api");
         assert_eq!(nested.0, "git.example.org:8443/group/sub/api");
+    }
+
+    #[test]
+    fn it_finds_the_embedded_files_that_are_missing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path();
+        fs::create_dir_all(dir.join("ui/kept")).unwrap();
+        fs::write(dir.join("ui/there.txt"), "x").unwrap();
+        let find = |folder: &str, patterns: &[&str]| -> Vec<String> {
+            let mut report = format!("problem\t{folder}\t\"why\"\n");
+            for pattern in patterns {
+                report += &format!("embed\t{folder}\t{}\n", json!(pattern));
+            }
+            let missing = missing_embeds(&report, dir);
+            let names = missing.iter().map(|p| p.strip_prefix(dir).unwrap());
+            names.map(|p| p.to_str().unwrap().to_string()).collect()
+        };
+        let ui = dir.join("ui").to_str().unwrap().to_string();
+        let patterns = ["dist", "all:web", "static/*.js", "sp ace", "v?.txt"];
+        let found = [
+            "ui/dist",
+            "ui/sp ace",
+            "ui/static/x.js",
+            "ui/vx.txt",
+            "ui/web",
+        ];
+        assert_eq!(find(&ui, &patterns), found);
+        // What is there stays, but a folder may hold nothing that can be embedded.
+        assert_eq!(find(&ui, &["there.txt", "kept"]), ["ui/kept/x"]);
+        // One pattern can name a folder and another a file in it.
+        assert_eq!(
+            find(&ui, &["dist", "dist/index.html"]),
+            ["ui/dist/index.html"]
+        );
+        let nothing: [&str; 0] = [];
+        assert_eq!(find(&ui, &["", "[a-z].js", "a\\b", "x.go"]), nothing);
+        assert_eq!(find("/elsewhere", &["dist"]), nothing);
     }
 
     #[test]
