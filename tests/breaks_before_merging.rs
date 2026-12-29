@@ -114,6 +114,7 @@ fn it_says_who_an_uncommitted_change_breaks_and_leaves_everything_as_it_was() {
     assert_eq!(repos(&answer, "not_checked"), Vec::<&str>::new());
     assert_eq!(answer["repo"], "a/lib");
     assert_eq!(answer["changed_names"], 1);
+    assert_eq!(answer["checked"]["compared"], 3);
     assert_eq!(answer["does_not_compile"], json!([]));
     assert_eq!(answer["coverage"], "indexed_scope");
     assert_eq!(
@@ -202,6 +203,94 @@ fn it_reads_the_files_that_git_would_commit() {
 }
 
 #[test]
+fn a_file_changed_right_after_it_was_staged_is_read_again() {
+    let world = three_projects();
+    // Both have the same size, and get the same time as Git's list of staged files. Then only the
+    // time of that list tells Git to look again.
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let same_time = |file: &str| {
+        let file = fs::File::options()
+            .write(true)
+            .open(world.path("a/lib").join(file));
+        file.unwrap().set_modified(when).unwrap();
+    };
+    world.git("a/lib", &["config", "core.trustctime", "false"]);
+    world.write("a/lib", &[lib(&["Calc"])]);
+    same_time("a.go");
+    same_time("map.scip");
+    world.git("a/lib", &["add", "-A"]);
+    world.write("a/lib", &[lib(&["Keep"])]);
+    for file in ["a.go", "map.scip", ".git/index"] {
+        same_time(file);
+    }
+    let answer = breaks(&world, &["a/lib"]);
+    assert_eq!(repos(&answer, "breaks"), ["a/app"], "{answer}");
+}
+
+#[test]
+fn a_project_that_follows_a_branch_uses_the_loaded_version() {
+    let world = three_projects();
+    let work = world.path("db.sqlite.work");
+    // `load` writes a manifest for each view, and names them after it.
+    let view: Value = serde_json::from_slice(&world.linchpin(&["view", "main"]).stdout).unwrap();
+    let manifest = work.join(format!("{}.json", view["view"].as_str().unwrap()));
+    let mut doc: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    doc["view"] = json!("branches");
+    for row in doc["targets"].as_array_mut().unwrap() {
+        for (_, pin) in row["pins"].as_object_mut().into_iter().flatten() {
+            *pin = json!("branch:main");
+        }
+    }
+    fs::write(work.join("branches.json"), doc.to_string()).unwrap();
+    let out = world.linchpin(&["ingest", work.join("branches.json").to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+
+    world.write("a/lib", &[lib(&["Keep"])]);
+    let answer = breaks(&world, &["a/lib", "--view", "branches"]);
+    assert_eq!(repos(&answer, "breaks"), ["a/app"], "{answer}");
+    assert_eq!(repos(&answer, "no_break_found"), ["a/other"]);
+    // Its map is from a time when the library still had `Old`, so it can't be compared.
+    assert_eq!(repos(&answer, "not_checked"), ["a/behind"], "{answer}");
+    assert_eq!(answer["gaps"][0]["code"], "UNINDEXED_SYMBOL");
+}
+
+#[test]
+fn each_module_is_compared_with_its_own_loaded_version() {
+    let world = World::new();
+    world.commit(
+        "a/base",
+        &[Module {
+            name: "ex.org/base",
+            defines: &["Low"],
+            ..EMPTY
+        }],
+    );
+    world.git("a/base", &["tag", "v1.0.0"]);
+    let one = Module {
+        folder: "one",
+        name: "ex.org/one",
+        defines: &["One"],
+        ..EMPTY
+    };
+    let two = Module {
+        folder: "two",
+        name: "ex.org/two",
+        defines: &["Two"],
+        calls: &[("ex.org/base", "v1.0.0", "Low")],
+        ..EMPTY
+    };
+    world.commit("a/lib", &[one, two]);
+    world.git("a/lib", &["tag", "one/v1.0.0"]);
+    world.git("a/lib", &["tag", "two/v1.0.0"]);
+    world.commit("a/app", &[app(&[("ex.org/two", "v1.0.0", "Two")])]);
+    world.load(&["./a/base", "./a/lib", "./a/app"]);
+    // Neither module moved `a/base`, so there is nothing that couldn't be checked.
+    let answer = breaks(&world, &["a/lib"]);
+    assert_eq!(repos(&answer, "no_break_found"), ["a/app"], "{answer}");
+    assert_eq!(answer["gaps"], json!([]));
+}
+
+#[test]
 fn a_second_working_copy_and_a_folder_inside_the_repository_work_too() {
     let world = three_projects();
     world.git("a/lib", &["worktree", "add", "-q", "../copy"]);
@@ -283,6 +372,29 @@ fn a_change_that_moves_another_library_is_not_called_complete() {
         "{answer}"
     );
     assert!(gap["detail"].as_str().unwrap().contains("v1.1.0"));
+
+    // Being behind doesn't settle it either.
+    world.commit("a/lib", &[on(&[("ex.org/base", "v1.0.0", "Low")])]);
+    world.commit(
+        "a/lib",
+        &[Module {
+            defines: &["Other"],
+            ..on(&[("ex.org/base", "v1.0.0", "Low")])
+        }],
+    );
+    world.load(&["./a/base", "./a/lib", "./a/app"]);
+    let answer = breaks(&world, &["a/lib"]);
+    assert_eq!(repos(&answer, "already_breaks"), ["a/app"], "{answer}");
+    world.write(
+        "a/lib",
+        &[Module {
+            defines: &["Other"],
+            ..on(&[("ex.org/base", "v1.1.0", "Low")])
+        }],
+    );
+    let answer = breaks(&world, &["a/lib"]);
+    assert_eq!(repos(&answer, "already_breaks"), Vec::<&str>::new());
+    assert_eq!(repos(&answer, "not_checked"), ["a/app"], "{answer}");
 }
 
 #[test]
@@ -346,7 +458,10 @@ fn a_caller_learns_nothing_about_repositories_they_may_not_read() {
     assert!(error.contains("no repository in this view has"), "{error}");
     let named = ask(json!(["a/other"]), &["--repo", "a/lib"]);
     let absent = ask(json!(["a/other"]), &["--repo", "a/lab"]);
-    let said = |out: std::process::Output| String::from_utf8(out.stderr).unwrap();
+    let said = |out: std::process::Output| {
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
     assert_eq!(said(named).replace("a/lib", "a/lab"), said(absent));
 }
 
@@ -354,7 +469,7 @@ fn a_caller_learns_nothing_about_repositories_they_may_not_read() {
 fn an_agent_can_ask_about_its_own_folder_only() {
     let world = three_projects();
     world.write("a/lib", &[lib(&["Keep"])]);
-    let ask = |root: Option<&str>, arguments: Value| -> Value {
+    let ask_tool = |tool: &str, root: Option<&str>, arguments: Value| -> Value {
         let mut command = world.command(env!("CARGO_BIN_EXE_linchpin"));
         command.arg("mcp");
         if let Some(root) = root {
@@ -367,12 +482,13 @@ fn an_agent_can_ask_about_its_own_folder_only() {
             .unwrap();
         let call = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "breaks", "arguments": arguments},
+            "params": {"name": tool, "arguments": arguments},
         });
         writeln!(server.stdin.take().unwrap(), "{call}").unwrap();
         let out = server.wait_with_output().unwrap();
         serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
     };
+    let ask = |root, arguments| ask_tool("breaks", root, arguments);
     let content = |answer: &Value| -> Value {
         let text = answer["result"]["content"][0]["text"].as_str();
         serde_json::from_str(text.unwrap_or_else(|| panic!("{answer}"))).unwrap()
@@ -389,4 +505,11 @@ fn an_agent_can_ask_about_its_own_folder_only() {
     assert!(outside.to_string().contains("escapes"), "{outside}");
     let unset = ask(None, json!({}));
     assert!(unset.to_string().contains("--workspace-root"), "{unset}");
+
+    // The other tool that reads the folder follows the same rules.
+    let files = json!({"base_view": "main", "workspace_root": "lib", "dirty_paths": ["a.go"], "repo": "a/lib"});
+    let answer = content(&ask_tool("linchpin_overlay", Some("a"), files.clone()));
+    assert!(answer.to_string().contains("Calc"), "{answer}");
+    let outside = ask_tool("linchpin_overlay", Some("a/app"), files);
+    assert_eq!(outside["result"]["isError"], true, "{outside}");
 }

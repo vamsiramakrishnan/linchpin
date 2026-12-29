@@ -15,7 +15,7 @@ use crate::model::{
     sha256_hex, symbol_join_key, Batch, Gap, LinchpinError, PackageVersionsMap, Result,
 };
 use crate::repos::{RepoDirectory, RepoName};
-use crate::store::{ExecutionStats, PointerInfo, Store};
+use crate::store::{PointerInfo, Store};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -104,9 +104,6 @@ impl Store for Overlaid<'_> {
     fn extra_gaps(&self) -> Vec<Gap> {
         self.store.extra_gaps()
     }
-    fn execution_stats(&self) -> Option<ExecutionStats> {
-        self.store.execution_stats()
-    }
 }
 
 /// Where the copy of a folder is mapped. Go reuses what it built before only if the code is in the
@@ -154,10 +151,10 @@ impl Desk {
     }
 
     fn clear(&self) -> Result<()> {
-        match fs::remove_dir_all(&self.path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+        if self.path.try_exists()? {
+            fs::remove_dir_all(&self.path)?;
         }
+        Ok(())
     }
 }
 
@@ -196,7 +193,8 @@ fn copy_files(
     let top = ask(&["--show-toplevel"])?;
     let git_dir = ask(&["--absolute-git-dir"])?;
     // New objects and the list of staged files go to a temporary place, so that the repository
-    // stays as it is. A copy of the list saves Git from reading every file again.
+    // stays as it is. A copy of the list saves Git from reading every file again. Git tells from
+    // the list's time which files may have changed right after they were staged, so keep it.
     let objects = scratch.join("objects");
     let index = scratch.join("index");
     let failed = |e: std::io::Error| e.to_string();
@@ -205,7 +203,11 @@ fn copy_files(
     fs::write(objects.join("info/alternates"), format!("{shared}\n")).map_err(failed)?;
     let staged = PathBuf::from(ask(&["--git-path", "index"])?);
     if staged.is_file() {
+        let time = fs::metadata(&staged).and_then(|m| m.modified());
+        let time = time.map_err(failed)?;
         fs::copy(staged, &index).map_err(failed)?;
+        let copy = fs::File::options().write(true).open(&index);
+        copy.and_then(|f| f.set_modified(time)).map_err(failed)?;
     }
     let (objects, index) = (objects.to_string_lossy(), index.to_string_lossy());
     let env = [
@@ -541,4 +543,49 @@ pub fn breaks(store: &dyn Store, opts: &BreaksOptions, scope: &AuthorizedScope) 
         result[list] = Value::Array(answer.lists.remove(list).unwrap_or_default());
     }
     Ok(merged.names.render(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SQLiteStore;
+
+    #[test]
+    fn a_draft_adds_one_view_to_a_store_and_changes_nothing() {
+        let store = SQLiteStore::open_memory().unwrap();
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        crate::ingestion::ingest(&store, &examples.join("demo.json"), None).unwrap();
+        let demo = store.view("demo").unwrap();
+        let batches: Vec<String> = demo["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| Some(row["batch"].as_str()?.to_string()))
+            .collect();
+        let draft = Overlaid {
+            store: &store,
+            view: json!({"view": DRAFT}),
+            facts: BTreeMap::from([("ours".to_string(), store.facts(&batches[0]).unwrap())]),
+        };
+        assert_eq!(draft.view(DRAFT).unwrap()["view"], DRAFT);
+        assert_eq!(draft.view("demo").unwrap(), demo);
+        assert_eq!(draft.list_views().unwrap(), ["demo"]);
+        assert_eq!(draft.resolve_view_name("demo").unwrap(), "demo");
+        assert!(draft.resolve_view_name("absent").is_err());
+
+        // The store knows which of its batches have a name. Ours could have any.
+        let quote = "scip:scip-typescript npm @demo/pricing 1.0.0 `index.ts`/quote().";
+        let quote = [quote.to_string()];
+        let mut expected = store.candidates(&batches, &quote, true).unwrap();
+        assert!(!expected.is_empty() && expected.len() < batches.len());
+        expected.push("ours".to_string());
+        expected.sort();
+        let all = [&batches[..], &["ours".to_string()]].concat();
+        assert_eq!(draft.candidates(&all, &quote, true).unwrap(), expected);
+
+        assert!(draft.publish("new", &demo, &BTreeMap::new()).is_err());
+        assert!(draft.set_pointer("main", "demo", None).is_err());
+        assert!(draft.rollback_pointer("main", None).is_err());
+        assert_eq!(store.list_views().unwrap(), ["demo"]);
+    }
 }

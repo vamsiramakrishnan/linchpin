@@ -1066,8 +1066,8 @@ pub(crate) fn changed_names<'a>(
     let repo = repo_id(repo)?;
     let rows = |w: &Investigation<'_>| w.repos.get(&repo).cloned().unwrap_or_default();
     let new = Version::load(after, &rows(after))?;
-    let whole = new.complete && !new.defined.is_empty();
-    let changes = Comparison::new(Version::load(before, &rows(before))?, &new, whole)?;
+    // Whether the new map is whole changes how certain a difference is, not which there are.
+    let changes = Comparison::new(Version::load(before, &rows(before))?, &new, true)?;
     let names = changes.changed.into_keys();
     Ok(names.chain(changes.grown.into_keys()).collect())
 }
@@ -1293,11 +1293,12 @@ fn check_row<'a>(
                 if !also.is_empty() {
                     entry["also_moves"] = json!(also);
                 }
-                if !finding.gaps.is_empty() || finding.truncated {
-                    found.unsure.insert(self::project(row));
-                }
                 let complete =
                     EpistemicCoverage::from_state(finding.gaps.is_empty(), finding.truncated);
+                let sure = complete.is_complete() && whole && old_complete && row_complete(row);
+                if !sure {
+                    found.unsure.insert(self::project(row));
+                }
                 w.gaps.extend(finding.gaps);
                 found.checked.compared += 1;
                 found.checked.outside.extend(finding.outside);
@@ -1306,7 +1307,7 @@ fn check_row<'a>(
                     "breaks"
                 } else if finding.possible {
                     "may_break"
-                } else if complete.is_complete() && whole && old_complete && row_complete(row) {
+                } else if sure {
                     "no_break_found"
                 } else {
                     "not_checked"
