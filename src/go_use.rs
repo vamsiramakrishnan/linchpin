@@ -97,12 +97,11 @@ impl Source {
         let mut packages = BTreeSet::new();
         let mut other = BTreeSet::new();
         let mut found = Vec::new();
-        let mut cursor = self.tree.walk();
-        'walk: loop {
-            let node = cursor.node();
+        let mut open = vec![self.tree.root_node()];
+        while let Some(node) = open.pop() {
+            open.extend(node.children(&mut node.walk()));
             let above = node.parent();
             let is = |kind: &str| above.is_some_and(|n| n.kind() == kind);
-            let part = |field: &str| above.and_then(|n| n.child_by_field_name(field)) == Some(node);
             match node.kind() {
                 "import_spec" => {
                     let name = node.child_by_field_name("name").map(|n| self.text_of(n));
@@ -124,18 +123,10 @@ impl Source {
                     found.push((None, self.text_of(node)));
                     other.insert(self.text_of(node));
                 }
-                "identifier" if !(is("selector_expression") && part("operand")) => {
+                "identifier" if !is("selector_expression") => {
                     other.insert(self.text_of(node));
                 }
                 _ => {}
-            }
-            if cursor.goto_first_child() {
-                continue;
-            }
-            while !cursor.goto_next_sibling() {
-                if !cursor.goto_parent() {
-                    break 'walk;
-                }
             }
         }
         packages.retain(|name| !other.contains(name) && !variables.contains(*name));
@@ -158,7 +149,8 @@ pub(crate) fn still_compiles(old: &Function<'_>, new: &Function<'_>, call: &Call
     let least = new.takes.len() - usize::from(any_number);
     let fits = match count {
         Some(count) if call.spread => any_number && count == new.takes.len(),
-        Some(count) => count == least || (any_number && count > least),
+        Some(count) if any_number => count >= least,
+        Some(count) => count == least,
         None => true,
     };
     let has_result = match call.result {
@@ -317,6 +309,8 @@ mod tests {
             ("[T any](a T)", "[T any](a T, b ...T)", "New(1)", None),
             ("[T any](a T)", "[T any](a T, b T)", "New(1)", Some(false)),
             ("[T any](a T)", "[T comparable](a T)", "New(1)", None),
+            ("[T any](a T)", "(a T)", "New(1)", None),
+            ("(a int)", "[T any](a int, b ...T)", "New(1)", None),
             (
                 "[T any](a T) int",
                 "[T any](b T) error",
