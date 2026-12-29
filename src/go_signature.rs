@@ -27,11 +27,11 @@ pub(crate) fn body(signature: &str) -> Option<Body<'_>> {
         // The text after a type, in quotes, is only read while the program runs.
         let member = rest[..end].split(['"', '`']).next().unwrap_or("").trim();
         body.add(member)?;
-        let last = rest[end..].starts_with('}');
-        rest = &rest[end + 1..];
-        if last {
-            return rest.trim().is_empty().then_some(body);
+        let after = &rest[end..];
+        if let Some(after) = after.strip_prefix('}') {
+            return after.trim().is_empty().then_some(body);
         }
+        rest = after.strip_prefix([';', '\n'])?;
     }
 }
 
