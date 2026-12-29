@@ -12,6 +12,7 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 - `breaks` and `diff` no longer warn about projects that use a renamed Go type without writing its name, as in `log.New().Info()`. If only the name of the type changed, those projects still compile.
 - Fixed a missed warning in `breaks` and `diff`. If a Go struct includes another type with a tag after it, such as `Base` with `yaml:",inline"`, a change to the included type wasn't passed on.
 - Fixed `load` for programs that carry files made by a build, such as the pages of a web app. Without those files Go refuses the package that embeds them and everything that uses it, so the main program was missing from the map. In Alertmanager 22 files were affected. Go now gets empty files in their place. Your copy of the repository isn't changed.
+- Code whose tests don't compile no longer counts as partly read. Only the test files do. This is common in older releases, whose tests may not compile with a newer Go, and while you change a library and haven't updated its tests yet.
 - `diff` and `breaks` no longer count it as a change when a Go library writes `any` where it had `interface{}`. They are the same type.
 - `breaks` lists a project under `already_breaks` only if it certainly doesn't compile with the loaded version. If that isn't certain, the project is now under `may_already_break`.
 - Loading a map is about a fifth faster on a computer with 4 cores, because source files are read at the same time.

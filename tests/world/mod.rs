@@ -113,7 +113,11 @@ case "$1" in
     echo "$PWD GOWORK=$GOWORK" >> "$here/log"
     module=$(sed -n 's/^module //p' go.mod | tr / _)
     if [ -f "$here/problem_$module" ]; then
-      printf 'problem\t%s\t"%s"\n' "$PWD" "$(cat "$here/problem_$module")"
+      printf 'problem\t%s\tm\t\t"%s"\n' "$PWD" "$(cat "$here/problem_$module")"
+    fi
+    if [ -f "$here/test_problem_$module" ]; then
+      printf 'problem\t%s\tm.test\t\t"%s"\n' "$PWD" "$(cat "$here/test_problem_$module")"
+      printf 'problem\t%s\tm [m.test]\tm\t"%s"\n' "$PWD" "$(cat "$here/test_problem_$module")"
     fi
     case "$GOFLAGS" in
       *-overlay=*)
@@ -123,7 +127,7 @@ case "$1" in
         if [ -f "$here/refuses_overlay" ]; then exit 1; fi ;;
       *)
         if [ -f "$here/embeds_$module" ]; then
-          printf 'problem\t%s\t"no matching files found"\n' "$PWD"
+          printf 'problem\t%s\tm\t\t"no matching files found"\n' "$PWD"
           while read -r pattern; do
             printf 'embed\t%s\t"%s"\n' "$PWD" "$pattern"
           done < "$here/embeds_$module"
