@@ -407,13 +407,13 @@ fn mcp_initialize_reports_server_name() {
 }
 
 #[test]
-fn mcp_tools_list_exposes_ten_readonly_non_destructive_tools() {
+fn mcp_tools_list_exposes_eleven_readonly_non_destructive_tools() {
     let (_dir, db, _store) = setup_store();
     let mut mcp = McpClient::spawn_readonly(&db);
     let _ = mcp.init();
     let list = mcp.rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     assert!(tools
         .iter()
         .all(|t| t["annotations"]["readOnlyHint"] == true));

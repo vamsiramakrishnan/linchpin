@@ -74,7 +74,8 @@ You need Go and `scip-go` for this. The [guide](docs/getting-started.md) shows t
 | Follow packages, security notices and services | `query` |
 | See the pull requests, issues and builds behind a file on GitHub | `activity` |
 | Collect what to read before changing a function | `capsule` |
-| See what a change affects in other repositories | `diff` |
+| See who your change breaks, before you commit it | `breaks` |
+| Compare two loaded versions, and see what the difference affects | `diff` |
 | Learn what to merge first when a change spans repositories | `wave` |
 | Find tests that still pass when your changed lines are broken | `oracle` |
 | Run the checks you choose, and sign the result | `verify-pr` |
@@ -92,14 +93,14 @@ Linchpin works with agents that support MCP, such as Claude Code, Cursor and Ant
   "mcpServers": {
     "linchpin": {
       "command": "/path/to/linchpin",
-      "args": ["mcp"],
+      "args": ["mcp", "--workspace-root", "/path/to/your/code"],
       "env": { "LINCHPIN_DB": "file:/path/to/linchpin.sqlite?mode=ro" }
     }
   }
 }
 ```
 
-The agent can ask questions, but it can't change anything through Linchpin.
+The agent can ask questions, but it can't change your code or the loaded data through Linchpin. `--workspace-root` is the folder whose edits it may check with `breaks`.
 
 An agent sees only the repository it is working in. With Linchpin it can ask about the others: who uses the function it is about to change, in which version, and which projects may stop compiling.
 
@@ -118,7 +119,8 @@ Each question started a new Linchpin process on a 4-core cloud machine. Most of 
 
 ## Limits
 
-- `diff` warns which projects may stop compiling. Only a compiler can say for sure, and Linchpin doesn't run one.
+- `breaks` and `diff` warn which projects may stop compiling. Only a compiler can say for sure, and Linchpin doesn't run one on them.
+- `breaks` handles Go only.
 - It reads issues, pull requests and build results from github.com only. It doesn't read other trackers or chat.
 - It doesn't watch your repositories. Run `load` again to pick up new commits.
 - `load` handles Go only. For TypeScript, you make the maps yourself.

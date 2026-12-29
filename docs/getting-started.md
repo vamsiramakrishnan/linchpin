@@ -145,11 +145,21 @@ linchpin refs --view main --repo acme/pricing \
 
 Linchpin only knows the repositories you loaded. It can't warn you about one you never listed.
 
-## 4. Stop a build when the list isn't complete
+## 4. See who your edit breaks
+
+For a Go library that you loaded with `linchpin load`, change some code and run this in its folder. You don't need to commit:
+
+```bash
+linchpin breaks --view main
+```
+
+`breaks` lists the repositories that stop compiling because of your edit, with the file and line. `may_break` lists the ones to compile first. The [reference](reference.md#who-does-my-edit-break) explains the rest.
+
+## 5. Stop a build when the list isn't complete
 
 `refs` ends with 3 when `--require-complete` is set and something is missing, so a build step that runs it fails. To compare two versions of your code and see what a change affects, load both and use `linchpin diff`. The [reference](reference.md) has an example.
 
-## 5. Connect a coding agent
+## 6. Connect a coding agent
 
 Add Linchpin to your agent's MCP settings as shown in the [README](../README.md#use-it-with-a-coding-agent). Tell the agent the names it needs, for example in `CLAUDE.md`:
 
@@ -157,6 +167,6 @@ Add Linchpin to your agent's MCP settings as shown in the [README](../README.md#
 
 An agent can also ask why code is the way it is: which pull requests changed a file, which issues they closed, and whether the builds passed. That comes from GitHub, so put a `GITHUB_TOKEN` that can only read next to `LINCHPIN_DB` in the settings. The [reference](reference.md#see-what-happened-around-code) shows the answer.
 
-## 6. Add packages, security notices and services
+## 7. Add packages, security notices and services
 
 This part is optional. The [reference](reference.md#packages-security-notices-and-services) says which files Linchpin reads and what you can ask about them.

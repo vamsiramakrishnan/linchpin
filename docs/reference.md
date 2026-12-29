@@ -79,6 +79,30 @@ export LINCHPIN_HMAC_KEY=dev-secret
 
 `quality.toml` lists the checks and `presubmit.toml` says when to run them. The ones in this repository check Linchpin itself, so write your own. Replace the parts in `<angle brackets>`. `verify-pr`, `replay` and `verify-rollout` need `LINCHPIN_HMAC_KEY` unless you pass `--allow-unsigned-local`.
 
+## Who does my edit break?
+
+Edit a Go library, then run this in its folder:
+
+```bash
+linchpin breaks --view main
+```
+
+Linchpin maps the files as they are now, committed or not, and compares them with the version you loaded. Then it looks at how each loaded repository uses the names you changed. It doesn't touch your folder, its `.git` or the loaded data. It needs Git, Go and `scip-go`, as `load` does, and the library must be one you loaded with `load`.
+
+| List | What it means |
+| --- | --- |
+| `breaks` | Uses something your edit removed or renamed. It stops compiling when it moves to your version. |
+| `may_break` | Uses something your edit changed, such as a function's arguments. Compile it to be sure. |
+| `not_checked` | Something was missing. `gaps` says what. |
+| `no_break_found` | Nothing it uses changed in a way that matters. |
+| `already_breaks` | It was behind before your edit, and your edit adds nothing. |
+
+Each entry has the names, with up to five places per name. `changed_before` lists names that had already changed in the version you loaded. `does_not_compile` lists the parts of your library, its tests included, that don't compile right now. Fix those first: the answer is less sure while they are there.
+
+Add `--require-complete` to exit with 3 when something couldn't be checked. Use `--repo` if several loaded repositories have the same Go module. If your edit also moves the library to another version of a loaded repository, Linchpin says so in `gaps` instead of guessing what that does.
+
+Linchpin compares names and signatures. It doesn't compile the other repositories, and it can't see a change in what a function does. If others changed the library since you loaded it and your folder has their changes, those count too. Run `load` again first to see only yours. We [compared it with the Go compiler](breaks-trial.md) on 32 edits.
+
 ## Which consumers might stop compiling?
 
 Run `linchpin diff BASE HEAD PROVIDER`. Put the proposed provider and its consumers in
@@ -270,7 +294,7 @@ People write the titles and descriptions. An agent should treat them as informat
 
 ## MCP server
 
-`linchpin mcp` gives an agent ten tools that only read: `view`, `query`, `diff`, `search`, `refs`, `activity`, `linchpin_capsule`, `linchpin_overlay`, `linchpin_wave` and `linchpin_bisect`. Add `"--workspace-root", "/path/to/workspace"` to its arguments, or set `LINCHPIN_WORKSPACE_ROOT`, to let `linchpin_overlay` read your uncommitted edits. The [README](../README.md#use-it-with-a-coding-agent) has the settings.
+`linchpin mcp` gives an agent eleven tools that only read: `view`, `query`, `diff`, `breaks`, `search`, `refs`, `activity`, `linchpin_capsule`, `linchpin_overlay`, `linchpin_wave` and `linchpin_bisect`. Add `"--workspace-root", "/path/to/workspace"` to its arguments, or set `LINCHPIN_WORKSPACE_ROOT`, to let `breaks` and `linchpin_overlay` read your uncommitted edits. `breaks` runs Git, Go and `scip-go` on that folder. The [README](../README.md#use-it-with-a-coding-agent) has the settings.
 
 ## Work on Linchpin itself
 

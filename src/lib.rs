@@ -8,6 +8,7 @@ pub mod auth;
 pub mod blobs;
 pub mod breaks;
 pub mod checks;
+pub mod draft;
 pub mod engine;
 pub mod facts;
 pub mod ingestion;
