@@ -13,7 +13,7 @@ use crate::search::{SearchMode, SearchRequest};
 use crate::store::Store;
 use regex::bytes::{Regex, RegexBuilder};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -274,6 +274,41 @@ fn hits_in(bytes: &[u8], wanted: &Wanted, path: &str, max: usize) -> Result<Vec<
         }
     }
     Ok(hits)
+}
+
+/// The text of these files of a commit. A file without stored text is left out.
+pub(crate) fn read_files(
+    store: &dyn Store,
+    repo: &str,
+    commit: &str,
+    paths: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>> {
+    if paths.is_empty() || store.text(repo, commit)?.is_none() {
+        return Ok(BTreeMap::new());
+    }
+    let mut pieces = BTreeSet::new();
+    for path in paths {
+        // A piece also holds the paths of its files.
+        let slots: Vec<usize> = path.as_bytes().windows(3).map(slot).collect();
+        pieces.extend(store.text_candidates(repo, commit, &slots)?);
+    }
+    let pieces: Vec<String> = pieces.into_iter().collect();
+    let found = in_parallel(&pieces, cores(), |sha256| -> Result<Vec<_>> {
+        let bytes = store.text_piece(sha256)?;
+        let raw = zstd::bulk::decompress(&bytes, MAX_PIECE_BYTES).map_err(broken)?;
+        let fields = fields(&raw)?;
+        let files = fields
+            .as_chunks()
+            .0
+            .iter()
+            .map(|[path, text]| (*path, *text));
+        let wanted = files.filter(|(path, _)| paths.contains(*path));
+        Ok(wanted
+            .map(|(path, text)| (path.to_string(), text.to_string()))
+            .collect())
+    });
+    let found: Result<Vec<_>> = found.into_iter().collect();
+    Ok(found?.into_iter().flatten().collect())
 }
 
 /// Find lines of text in the repositories of a view. This finds places to look at. It proves

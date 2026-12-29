@@ -101,6 +101,15 @@ impl Store for Overlaid<'_> {
     fn find_indexed_targets_for_commit(&self, repo: &str, commit: &str) -> Result<Vec<Value>> {
         self.store.find_indexed_targets_for_commit(repo, commit)
     }
+    fn text(&self, repo: &str, commit: &str) -> Result<Option<u32>> {
+        self.store.text(repo, commit)
+    }
+    fn text_candidates(&self, repo: &str, commit: &str, slots: &[usize]) -> Result<Vec<String>> {
+        self.store.text_candidates(repo, commit, slots)
+    }
+    fn text_piece(&self, sha256: &str) -> Result<Vec<u8>> {
+        self.store.text_piece(sha256)
+    }
     fn extra_gaps(&self) -> Vec<Gap> {
         self.store.extra_gaps()
     }

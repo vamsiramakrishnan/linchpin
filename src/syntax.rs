@@ -61,6 +61,11 @@ fn parse(lang: Lang, source: &str) -> Option<tree_sitter::Tree> {
     parser.parse(source, None)
 }
 
+/// The syntax tree of a Go file. None if it has errors.
+pub(crate) fn go_tree(source: &str) -> Option<tree_sitter::Tree> {
+    parse(Lang::Go, source).filter(|tree| !tree.root_node().has_error())
+}
+
 fn text_of<'a>(node: Node<'_>, src: &'a str) -> &'a str {
     node.utf8_text(src.as_bytes()).unwrap_or("")
 }

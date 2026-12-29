@@ -122,17 +122,94 @@ pub(crate) fn is_plain(signature: &str) -> bool {
             .any(|start| first.starts_with(start))
 }
 
-/// What a function gives back: `(int, error)` for `func Read(p []byte) (int, error)`. None if this
-/// is not a function.
-pub(crate) fn results(signature: &str) -> Option<&str> {
-    let mut rest = signature.strip_prefix("func")?;
-    // `(*File).` comes before the name of a method.
-    if let Some((_, method)) = rest.strip_prefix(" (").and_then(|r| r.split_once(").")) {
-        rest = method;
+/// What a function or a method takes and gives. The names of its parameters are left out, because
+/// they make no difference to a caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Function<'a> {
+    /// All that comes before the parameters, such as `func (*File).Read`.
+    pub head: &'a str,
+    /// `[T any]`, or nothing.
+    pub generics: &'a str,
+    pub takes: Vec<&'a str>,
+    pub gives: Vec<&'a str>,
+}
+
+impl<'a> Function<'a> {
+    /// Reads `func (*File).Read(p []byte) (n int, err error)`. None if this is not a function.
+    pub fn read(signature: &'a str) -> Option<Self> {
+        let mut rest = signature.strip_prefix("func")?;
+        // `(*File).` comes before the name of a method.
+        if let Some((_, method)) = rest.strip_prefix(" (").and_then(|r| r.split_once(").")) {
+            rest = method;
+        }
+        let start = outside(rest, |c| c == '(')?;
+        let name = &rest[..start];
+        let generics = name.find('[').map_or("", |at| &name[at..]);
+        let end = start + 1 + outside(&rest[start + 1..], |c| c == ')')?;
+        let gives = rest[end + 1..].trim();
+        let gives = match gives.strip_prefix('(') {
+            Some(list) => {
+                let end = outside(list, |c| c == ')')?;
+                list[end + 1..].is_empty().then_some(())?;
+                types(&list[..end])?
+            }
+            None if gives.is_empty() => Vec::new(),
+            None => vec![gives],
+        };
+        let takes = types(&rest[start + 1..end])?;
+        Some(Self {
+            head: &signature[..signature.len() - rest.len() + start],
+            generics,
+            takes,
+            gives,
+        })
     }
-    let start = outside(rest, |c| c == '(')?;
-    let end = outside(&rest[start + 1..], |c| c == ')')?;
-    Some(rest[start + end + 2..].trim())
+
+    /// The type of what a last parameter such as `...int` takes any number of.
+    pub fn any_number_of(&self) -> Option<&'a str> {
+        self.takes.last()?.strip_prefix("...")
+    }
+
+    /// The type of the parameter that gets the argument at this place, counted from 0.
+    pub fn takes_at(&self, at: usize) -> Option<&'a str> {
+        let last = self.takes.len().checked_sub(1)?;
+        match self.any_number_of() {
+            Some(each) if at >= last => Some(each),
+            _ => self.takes.get(at).copied(),
+        }
+    }
+}
+
+/// The types in a list of parameters: `int` and `...string` for `a int, b ...string`, or for the
+/// same list without names.
+fn types(list: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut rest = list;
+    while !rest.trim().is_empty() {
+        let end = outside(rest, |c| c == ',');
+        let end = end.unwrap_or(rest.len());
+        parts.push(rest[..end].trim());
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+    // Either all have a name, or none.
+    fn named(part: &str) -> Option<&str> {
+        let (first, ty) = part.split_once(' ')?;
+        let is_name = first.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let is_type = matches!(first, "chan" | "func" | "interface" | "struct");
+        (is_name && !is_type).then_some(ty.trim())
+    }
+    if parts.iter().all(|part| named(part).is_none()) {
+        return Some(parts);
+    }
+    // In `a, b int`, `a` has the type of `b`.
+    let mut types = Vec::new();
+    let mut last = None;
+    for part in parts.into_iter().rev() {
+        last = named(part).or(last);
+        types.push(last?);
+    }
+    types.reverse();
+    Some(types)
 }
 
 #[cfg(test)]
@@ -207,6 +284,80 @@ mod tests {
     }
 
     #[test]
+    fn it_reads_what_a_function_takes_and_gives() {
+        let read = |text: &'static str| Function::read(text).map(|f| (f.takes, f.gives));
+        for (text, takes, gives) in [
+            ("func New()", vec![], vec![]),
+            ("func New() *log.Logger", vec![], vec!["*log.Logger"]),
+            (
+                "func Each(f func(x interface{ M() }) (a, b int)) error",
+                vec!["func(x interface{ M() }) (a, b int)"],
+                vec!["error"],
+            ),
+            (
+                "func A(a, b int, c string)",
+                vec!["int", "int", "string"],
+                vec![],
+            ),
+            (
+                "func A(int, chan int) func(a int) error",
+                vec!["int", "chan int"],
+                vec!["func(a int) error"],
+            ),
+            (
+                "func A(f func(a, b int) (c, d int), m map[string]int, _ ...T) (n int, err error)",
+                vec!["func(a, b int) (c, d int)", "map[string]int", "...T"],
+                vec!["int", "error"],
+            ),
+            (
+                "func (*List[T]).Map(f func(T) T) (T, bool)",
+                vec!["func(T) T"],
+                vec!["T", "bool"],
+            ),
+            (
+                "func A(c <-chan struct{ a int }, struct_ struct{})",
+                vec!["<-chan struct{ a int }", "struct{}"],
+                vec![],
+            ),
+        ] {
+            assert_eq!(read(text), Some((takes, gives)), "{text}");
+        }
+        for text in [
+            "var New func()",
+            "type New func()",
+            "func New",
+            "func New(a int",
+            "func A() (int) x",
+        ] {
+            assert_eq!(read(text), None, "{text}");
+        }
+        assert_eq!(
+            Function::read("func Map[K, V any](m map[K]V)")
+                .unwrap()
+                .generics,
+            "[K, V any]"
+        );
+        assert_eq!(
+            Function::read("func (*List[T]).Get() T").unwrap().generics,
+            ""
+        );
+    }
+
+    #[test]
+    fn the_last_parameter_can_take_any_number() {
+        let f = Function::read("func A(a int, b ...string)").unwrap();
+        assert_eq!(f.any_number_of(), Some("string"));
+        let types = [0, 1, 2].map(|at| f.takes_at(at));
+        assert_eq!(types, [Some("int"), Some("string"), Some("string")]);
+        let f = Function::read("func A(a int)").unwrap();
+        assert_eq!(
+            (f.any_number_of(), f.takes_at(0), f.takes_at(1)),
+            (None, Some("int"), None)
+        );
+        assert_eq!(Function::read("func A()").unwrap().takes_at(0), None);
+    }
+
+    #[test]
     fn an_included_type_has_the_name_of_its_last_part() {
         assert_eq!(included_name("Base"), (None, "Base"));
         assert_eq!(included_name("*log.Base"), (Some("log"), "Base"));
@@ -236,29 +387,6 @@ mod tests {
             "",
         ] {
             assert!(!is_plain(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn it_finds_what_a_function_gives_back() {
-        for (text, expected) in [
-            ("func New()", ""),
-            ("func New(level int) *Logger", "*Logger"),
-            (
-                "func (*File).Read(p []byte, f func(int) error) (int, error)",
-                "(int, error)",
-            ),
-            ("func (File).Close() error", "error"),
-            ("func Map[K comparable, V any](m map[K]V) []K", "[]K"),
-            (
-                "func Each(f func(x interface{ M() }) (a, b int)) error",
-                "error",
-            ),
-        ] {
-            assert_eq!(results(text), Some(expected), "{text}");
-        }
-        for text in ["var X int", "func New(", "func New)", ""] {
-            assert_eq!(results(text), None, "{text}");
         }
     }
 }
