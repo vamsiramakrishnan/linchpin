@@ -56,9 +56,7 @@ impl Source {
             function = above;
             above = above.parent()?;
         }
-        if above.kind() != "call_expression"
-            || above.child_by_field_name("function") != Some(function)
-        {
+        if above.child_by_field_name("function") != Some(function) {
             return None;
         }
         let arguments = arguments(above)?;
@@ -346,6 +344,11 @@ mod tests {
         ] {
             assert_eq!(source.call(name, line, column), None);
         }
+        // Something that `New` holds is called, not `New`.
+        assert_eq!(
+            self::source("func app() { New.Run(1) }").call("New", 2, 13),
+            None
+        );
         assert!(Source::read("package app\nfunc app( {".into()).is_none());
     }
 
