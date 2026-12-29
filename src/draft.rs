@@ -101,6 +101,15 @@ impl Store for Overlaid<'_> {
     fn find_indexed_targets_for_commit(&self, repo: &str, commit: &str) -> Result<Vec<Value>> {
         self.store.find_indexed_targets_for_commit(repo, commit)
     }
+    fn text(&self, repo: &str, commit: &str) -> Result<Option<u32>> {
+        self.store.text(repo, commit)
+    }
+    fn text_candidates(&self, repo: &str, commit: &str, slots: &[usize]) -> Result<Vec<String>> {
+        self.store.text_candidates(repo, commit, slots)
+    }
+    fn text_piece(&self, sha256: &str) -> Result<Vec<u8>> {
+        self.store.text_piece(sha256)
+    }
     fn extra_gaps(&self) -> Vec<Gap> {
         self.store.extra_gaps()
     }
@@ -583,6 +592,16 @@ mod tests {
         expected.sort();
         let all = [&batches[..], &["ours".to_string()]].concat();
         assert_eq!(draft.candidates(&all, &quote, true).unwrap(), expected);
+
+        // So is the text of loaded files. Two of these are too large to keep.
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("main.go"), "package app").unwrap();
+        for large in ["a.go", "b.go"] {
+            fs::write(dir.path().join(large), "a".repeat(11 << 20)).unwrap();
+        }
+        store.put_text("app", "abc", dir.path()).unwrap();
+        assert_eq!(draft.text("app", "abc").unwrap(), Some(2));
+        assert_eq!(draft.text("app", "other").unwrap(), None);
 
         // Warnings of the store count for the draft too.
         let dir = tempfile::TempDir::new().unwrap();

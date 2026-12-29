@@ -6,6 +6,8 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 ## [Unreleased]
 
 - Added `linchpin breaks`, also as an MCP tool. Edit a Go library, run it in that folder, and it lists the loaded repositories that stop compiling because of your edit, with the file and line. You don't need to commit first. Projects that already had trouble with the loaded version are listed apart. The MCP tool needs `--workspace-root`.
+- `breaks` and `diff` now read how each Go project calls a function whose signature changed. A call with too few or too many arguments is a certain break, and a new optional argument no longer warns about projects that only call the function. This needs the text that `load` keeps.
+- `breaks` and `diff` no longer count a new name for a parameter as a change.
 - `breaks` and `diff` now say for certain that a removed or renamed Go field or method breaks the projects that use it. Before, that was always "may break". It stays "may break" if an included type could still supply the name.
 - `breaks` and `diff` no longer warn about projects that use a renamed Go type without writing its name, as in `log.New().Info()`. If only the name of the type changed, those projects still compile.
 - Fixed a missed warning in `breaks` and `diff`. If a Go struct includes another type with a tag after it, such as `Base` with `yaml:",inline"`, a change to the included type wasn't passed on.

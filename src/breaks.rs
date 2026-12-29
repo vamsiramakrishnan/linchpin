@@ -10,12 +10,16 @@ use crate::engine::{
     check_bounds, edge_allowed, go_is_exported, go_pkg_of, is_evidence_row, outside_note,
     scip_symbol_ident_and_role, Investigation, PinBindingStatus,
 };
-use crate::go_signature::{body, included_name, is_plain, results};
+use crate::facts::FactFile;
+use crate::go_signature::{body, included_name, is_plain, Function};
+use crate::go_use::{still_compiles, Source};
 use crate::model::{
     parse_scip_symbol, repo_id, split_file_id, symbol_join_key, symbol_package_key, Edge,
     EpistemicCoverage, Gap, PackageKey, PackageVersionsMap, Result, SkippedFileRecord, SymbolMeta,
 };
+use crate::parallel::{cores, in_parallel};
 use crate::store::Store;
+use crate::text::read_files;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,8 +61,21 @@ impl Change {
     }
 }
 
+/// What a call of a function says about a changed signature.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Calls {
+    /// Nothing: it is not a function, or a call may mean another one now.
+    SayNothing,
+    /// That the call breaks. If it doesn't, something else may: a method can be there to fit an
+    /// interface, and a type that the function takes can have changed.
+    ShowBreaks,
+    /// Everything there is to know.
+    Decide,
+}
+
 struct Difference {
     change: Change,
+    calls: Calls,
     /// For a member, a project that uses the name can still turn out to be fine.
     certain: bool,
     /// Whether code that uses the name may now get a value of another type.
@@ -374,6 +391,24 @@ impl<'a> Comparison<'a> {
             }
         }
         let reached = reached_by_types(&old, changed_types);
+        let functions = changed.iter_mut().filter(|(name, difference)| {
+            is_go(name) && difference.change == Change::SignatureChanged
+        });
+        for (name, difference) in functions {
+            let whole = |v: &Version<'_>| v.metas.get(name).is_some_and(|m| !m.sig_truncated);
+            let texts = [&difference.before, &difference.after];
+            if !whole(&old) || !whole(new) || texts.iter().any(|t| Function::read(t).is_none()) {
+                continue;
+            }
+            difference.calls = match split_member(name) {
+                Some((owner, _)) if same_way_to(&old, new, &includes, owner, name) => {
+                    Calls::ShowBreaks
+                }
+                Some(_) => Calls::SayNothing,
+                None if reached.contains(name) => Calls::ShowBreaks,
+                None => Calls::Decide,
+            };
+        }
         for name in reached {
             let meta = old.metas.get(&name);
             let because_of_type = || uncertain(Change::UsesChangedType, meta, None);
@@ -479,6 +514,34 @@ fn gone_from(old: &Includes, new: &Version<'_>, name: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether a call of the Go method `name` on a value of some type still means this method: no type of
+/// the library got a member of that name, and those that include `owner` are as they were.
+fn same_way_to(
+    old: &Version<'_>,
+    new: &Version<'_>,
+    includes: &Includes,
+    owner: &str,
+    name: &str,
+) -> bool {
+    let (ident, _, _) = scip_symbol_ident_and_role(name);
+    let added = new.metas.iter().any(|(ty, meta)| {
+        let mut members = new.members.get(ty).into_iter().flatten();
+        let added = members.any(|m| scip_symbol_ident_and_role(m).0 == ident && !old.has(m));
+        let lists =
+            |m: &SymbolMeta| body(&m.signature).is_some_and(|b| b.own.contains_key(&*ident));
+        added || (lists(meta) && !old.metas.get(ty).is_some_and(lists))
+    });
+    let same = |ty: &str| match (old.metas.get(ty), new.metas.get(ty)) {
+        (Some(a), Some(b)) => a.signature == b.signature && !a.sig_truncated && !b.sig_truncated,
+        _ => false,
+    };
+    !added
+        && includes
+            .including(owner)
+            .into_iter()
+            .all(|(ty, _)| same(ty))
+}
+
 /// Which Go types include which others.
 #[derive(Default)]
 struct Includes {
@@ -568,6 +631,7 @@ fn compare_borrowed(
                 let text = |ty: &str| format!("struct field {field} {ty}");
                 let removed = change == Change::MemberRemoved;
                 let difference = Difference {
+                    calls: Calls::SayNothing,
                     change,
                     certain: removed && new_is_whole && gone_from(includes, new, &name)?,
                     gives_another: change == Change::SignatureChanged,
@@ -602,13 +666,15 @@ fn uncertain(
     let gives_another = match change {
         // What a function takes makes no difference to what it gives.
         Change::SignatureChanged => {
-            results(&before).is_none() || results(&before) != results(&after)
+            let (old, new) = (Function::read(&before), Function::read(&after));
+            old.is_none() || old.map(|f| f.gives) != new.map(|f| f.gives)
         }
         Change::SignatureUnknown | Change::AccessChanged => true,
         _ => false,
     };
     Difference {
         change,
+        calls: Calls::SayNothing,
         certain: false,
         gives_another,
         before,
@@ -745,11 +811,14 @@ fn compare(
         let same_body = !before.ast_hash.is_empty() && before.ast_hash == after.ast_hash;
         return Ok((!same_body).then_some(Change::SignatureUnknown));
     }
-    if !is_alias(before)
-        && !is_alias(after)
-        && before.kind == after.kind
-        && shape(before) == shape(after)
-    {
+    let go = is_go(&before.join_key);
+    let same = || {
+        let (before, after) = (shape(before), shape(after));
+        // The names of the parameters make no difference.
+        let function = |text| Function::read(text).filter(|_| go);
+        before == after || function(&before).is_some_and(|f| Some(f) == function(&after))
+    };
+    if !is_alias(before) && !is_alias(after) && before.kind == after.kind && same() {
         let cut = before.sig_truncated || after.sig_truncated;
         let unclear = cut && (before.ast_hash.is_empty() || before.ast_hash != after.ast_hash);
         return Ok(unclear.then_some(Change::SignatureUnknown));
@@ -851,27 +920,25 @@ fn has_flag(file: &SkippedFileRecord, flag: &str) -> bool {
     file.flags.iter().any(|f| f == flag)
 }
 
-/// Whether a project's file that is not in its map may use one of the names.
-fn may_use<'n>(file: &SkippedFileRecord, mut names: impl Iterator<Item = &'n String>) -> bool {
-    names.any(|name| {
-        let (ident, member, package) = scip_symbol_ident_and_role(name);
-        if is_go(name) && !package && !go_is_exported(&ident) {
-            return false;
+/// Whether a project's file that is not in its map may use this name.
+fn may_use(file: &SkippedFileRecord, name: &str) -> bool {
+    let (ident, member, package) = scip_symbol_ident_and_role(name);
+    if is_go(name) && !package && !go_is_exported(&ident) {
+        return false;
+    }
+    let imported = || {
+        let library = field(name, 2);
+        let inside = format!("{library}/");
+        let mut imports = file.imports.iter();
+        match is_go(name) {
+            true => file.imports.contains(&go_pkg_of(name)),
+            false => imports.any(|i| i == library || i.starts_with(&inside)),
         }
-        let imported = || {
-            let library = field(name, 2);
-            let inside = format!("{library}/");
-            let mut imports = file.imports.iter();
-            match is_go(name) {
-                true => file.imports.contains(&go_pkg_of(name)),
-                false => imports.any(|i| i == library || i.starts_with(&inside)),
-            }
-        };
-        // The list of imports may be incomplete in these files.
-        let unsure = || has_flag(file, "parse_error") || has_flag(file, "dynamic_import");
-        let named = package || mentions(file, &ident);
-        has_flag(file, UNREAD) || (named && (member || imported() || unsure()))
-    })
+    };
+    // The list of imports may be incomplete in these files.
+    let unsure = || has_flag(file, "parse_error") || has_flag(file, "dynamic_import");
+    let named = package || mentions(file, &ident);
+    has_flag(file, UNREAD) || (named && (member || imported() || unsure()))
 }
 
 /// A name as people write it: `example.org/lib/log.New`, or `index.ts#quote` outside Go.
@@ -990,14 +1057,62 @@ fn check_project(
         finding.possible = true;
     };
     let references = uses(&wanted, "references")?;
-    let used = |name| comparison.changed.get(name);
+    let used = |name: &String| comparison.changed.get(name);
     let other_values = references.keys().filter_map(used).any(|d| d.gives_another);
+    let mut outside = Vec::new();
+    for file in facts.skipped_files() {
+        let node = crate::model::file_id(project, &file.path)?;
+        if crate::engine::node_allowed(&node, &w.scope, &w.denied_nodes) {
+            let names = comparison.changed.keys().chain(comparison.grown.keys());
+            outside.push((
+                node,
+                file,
+                names.filter(|n| may_use(file, n)).collect::<Vec<_>>(),
+            ));
+        }
+    }
+    let called = |name: &&String| used(name).is_some_and(|d| d.calls != Calls::SayNothing);
+    let calls = references.iter().filter(|(name, _)| called(name));
+    let mut paths: BTreeSet<String> = calls
+        .flat_map(|(_, edges)| edges)
+        .filter_map(|edge| Some(split_file_id(&edge.src)?.1))
+        .collect();
+    let only_members = |names: &[&String]| {
+        !names.is_empty() && names.iter().all(|n| is_go(n) && split_member(n).is_some())
+    };
+    let readable = outside.iter().filter(|(_, _, names)| only_members(names));
+    paths.extend(readable.map(|(_, file, _)| file.path.clone()));
+    let commit = row["commit"].as_str().unwrap_or("");
+    let texts = read_files(w.store, project, commit, &paths)?;
+    let texts: Vec<(String, String)> = texts.into_iter().collect();
+    let sources = in_parallel(&texts, cores(), |(path, text)| {
+        Some((path.clone(), Source::read(text.clone())?))
+    });
+    let sources: BTreeMap<String, Source> = sources.into_iter().flatten().collect();
     let mut includes = None;
-    for (name, edges) in &references {
-        let Some(difference) = comparison.changed.get(name) else {
+    for (name, edges) in references {
+        let Some(difference) = comparison.changed.get(&name) else {
             continue;
         };
-        let certain = match split_member(name) {
+        if difference.calls != Calls::SayNothing {
+            let checked = edges
+                .into_iter()
+                .map(|e| (call_compiles(difference, &name, &e, &sources), e));
+            let checked: Vec<(Option<bool>, Edge)> = checked.collect();
+            let breaks = checked.iter().any(|(compiles, _)| *compiles == Some(false));
+            // With a method, it matters whether `x` in `x.Name()` is still of the same type.
+            let certain = breaks && (split_member(&name).is_none() || !other_values);
+            let decide = difference.calls == Calls::Decide;
+            let open = checked
+                .into_iter()
+                .filter(|(compiles, _)| !decide || *compiles != Some(true));
+            let open: Vec<Edge> = open.map(|(_, edge)| edge).collect();
+            if !open.is_empty() {
+                add(difference, certain, &open, &mut finding);
+            }
+            continue;
+        }
+        let certain = match split_member(&name) {
             // `x.Name` still works if `x` is of another type by now, or of a type of the project
             // that also gets a `Name` elsewhere.
             Some((owner, _)) if difference.certain && !other_values => {
@@ -1011,7 +1126,7 @@ fn check_project(
             Some(_) => false,
             None => difference.certain,
         };
-        add(difference, certain, edges, &mut finding);
+        add(difference, certain, &edges, &mut finding);
     }
     for (name, edges) in uses(&wanted, "implements")? {
         // An existing method can change its signature without adding a
@@ -1035,14 +1150,20 @@ fn check_project(
             .gaps
             .push(Gap::new("UNINDEXED_SYMBOL", edge.dst, detail));
     }
-    let repo = row["repo"].as_str().unwrap_or("");
-    for file in facts.skipped_files() {
-        let node = crate::model::file_id(repo, &file.path)?;
-        if !crate::engine::node_allowed(&node, &w.scope, &w.denied_nodes) {
-            continue;
-        }
-        let names = comparison.changed.keys().chain(comparison.grown.keys());
-        let may = may_use(file, names);
+    let mut variables = None;
+    for (node, file, names) in outside {
+        let source = sources.get(&file.path).filter(|_| only_members(&names));
+        let may = has_flag(file, UNREAD)
+            || match source {
+                None => !names.is_empty(),
+                Some(source) => {
+                    let variables = variables.get_or_insert_with(|| variables_in(&facts));
+                    let members = source.members(variables);
+                    names
+                        .iter()
+                        .any(|n| members.contains(&*scip_symbol_ident_and_role(n).0))
+                }
+            };
         finding.outside.insert(node.clone(), may);
         if may {
             let detail = format!("skipped file may use a changed name: {}", file.path);
@@ -1052,6 +1173,30 @@ fn check_project(
         }
     }
     Ok(finding)
+}
+
+/// Whether the call at this reference still compiles. None if the text of the file doesn't say.
+fn call_compiles(
+    difference: &Difference,
+    name: &str,
+    edge: &Edge,
+    sources: &BTreeMap<String, Source>,
+) -> Option<bool> {
+    let old = Function::read(&difference.before)?;
+    let new = Function::read(&difference.after)?;
+    let source = sources.get(&split_file_id(&edge.src)?.1)?;
+    let at = |i: usize| usize::try_from(edge.proof["range"][i].as_i64()?).ok();
+    let (ident, _, _) = scip_symbol_ident_and_role(name);
+    still_compiles(&old, &new, &source.call(&ident, at(0)?, at(1)?)?)
+}
+
+/// The names of all variables in the packages that a map knows.
+fn variables_in(facts: &FactFile) -> BTreeSet<String> {
+    let names = facts.symbols().map(symbol_join_key);
+    let variables = names.filter(|n| n.ends_with('.') && !n.ends_with(").") && !n.contains('#'));
+    variables
+        .map(|n| scip_symbol_ident_and_role(&n).0)
+        .collect()
 }
 
 fn name_json(difference: &Difference, certain: bool, edges: &[Edge]) -> Value {
@@ -1260,10 +1405,12 @@ pub(crate) fn assess(w: &mut Investigation<'_>, repo: &str) -> Result<Assessment
             {
                 continue;
             }
-            let row: Value = ["repo", "target", "batch", "status", "pins", "gaps"]
-                .into_iter()
-                .map(|k| (k.to_owned(), row[k].clone()))
-                .collect();
+            let row: Value = [
+                "repo", "commit", "target", "batch", "status", "pins", "gaps",
+            ]
+            .into_iter()
+            .map(|k| (k.to_owned(), row[k].clone()))
+            .collect();
             check_row(
                 w,
                 &row,
