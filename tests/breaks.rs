@@ -1081,6 +1081,32 @@ fn a_removal_is_certain_unless_a_skipped_library_file_may_hold_the_name() {
 }
 
 #[test]
+fn a_skipped_library_file_that_only_uses_a_name_does_not_hold_it() {
+    let certain = |gone: &str, defines: &[&str]| {
+        let gone = go("v1", gone);
+        let old = Code::default().define(&gone, FUNC, "old");
+        let mut new = Code::within("log/").define(&go("v2", "log/Keep()."), FUNC, "kept");
+        new.batch.skipped_files.push(SkippedFileRecord {
+            path: "log/a_windows.go".into(),
+            language: "go".into(),
+            identifiers: ["New", "Close", "File"].map(String::from).to_vec(),
+            defines: Some(defines.iter().map(ToString::to_string).collect()),
+            ..SkippedFileRecord::default()
+        });
+        let answer = Case::new(old, new)
+            .project("demo/app", Code::default().uses("demo/app", &[&gone]))
+            .run();
+        repos(&answer, "breaks") == ["demo/app"]
+    };
+    assert!(certain("log/New().", &["Open", "File.New"]));
+    assert!(!certain("log/New().", &["Open", "New"]));
+    assert!(!certain("log/File#Close().", &["File.Close"]));
+    // The type is defined there, perhaps with a field of this name.
+    assert!(!certain("log/File#Close().", &["File"]));
+    assert!(!certain("log/File#", &["File"]));
+}
+
+#[test]
 fn names_are_shown_as_people_write_them() {
     let used = "scip:scip-typescript npm @demo/lib 1.0.0 app/`(shop)`/`page.v2.ts`/Cart#total().";
     let old = Code::default().define(used, METHOD, "(method) total(): number");

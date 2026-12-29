@@ -346,9 +346,15 @@ fn code_that_does_not_compile_yet_is_said_and_never_called_fine() {
     // No code mentions `Calc` any more, so it is gone for certain.
     assert_eq!(repos(&answer, "breaks"), ["a/app"]);
 
-    // Now the code that doesn't compile mentions it, and could hold one that isn't in the map.
+    // Using it doesn't bring it back.
     let mut code = fs::read_to_string(world.path("a/lib/a.go")).unwrap();
     code += "var _ = Calc\n";
+    fs::write(world.path("a/lib/a.go"), &code).unwrap();
+    let answer = breaks(&world, &["a/lib"]);
+    assert_eq!(repos(&answer, "breaks"), ["a/app"], "{answer}");
+
+    // The map may have left out something that the code defines.
+    code += "func Calc() {}\n";
     fs::write(world.path("a/lib/a.go"), code).unwrap();
     let answer = breaks(&world, &["a/lib"]);
     assert_eq!(repos(&answer, "breaks"), Vec::<&str>::new(), "{answer}");

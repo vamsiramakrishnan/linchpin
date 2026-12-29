@@ -343,7 +343,7 @@ Encodings used below:
 | Offset | Size | Field | Value / Notes |
 | --- | --- | --- | --- |
 | `0` | 8 | `magic` | `b"LPFACT\x00\x01"` |
-| `8` | 2 | `format_version` | `1u16` |
+| `8` | 2 | `format_version` | `2u16`. Version 2 adds what a skipped Go file defines |
 | `10` | 2 | `flags` | `0u16` (reserved; no delta flag in v1) |
 | `12` | 4 | `position_encoding` | `0`=unknown or mixed, `1`=UTF-8, `2`=UTF-16, `3`=UTF-32. `DOCUMENTS` holds the value for each file |
 | `16` | 4 | `section_count` | `7u32` |

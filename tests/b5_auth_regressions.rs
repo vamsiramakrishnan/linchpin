@@ -964,6 +964,7 @@ fn web_next_to_hidden_api(hidden_in: &str, web_gaps: serde_json::Value) -> serde
                 imports: Vec::new(),
                 identifiers: Vec::new(),
                 flags: vec!["oversized_or_binary".to_string()],
+                defines: None,
             };
             let batch = Batch {
                 skipped_files: vec![skipped],
