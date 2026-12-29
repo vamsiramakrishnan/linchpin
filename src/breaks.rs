@@ -317,7 +317,7 @@ fn compare_borrowed(
     let mut borrowed = BTreeSet::new();
     let mut found = Vec::new();
     let mut changed_types: BTreeMap<String, Vec<&String>> = BTreeMap::new();
-    for name in changed.keys().filter(|n| n.ends_with('#') && is_go(n)) {
+    for name in changed.keys().filter(|n| n.ends_with('#')) {
         let (ident, _, _) = scip_symbol_ident_and_role(name);
         changed_types.entry(ident).or_default().push(name);
     }

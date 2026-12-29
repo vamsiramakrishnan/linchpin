@@ -1494,13 +1494,13 @@ fn a_field_that_cannot_be_read_from_the_signature_is_a_gap() {
 #[test]
 fn a_borrowed_field_of_a_changed_type_may_break() {
     let opts = |v: &str, labels: &str| {
-        let text = "type CounterOpts struct {\n    Const Labels\n    Help string\n}";
+        let text = "type CounterOpts struct {\n    Const Label_Set\n    Help string\n}";
         let code = Code::default().define(&go(v, "log/CounterOpts#"), STRUCT, text);
-        code.define(&go(v, "log/Labels#"), TYPE, labels)
+        code.define(&go(v, "log/Label_Set#"), TYPE, labels)
     };
     let answer = Case::new(
-        opts("v1", "type Labels map[string]string"),
-        opts("v2", "type Labels []string"),
+        opts("v1", "type Label_Set map[string]string"),
+        opts("v2", "type Label_Set []string"),
     )
     .project(
         "demo/app",
@@ -1517,4 +1517,52 @@ fn a_borrowed_field_of_a_changed_type_may_break() {
         [pair(name, "uses_changed_type")]
     );
     assert_eq!(repos(&answer, "no_break_found"), ["demo/safe"], "{answer}");
+}
+
+#[test]
+fn a_changed_name_in_a_library_that_moves_along_may_break() {
+    let mut case = dep_case("v1.9.0", "v1.10.0");
+    let names = ["api/Gone().", "api/Other()."];
+    let api = |v: &str, signature: &str| {
+        let code = Code::default().define(&dep(v, names[0]), FUNC, signature);
+        code.define(&dep(v, names[1]), FUNC, signature)
+    };
+    load_dep(&case, DEP_OLD, api("v1.9.0", "func(int)"));
+    load_dep(&case, DEP_NEW, api("v1.10.0", "func(string)"));
+    let [gone, other] = names.map(|name| dep("v1.9.0", name));
+    let app = Code::default().uses("demo/app", &[&go("v1", "log/Keep()."), &gone, &other]);
+    case.batches.insert("demo/app".into(), app.batch);
+    let answer = case.run();
+    assert_eq!(changes(&answer, "may_break").len(), 2, "{answer}");
+    assert_eq!(answer["truncated"], false);
+
+    let answer = case.ask(1, &AuthorizedScope::unrestricted_local());
+    assert_eq!(changes(&answer, "may_break").len(), 1, "{answer}");
+    assert_eq!(answer["truncated"], true);
+}
+
+#[test]
+fn only_a_whole_struct_lists_fields() {
+    let text = "type CounterOpts struct {\n    Help string\n}";
+    let answer = |kind: i32, text: &str, cut: bool| {
+        let lib = |v: &str| {
+            let mut code = Code::default().define(&go(v, "log/CounterOpts#"), kind, text);
+            code.batch.symbol_meta[0].sig_truncated = cut;
+            code.batch.symbol_meta[0].ast_hash = "the same".into();
+            code
+        };
+        let app = Code::default().uses("demo/app", &[&go("v1", "log/CounterOpts#Help.")]);
+        Case::new(lib("v1"), lib("v2"))
+            .project("demo/app", app)
+            .run()
+    };
+    let map = text.replace("struct", "map[string]struct");
+    for (kind, text, cut, list) in [
+        (STRUCT, text, false, "no_break_found"),
+        (STRUCT, text, true, "not_checked"),
+        (TYPE, map.as_str(), false, "not_checked"),
+    ] {
+        let answer = answer(kind, text, cut);
+        assert_eq!(repos(&answer, list), ["demo/app"], "{answer}");
+    }
 }
