@@ -122,6 +122,15 @@ pub(crate) fn is_plain(signature: &str) -> bool {
             .any(|start| first.starts_with(start))
 }
 
+/// The signature with `any` wherever it says `interface{}`, which is the same type. A constant is
+/// left alone, because its value can be a text with those words.
+pub(crate) fn with_any(signature: &str) -> Option<String> {
+    let old = ["interface{}", "interface {}"];
+    let has_old = old.iter().any(|name| signature.contains(name));
+    (has_old && !signature.starts_with("const "))
+        .then(|| signature.replace(old[0], "any").replace(old[1], "any"))
+}
+
 /// What a function or a method takes and gives. The names of its parameters are left out, because
 /// they make no difference to a caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +229,18 @@ mod tests {
 
     fn read(signature: &str) -> Option<Read<'_>> {
         body(signature).map(|b| (b.own.into_iter().collect(), b.includes))
+    }
+
+    #[test]
+    fn an_empty_interface_is_called_any() {
+        let text = |signature| with_any(signature).unwrap_or_default();
+        assert_eq!(
+            text("func F(v interface{}) interface {}"),
+            "func F(v any) any"
+        );
+        assert_eq!(text("func F(v any)"), "");
+        assert_eq!(text("type A interface{ Close() }"), "");
+        assert_eq!(text("const A = \"interface{}\""), "");
     }
 
     #[test]

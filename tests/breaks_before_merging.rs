@@ -119,8 +119,8 @@ fn it_says_who_an_uncommitted_change_breaks_and_leaves_everything_as_it_was() {
     assert_eq!(answer["coverage"], "indexed_scope");
     assert_eq!(
         answer["summary"],
-        "Stops compiling because of this change: a/app. Uses something that the loaded version no \
-         longer has or has changed, whatever you do: a/behind."
+        "Stops compiling because of this change: a/app. Doesn't compile with the loaded \
+         version either: a/behind."
     );
 
     assert_eq!(files(&world.path("a/lib")), folder);
@@ -139,6 +139,33 @@ fn it_says_who_an_uncommitted_change_breaks_and_leaves_everything_as_it_was() {
     // Committing the change makes no difference.
     world.save("a/lib");
     assert_eq!(breaks(&world, &["a/lib"]), answer);
+}
+
+#[test]
+fn a_project_that_is_behind_is_called_broken_only_if_that_is_certain() {
+    let world = World::new();
+    world.commit("a/lib", &[lib(&["Calc", "Keep"])]);
+    world.git("a/lib", &["tag", "v1.0.0"]);
+    world.commit("a/lib", &[lib(&["Calc", "Keep(n int)"])]);
+    // This use isn't a call that Linchpin can read, so it may be fine.
+    let old = [("ex.org/lib", "v1.0.0", "Keep")];
+    world.commit("a/behind", &[user("ex.org/behind", &old)]);
+    world.load(&["./a/lib", "./a/behind"]);
+    world.write("a/lib", &[lib(&["Keep(n int)"])]);
+    let answer = breaks(&world, &["a/lib"]);
+    assert_eq!(
+        repos(&answer, "may_already_break"),
+        ["a/behind"],
+        "{answer}"
+    );
+    let entry = &answer["may_already_break"][0];
+    assert_eq!(entry["changed_before"], json!(["ex.org/lib.Keep"]));
+    assert_eq!(repos(&answer, "already_breaks"), Vec::<&str>::new());
+    assert_eq!(
+        answer["summary"],
+        "Nothing is certain to stop compiling because of this change. Uses something that the \
+         loaded version has changed, and nothing of your change: a/behind."
+    );
 }
 
 #[test]
