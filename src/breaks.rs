@@ -312,9 +312,7 @@ impl<'a> Version<'a> {
                 return false;
             }
             let in_package = package && go_pkg_of(name).ends_with(folder);
-            // A method names its type.
-            let of_owner = owner.as_ref().is_none_or(|owner| mentions(file, owner));
-            in_package || (mentions(file, &ident) && of_owner)
+            in_package || may_define(file, owner.as_deref(), &ident)
         })
     }
 }
@@ -920,6 +918,23 @@ fn folder_of(path: &str) -> &str {
 
 fn mentions(file: &SkippedFileRecord, ident: &str) -> bool {
     file.identifiers.iter().any(|i| i == ident)
+}
+
+/// Whether a library's file that is not in its map may define a name, or a member of `owner`.
+fn may_define(file: &SkippedFileRecord, owner: Option<&str>, ident: &str) -> bool {
+    if !mentions(file, ident) {
+        return false;
+    }
+    let Some(defines) = &file.defines else {
+        // A method names its type.
+        return owner.is_none_or(|owner| mentions(file, owner));
+    };
+    let defines = |name: &str| defines.iter().any(|d| d == name);
+    match owner {
+        // The fields of a type are in the file that defines the type.
+        Some(owner) => defines(owner) || defines(&format!("{owner}.{ident}")),
+        None => defines(ident),
+    }
 }
 
 fn has_flag(file: &SkippedFileRecord, flag: &str) -> bool {

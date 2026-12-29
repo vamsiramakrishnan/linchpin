@@ -349,7 +349,7 @@ fn query_opt<T: rusqlite::types::FromSql>(
 }
 
 /// Written to `PRAGMA user_version`. Raise it whenever stored IDs or tables change.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// Whether the database is new and needs its tables. One that another version wrote is refused:
 /// its IDs differ, so queries would miss facts without saying so.

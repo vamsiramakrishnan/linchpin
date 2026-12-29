@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"LPFACT\x00\x01";
 const END_MAGIC: &[u8; 8] = b"LPFEND\x01\x00";
-const FORMAT_VERSION: u16 = 1;
+const FORMAT_VERSION: u16 = 2;
 const HEADER_LEN: usize = 64;
 const ENTRY_LEN: usize = 64;
 const TRAILER_LEN: usize = 56;
@@ -1423,6 +1423,10 @@ impl FactFile {
                     for list in [&f.imports, &f.identifiers, &f.flags] {
                         w.strs(list.iter().map(String::as_str))?;
                     }
+                    w.u8(u8::from(f.defines.is_some()));
+                    if let Some(names) = &f.defines {
+                        w.strs(names.iter().map(String::as_str))?;
+                    }
                 }
             }
         }
@@ -1708,7 +1712,7 @@ impl FactFile {
                 Ok((key, r.strs()?.into_iter().collect()))
             })
             .collect::<Result<PackageVersionsMap>>()?;
-        let skipped = (0..r.len(28)?)
+        let skipped = (0..r.len(29)?)
             .map(|_| {
                 Ok(SkippedFileRecord {
                     path: r.str()?,
@@ -1718,6 +1722,7 @@ impl FactFile {
                     imports: r.strs()?,
                     identifiers: r.strs()?,
                     flags: r.strs()?,
+                    defines: r.flag()?.then(|| r.strs()).transpose()?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1799,6 +1804,7 @@ mod tests {
             skipped_files: vec![SkippedFileRecord {
                 path: "w.go".into(),
                 imports: vec!["os".into()],
+                defines: Some(vec!["Open".into()]),
                 ..Default::default()
             }],
             ..Default::default()
