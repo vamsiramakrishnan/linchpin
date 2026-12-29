@@ -593,6 +593,17 @@ mod tests {
         let all = [&batches[..], &["ours".to_string()]].concat();
         assert_eq!(draft.candidates(&all, &quote, true).unwrap(), expected);
 
+        // So is the text of loaded files. Two of these are too large to keep.
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("main.go"), "package app").unwrap();
+        for large in ["a.go", "b.go"] {
+            let file = fs::File::create(dir.path().join(large)).unwrap();
+            file.set_len(11 * 1024 * 1024).unwrap();
+        }
+        store.put_text("app", "abc", dir.path()).unwrap();
+        assert_eq!(draft.text("app", "abc").unwrap(), Some(2));
+        assert_eq!(draft.text("app", "other").unwrap(), None);
+
         // Warnings of the store count for the draft too.
         let dir = tempfile::TempDir::new().unwrap();
         let write = |file: &str, text: Value| {
