@@ -65,10 +65,11 @@ static GO_COMMIT_VERSION: LazyLock<Regex> = LazyLock::new(|| {
 /// Increase this when maps are made in another way, so that old ones are not used again.
 const MAP_FORMAT: u32 = 1;
 
-/// Makes `go list` print one line for each package that has a problem: its folder, then why. If
-/// the problem is with the package itself, a line follows for each pattern of files it embeds.
+/// Makes `go list` print one line for each package that has a problem: its folder, its name, the
+/// package it was built to test, if any, then why. If the problem is with the package itself, a
+/// line follows for each pattern of files it embeds.
 const PROBLEMS: &str = concat!(
-    r#"{{if or .Error .DepsErrors}}problem{{"\t"}}{{.Dir}}"#,
+    r#"{{if or .Error .DepsErrors}}problem{{"\t"}}{{.Dir}}{{"\t"}}{{.ImportPath}}{{"\t"}}{{.ForTest}}"#,
     r#"{{with .Error}}{{"\t"}}{{printf "%q" .Err}}{{end}}"#,
     r#"{{range .DepsErrors}}{{"\t"}}{{printf "%q" .Err}}{{end}}{{end}}"#,
     r#"{{if .Error}}"#,
@@ -613,7 +614,9 @@ fn clear(dir: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// The Go files of every package that `report` names, and the first reason given.
+/// The Go files that may have holes in their map, and the first reason given. Go builds a package
+/// once by itself and once more with its tests. If only the second fails, the map has all that
+/// the package's other files use.
 fn partial_files(
     report: &str,
     dir: &Path,
@@ -626,6 +629,11 @@ fn partial_files(
             continue;
         }
         let folder = fields.next().unwrap_or_default();
+        let name = fields.next().unwrap_or_default();
+        let tested = fields.next().unwrap_or_default();
+        // The program that Go writes to run the tests has the package's name and this ending.
+        let runs_tests = name.ends_with(".test") && !folder.ends_with(".test");
+        let only_tests = !tested.is_empty() || runs_tests;
         let why = fields.next().unwrap_or_default();
         // Go quotes the reason, and JSON reads the same quotes.
         let why = serde_json::from_str(why).unwrap_or_else(|_| why.to_string());
@@ -637,7 +645,7 @@ fn partial_files(
         for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
             let name = entry.map_err(|e| e.to_string())?.file_name();
             let file = rel.join(name).to_string_lossy().into_owned();
-            if file.ends_with(".go") {
+            if file.ends_with(if only_tests { "_test.go" } else { ".go" }) {
                 files.insert(file);
             }
         }
@@ -1282,6 +1290,30 @@ mod tests {
         let nothing: [&str; 0] = [];
         assert_eq!(find(&ui, &["", "[a-z].js", "a\\b", "x.go"]), nothing);
         assert_eq!(find("/elsewhere", &["dist"]), nothing);
+    }
+
+    #[test]
+    fn a_problem_in_the_tests_leaves_the_other_files_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["a", "b.test"] {
+            fs::create_dir(dir.path().join(folder)).unwrap();
+            for file in ["x.go", "x_test.go", "notes"] {
+                fs::write(dir.path().join(folder).join(file), "").unwrap();
+            }
+        }
+        let files = |folder: &str, name: &str, tested: &str| {
+            let folder = dir.path().join(folder);
+            let report = format!("problem\t{}\t{name}\t{tested}\t\"why\"\n", folder.display());
+            let (files, why) = partial_files(&report, dir.path()).unwrap();
+            assert_eq!(why.as_deref(), Some("why"));
+            files
+        };
+        assert_eq!(files("a", "m/a", ""), ["a/x.go", "a/x_test.go"]);
+        assert_eq!(files("a", "m/a.test", ""), ["a/x_test.go"]);
+        assert_eq!(files("a", "m/a [m/a.test]", "m/a"), ["a/x_test.go"]);
+        // A package can have a name like that of a program that runs tests.
+        let both = ["b.test/x.go", "b.test/x_test.go"];
+        assert_eq!(files("b.test", "m/b.test", ""), both);
     }
 
     #[test]

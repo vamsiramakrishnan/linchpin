@@ -443,6 +443,26 @@ fn a_problem_that_go_finds_is_reported_and_tried_again() {
 }
 
 #[test]
+fn tests_that_do_not_compile_leave_the_rest_of_the_package_mapped() {
+    let world = World::new();
+    world.commit("a/lib", &[lib(&["Calc"])]);
+    world.git("a/lib", &["tag", "v1.0.0"]);
+    world.commit("a/app", &[app(&[("ex.org/lib", "v1.0.0", "Calc")])]);
+    let text = "package x\n\nimport \"ex.org/lib\"\n\nfunc b() { lib.Calc() }\n";
+    write_file(&world.path("a/app"), "a.go", text);
+    write_file(&world.path("a/app"), "a_test.go", text);
+    world.save("a/app");
+    fs::write(world.path("bin/test_problem_ex.org_app"), "undefined: x").unwrap();
+    let report = world.load(&["./a/lib", "./a/app"]);
+    let expected = json!([{"repo": "a/app", "folder": "", "files": 1, "reason": "undefined: x"}]);
+    assert_eq!(report["partly_loaded"], expected);
+    let answer = world.refs("a/lib", "a.go", "3");
+    let gaps = answer["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1, "{answer}");
+    assert_eq!(gaps[0]["target"], "file:a/app//a_test.go", "{answer}");
+}
+
+#[test]
 fn a_package_is_mapped_without_the_files_that_a_build_makes_for_it() {
     let world = World::new();
     world.commit("a/lib", &[lib(&["Calc"])]);
