@@ -74,6 +74,8 @@ struct Version<'a> {
     metas: BTreeMap<String, SymbolMeta>,
     members: BTreeMap<String, BTreeSet<String>>,
     packages: BTreeSet<PackageKey>,
+    /// Where the files of each Go package are.
+    folders: BTreeMap<String, BTreeSet<String>>,
     skipped: Vec<SkippedFileRecord>,
     modules: Vec<Module>,
     complete: bool,
@@ -119,6 +121,7 @@ impl<'a> Version<'a> {
             metas: BTreeMap::new(),
             members: BTreeMap::new(),
             packages: BTreeSet::new(),
+            folders: BTreeMap::new(),
             skipped: Vec::new(),
             modules,
             complete: rows.iter().all(row_complete),
@@ -139,6 +142,10 @@ impl<'a> Version<'a> {
                 }
                 let at = (edge.dst.clone(), line_of(&edge));
                 let key = symbol_join_key(&edge.src);
+                if let Some((_, path)) = split_file_id(&edge.dst).filter(|_| is_go(&key)) {
+                    let folders = version.folders.entry(go_pkg_of(&key)).or_default();
+                    folders.insert(folder_of(&path).to_string());
+                }
                 version.defined.entry(key).or_default().push(at);
             }
             for meta in facts.symbol_metas()? {
@@ -216,8 +223,14 @@ impl<'a> Version<'a> {
     /// Whether a file that is not in the map may still define this Go name or package.
     fn may_hide(&self, name: &str) -> bool {
         let (ident, _, package) = scip_symbol_ident_and_role(name);
+        // All files of a Go package are in one folder. If the map knows the folder, no other file
+        // can define the name.
+        let home = self.folders.get(&go_pkg_of(name)).filter(|_| !package);
         self.skipped.iter().any(|file| {
-            let folder = file.path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let folder = folder_of(&file.path);
+            if home.is_some_and(|home| !home.contains(folder)) {
+                return false;
+            }
             let in_package = package && go_pkg_of(name).ends_with(folder);
             in_package || mentions(file, &ident) || has_flag(file, UNREAD)
         })
@@ -622,6 +635,10 @@ fn without_name(shape: &str) -> String {
 /// The line of an edge, counted from 0.
 fn line_of(edge: &Edge) -> Option<i64> {
     edge.proof["range"][0].as_i64()
+}
+
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
 fn mentions(file: &SkippedFileRecord, ident: &str) -> bool {

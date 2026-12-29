@@ -41,16 +41,26 @@ fn proof(path: &str, line: usize, roles: i32) -> Value {
 struct Code {
     batch: Batch,
     lines: usize,
+    /// Where the next definitions are, such as `log/`. Empty for the top of the repository.
+    folder: &'static str,
 }
 
 impl Code {
+    fn within(folder: &'static str) -> Self {
+        Self {
+            folder,
+            ..Self::default()
+        }
+    }
+
     fn define(mut self, symbol: &str, kind: i32, signature: &str) -> Self {
         self.lines += 1;
-        let file = "file:demo/lib//lib.go";
-        let at = proof("lib.go", self.lines, 1);
+        let path = format!("{}lib.go", self.folder);
+        let file = format!("file:demo/lib//{path}");
+        let at = proof(&path, self.lines, 1);
         self.batch
             .edges
-            .push(Edge::new(symbol, "defined_in", file, at));
+            .push(Edge::new(symbol, "defined_in", &*file, at));
         let enclosing = symbol
             .rfind('#')
             .filter(|at| at + 1 < symbol.len())
@@ -63,7 +73,7 @@ impl Code {
             signature: signature.into(),
             doc_sig: "The comment stays the same.".into(),
             enclosing_type: enclosing,
-            def_file: file.into(),
+            def_file: file,
             ..SymbolMeta::default()
         });
         self
@@ -110,14 +120,15 @@ impl Code {
 }
 
 fn row(repo: &str, commit: &str, batch: &str, pins: Value) -> Value {
-    let file = if repo == "demo/lib" {
-        "lib.go"
+    let files: &[&str] = if repo == "demo/lib" {
+        &["lib.go", "log/lib.go"]
     } else {
-        "main.go"
+        &["main.go"]
     };
+    let files = files.iter().map(|f| (format!("file:{repo}//{f}"), SHA));
     json!({
         "repo": repo, "target": "go", "status": "indexed", "batch": batch, "commit": commit,
-        "pins": pins, "files": {(format!("file:{repo}//{file}")): SHA}, "gaps": [],
+        "pins": pins, "files": files.collect::<BTreeMap<_, _>>(), "gaps": [],
     })
 }
 
@@ -678,7 +689,7 @@ fn a_skipped_go_file_cannot_use_a_private_name() {
 fn a_library_file_that_was_skipped_makes_a_removal_uncertain() {
     let gone = go("v1", "log/New().");
     let old = Code::default().define(&gone, FUNC, "func New()");
-    let mut new = Code::default().define(&go("v2", "log/Keep()."), FUNC, "func Keep()");
+    let mut new = Code::within("log/").define(&go("v2", "log/Keep()."), FUNC, "func Keep()");
     new.batch.skipped_files.push(SkippedFileRecord {
         path: "log/new_windows.go".into(),
         language: "go".into(),
@@ -691,6 +702,34 @@ fn a_library_file_that_was_skipped_makes_a_removal_uncertain() {
         .run();
     assert_eq!(repos(&answer, "breaks"), Vec::<String>::new());
     assert_eq!(repos(&answer, "may_break"), ["demo/app"], "{answer}");
+}
+
+#[test]
+fn a_skipped_file_in_another_folder_cannot_hold_a_name_of_a_go_package() {
+    let certain = |gone: &str, path: &str, flag: &str| {
+        let gone = go("v1", gone);
+        let old = Code::within("log/").define(&gone, FUNC, "old");
+        let mut new = Code::within("log/").define(&go("v2", "log/Keep()."), FUNC, "kept");
+        new.batch.skipped_files.push(SkippedFileRecord {
+            path: path.into(),
+            identifiers: vec!["New".into()],
+            flags: vec![flag.into()],
+            ..SkippedFileRecord::default()
+        });
+        let answer = Case::new(old, new)
+            .project("demo/app", Code::default().uses("demo/app", &[&gone]))
+            .run();
+        repos(&answer, "breaks") == ["demo/app"]
+    };
+    let unread = "oversized_or_binary";
+    for path in ["io/a_windows.go", "a_windows.go", "log/deep/a_windows.go"] {
+        assert!(certain("log/New().", path, ""), "{path}");
+        assert!(certain("log/New().", path, unread), "{path}");
+    }
+    assert!(!certain("log/New().", "log/a_windows.go", ""));
+    assert!(!certain("log/New().", "log/a_windows.go", unread));
+    // The map doesn't know this package any more, so it doesn't know its folder either.
+    assert!(!certain("io/New().", "elsewhere/a_windows.go", ""));
 }
 
 #[test]
