@@ -91,7 +91,7 @@ Linchpin maps the files as they are now, committed or not, and compares them wit
 
 | List | What it means |
 | --- | --- |
-| `breaks` | Uses something your edit removed or renamed. It stops compiling when it moves to your version. |
+| `breaks` | Uses something your edit removed or renamed, or calls a function with arguments that no longer fit. It stops compiling when it moves to your version. |
 | `may_break` | Uses something your edit changed, such as a function's arguments, or a removed field that could still come from somewhere else. Compile it to be sure. |
 | `not_checked` | Something was missing. `gaps` says what. |
 | `no_break_found` | Nothing it uses changed in a way that matters. If you rename a type and change nothing else about it, that includes projects that use the type but never write its name. |
@@ -100,6 +100,8 @@ Linchpin maps the files as they are now, committed or not, and compares them wit
 Each entry has the names, with up to five places per name. `changed_before` lists names that had already changed in the version you loaded. `does_not_compile` lists the parts of your library, its tests included, that don't compile right now. Fix those first: the answer is less sure while they are there.
 
 Add `--require-complete` to exit with 3 when something couldn't be checked. Use `--repo` if several loaded repositories have the same Go module. If your edit also moves the library to another version of a loaded repository, Linchpin says so in `gaps` instead of guessing what that does.
+
+If you change what a function takes or returns, Linchpin reads each call in the other repositories. A new required argument breaks every caller. An optional one at the end breaks nobody who only calls the function. For a method, the callers can be fine while the type no longer fits an interface somewhere, so an optional argument there stays `may_break`.
 
 Linchpin compares names and signatures. It doesn't compile the other repositories, and it can't see a change in what a function does. If others changed the library since you loaded it and your folder has their changes, those count too. Run `load` again first to see only yours. We [compared it with the Go compiler](breaks-trial.md) on 32 edits.
 
@@ -127,7 +129,7 @@ Lines start at one. `--brief` gives target counts and up to 20 repository names 
 | List | Interpretation |
 | --- | --- |
 | `breaks` | A referenced Go package, package-level declaration, field or method disappeared from the indexed build. A field or method counts only if no included type can supply it and the project still gets the same type. |
-| `may_break` | A signature, type dependency or implementation requirement changed, or evidence of removal is inconclusive. Compile to decide. |
+| `may_break` | A signature, type dependency or implementation requirement changed, or evidence of removal is inconclusive. Compile to decide. If the text of a Go consumer was loaded, its calls are read first: they can move it to `breaks`, or clear it if only a package-level function changed. |
 | `not_checked` | Insufficient evidence. Inspect `head.gaps` for missing pins, ambiguous versions or skipped files. |
 | `no_break_found` | No incompatible use found in the compared maps. |
 | `up_to_date` | The exact pin already matches the head commit. |
