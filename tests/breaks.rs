@@ -2137,7 +2137,7 @@ fn a_type_that_moved_or_includes_another_is_not_a_renamed_one() {
 
 #[test]
 fn a_skipped_library_file_can_give_a_type_a_borrowed_field_as_a_method() {
-    let list = |words: &[&str]| {
+    let list = |words: &[&str], gaps: Value| {
         let opts = |v: &str, body: &str| {
             let text = format!("type CounterOpts struct{{ {body} }}");
             Code::within("log/").define(&go(v, "log/CounterOpts#"), STRUCT, &text)
@@ -2150,11 +2150,16 @@ fn a_skipped_library_file_can_give_a_type_a_borrowed_field_as_a_method() {
         });
         let app = Code::default().uses("demo/app", &[&go("v1", "log/CounterOpts#Help.")]);
         let case = Case::new(opts("v1", "Name string; Help string"), new);
-        let answer = case.project("demo/app", app).run();
+        let mut case = case.project("demo/app", app);
+        case.targets[0]["gaps"] = gaps;
+        let answer = case.run();
         repos(&answer, "breaks") == ["demo/app"]
     };
-    assert!(list(&["Help"]));
-    assert!(!list(&["Help", "CounterOpts"]));
+    assert!(list(&["Help"], json!([])));
+    assert!(!list(&["Help", "CounterOpts"], json!([])));
+    // Something is missing from the map of the new version.
+    let gap = json!([{"code": "MISSING", "target": "demo/lib", "detail": "x"}]);
+    assert!(!list(&["Help"], gap));
 }
 
 #[test]
