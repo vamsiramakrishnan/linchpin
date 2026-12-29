@@ -3003,7 +3003,7 @@ impl<'a> Investigation<'a> {
     /// What an answer about one name rests on, in words. Without it, a reader who hears of files
     /// outside the maps can't tell that they were searched too.
     pub(crate) fn what_was_checked(&self) -> Value {
-        let mapped = |row: &&Value| row["status"] == "indexed" && !is_evidence_row(row);
+        let mapped = |row: &&Value| row["status"] == "indexed";
         let rows = self.kept_rows.iter().filter(mapped);
         let maps = rows.clone().count();
         let repos: BTreeSet<_> = rows.filter_map(|row| row["repo"].as_str()).collect();
