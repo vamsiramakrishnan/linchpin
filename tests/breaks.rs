@@ -1421,6 +1421,104 @@ fn outside_go_each_package_keeps_its_own_copy() {
     assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
 }
 
+/// What happens to a project that uses `CounterOpts.Help`, where `CounterOpts` takes its fields from
+/// another type and only its signature lists them.
+fn borrowed_field(before: &str, after: &str) -> Value {
+    let opts = |v: &str, kind: i32, signature: &str| {
+        let code = Code::default().define(&go(v, "log/CounterOpts#"), kind, signature);
+        code.define(&go(v, "log/Labels#"), TYPE, "type Labels map[string]string")
+    };
+    let app = Code::default().uses("demo/app", &[&go("v1", "log/CounterOpts#Help.")]);
+    let new_kind = if after.contains("struct") {
+        STRUCT
+    } else {
+        TYPE
+    };
+    Case::new(opts("v1", STRUCT, before), opts("v2", new_kind, after))
+        .project("demo/app", app)
+        .run()
+}
+
+#[test]
+fn a_field_that_a_go_type_takes_from_another_is_compared() {
+    let old =
+        "type CounterOpts struct {\n    Name string\n    Help   string \"json:\\\"help\\\"\"\n}";
+    for new in [
+        old,
+        "type CounterOpts struct {\n    Help string\n    Unit string\n}",
+        "type CounterOpts struct {\n    Help string `json:\"h\"`\n}",
+    ] {
+        let answer = borrowed_field(old, new);
+        assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
+        assert_eq!(codes(&answer), Vec::<&str>::new());
+    }
+    for (new, change, after) in [
+        (
+            "type CounterOpts struct {\n    Name string\n}",
+            "member_removed",
+            None,
+        ),
+        (
+            "type CounterOpts struct {\n    Help []string\n}",
+            "signature_changed",
+            Some("struct field Help []string"),
+        ),
+    ] {
+        let answer = borrowed_field(old, new);
+        let name = "example.org/lib/log.CounterOpts.Help";
+        assert_eq!(changes(&answer, "may_break"), [pair(name, change)]);
+        let shown = &answer["may_break"][0]["names"][0];
+        assert_eq!(shown["before"], "struct field Help string");
+        assert_eq!(shown["after"].as_str(), after);
+    }
+}
+
+#[test]
+fn a_field_that_cannot_be_read_from_the_signature_is_a_gap() {
+    let old = "type CounterOpts struct {\n    Help string\n}";
+    for (before, after) in [
+        ("type CounterOpts struct {\n    Name string\n}", old),
+        ("type CounterOpts struct {\n    Help string", old),
+        (
+            "type CounterOpts struct {\n    Help string\n    In struct {\n        A int\n    }\n}",
+            old,
+        ),
+        (old, "type CounterOpts int"),
+    ] {
+        let answer = borrowed_field(before, after);
+        assert!(codes(&answer).contains(&"UNINDEXED_SYMBOL"), "{answer}");
+        assert_eq!(repos(&answer, "no_break_found"), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_borrowed_field_of_a_changed_type_may_break() {
+    let opts = |v: &str, labels: &str| {
+        let text = "type CounterOpts struct {\n    Const Label_Set\n    Help string\n}";
+        let code = Code::default().define(&go(v, "log/CounterOpts#"), STRUCT, text);
+        code.define(&go(v, "log/Label_Set#"), TYPE, labels)
+    };
+    let answer = Case::new(
+        opts("v1", "type Label_Set map[string]string"),
+        opts("v2", "type Label_Set []string"),
+    )
+    .project(
+        "demo/app",
+        Code::default().uses("demo/app", &[&go("v1", "log/CounterOpts#Const.")]),
+    )
+    .project(
+        "demo/safe",
+        Code::default().uses("demo/safe", &[&go("v1", "log/CounterOpts#Help.")]),
+    )
+    .run();
+    let name = "example.org/lib/log.CounterOpts.Const";
+    assert_eq!(
+        changes(&answer, "may_break"),
+        [pair(name, "uses_changed_type")]
+    );
+    assert_eq!(repos(&answer, "no_break_found"), ["demo/safe"], "{answer}");
+}
+
 #[test]
 fn a_changed_name_in_a_library_that_moves_along_may_break() {
     let mut case = dep_case("v1.9.0", "v1.10.0");
@@ -1441,4 +1539,30 @@ fn a_changed_name_in_a_library_that_moves_along_may_break() {
     let answer = case.ask(1, &AuthorizedScope::unrestricted_local());
     assert_eq!(changes(&answer, "may_break").len(), 1, "{answer}");
     assert_eq!(answer["truncated"], true);
+}
+
+#[test]
+fn only_a_whole_struct_lists_fields() {
+    let text = "type CounterOpts struct {\n    Help string\n}";
+    let answer = |kind: i32, text: &str, cut: bool| {
+        let lib = |v: &str| {
+            let mut code = Code::default().define(&go(v, "log/CounterOpts#"), kind, text);
+            code.batch.symbol_meta[0].sig_truncated = cut;
+            code.batch.symbol_meta[0].ast_hash = "the same".into();
+            code
+        };
+        let app = Code::default().uses("demo/app", &[&go("v1", "log/CounterOpts#Help.")]);
+        Case::new(lib("v1"), lib("v2"))
+            .project("demo/app", app)
+            .run()
+    };
+    let map = text.replace("struct", "map[string]struct");
+    for (kind, text, cut, list) in [
+        (STRUCT, text, false, "no_break_found"),
+        (STRUCT, text, true, "not_checked"),
+        (TYPE, map.as_str(), false, "not_checked"),
+    ] {
+        let answer = answer(kind, text, cut);
+        assert_eq!(repos(&answer, list), ["demo/app"], "{answer}");
+    }
 }

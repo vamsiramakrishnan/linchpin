@@ -231,6 +231,8 @@ struct Comparison<'a> {
     changed: BTreeMap<String, Difference>,
     /// Interfaces that ask for more than before.
     grown: BTreeMap<String, Difference>,
+    /// Fields that only the signature of their type tells about.
+    borrowed: BTreeSet<String>,
 }
 
 impl<'a> Comparison<'a> {
@@ -295,12 +297,96 @@ impl<'a> Comparison<'a> {
             let because_of_type = || uncertain(Change::UsesChangedType, meta, None);
             changed.entry(name).or_insert_with(because_of_type);
         }
+        let borrowed = compare_borrowed(&old, new, &mut changed)?;
         Ok(Self {
             old,
             changed,
             grown,
+            borrowed,
         })
     }
+}
+
+/// With `type A B`, the fields of `B` are fields of `A` too. The map doesn't define them again, but
+/// the signature of `A` lists them. Returns these names, and adds the changed ones to `changed`.
+fn compare_borrowed(
+    old: &Version<'_>,
+    new: &Version<'_>,
+    changed: &mut BTreeMap<String, Difference>,
+) -> Result<BTreeSet<String>> {
+    let mut borrowed = BTreeSet::new();
+    let mut found = Vec::new();
+    let mut changed_types: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    for name in changed.keys().filter(|n| n.ends_with('#')) {
+        let (ident, _, _) = scip_symbol_ident_and_role(name);
+        changed_types.entry(ident).or_default().push(name);
+    }
+    for (owner, before) in &old.metas {
+        let Some(fields) = listed_fields(before) else {
+            continue;
+        };
+        let fields: Vec<_> = fields
+            .into_iter()
+            .map(|(field, ty)| (format!("{owner}{field}."), field, ty))
+            .filter(|(name, _, _)| !old.has(name))
+            .collect();
+        if fields.is_empty() {
+            continue;
+        }
+        let after = new.find(owner)?.and_then(|name| new.metas.get(&name));
+        let after = after.and_then(listed_fields);
+        for (name, field, ty) in fields {
+            let field_now = after.as_ref().map(|fields| fields.get(field).copied());
+            let change = match field_now {
+                // The type is gone, or it is no longer a struct that can be read.
+                None => continue,
+                Some(None) => Some(Change::MemberRemoved),
+                Some(Some(now)) if now != ty => Some(Change::SignatureChanged),
+                _ => {
+                    let words = ty.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+                    let mut types = words.filter_map(|w| changed_types.get(w)).flatten();
+                    let other = types.any(|t| go_mentions(old, ty, t, &name));
+                    other.then_some(Change::UsesChangedType)
+                }
+            };
+            if let Some(change) = change {
+                let text = |ty: &str| format!("struct field {field} {ty}");
+                let difference = Difference {
+                    change,
+                    certain: false,
+                    before: text(ty),
+                    after: field_now.flatten().map(text).unwrap_or_default(),
+                };
+                found.push((name.clone(), difference));
+            }
+            borrowed.insert(name);
+        }
+    }
+    changed.extend(found);
+    Ok(borrowed)
+}
+
+/// The named fields in the signature of a Go struct, and their types. None if it isn't one, or if
+/// a part of the signature is missing or not understood.
+fn listed_fields(meta: &SymbolMeta) -> Option<BTreeMap<&str, &str>> {
+    if !is_go(&meta.join_key) || meta.kind != STRUCT || meta.sig_truncated {
+        return None;
+    }
+    let (_, body) = meta.signature.split_once("struct {")?;
+    let body = body.trim_end().strip_suffix('}')?;
+    let mut fields = BTreeMap::new();
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        // A field with a struct or an interface of its own takes several lines.
+        if line.ends_with('{') || line.starts_with('}') {
+            return None;
+        }
+        // The text after the type is only read while the program runs.
+        let line = line.split(['"', '`']).next().unwrap_or(line).trim_end();
+        if let Some((field, ty)) = line.split_once(' ') {
+            fields.insert(field, ty.trim_start());
+        }
+    }
+    Some(fields)
 }
 
 fn uncertain(
@@ -657,7 +743,7 @@ fn check_project(
         let name = symbol_join_key(symbol);
         if comparison.changed.contains_key(&name) || comparison.grown.contains_key(&name) {
             wanted.push(name);
-        } else if !comparison.old.has(&name) {
+        } else if !comparison.old.has(&name) && !comparison.borrowed.contains(&name) {
             unknown.push(name);
         }
     }
