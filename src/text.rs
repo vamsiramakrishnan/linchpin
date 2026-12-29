@@ -283,7 +283,7 @@ pub(crate) fn read_files(
     commit: &str,
     paths: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, String>> {
-    if paths.is_empty() || store.text(repo, commit)?.is_none() {
+    if store.text(repo, commit)?.is_none() {
         return Ok(BTreeMap::new());
     }
     let mut pieces = BTreeSet::new();
@@ -618,5 +618,20 @@ mod tests {
         let (after, _) = cut_all();
         let same = after.iter().filter(|name| before.contains(name)).count();
         assert!(same >= before.len() - 2, "{same} of {}", before.len());
+    }
+
+    #[test]
+    fn a_store_that_keeps_no_text_has_no_files_to_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("empty.json");
+        std::fs::write(&manifest, r#"{"view": "empty", "targets": []}"#).unwrap();
+        let store = crate::artifact_store::ArtifactStore::open(&manifest).unwrap();
+        let files = read_files(
+            &store,
+            "app",
+            "abc",
+            &BTreeSet::from(["main.go".to_string()]),
+        );
+        assert_eq!(files.unwrap(), BTreeMap::new());
     }
 }
