@@ -597,8 +597,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(dir.path().join("main.go"), "package app").unwrap();
         for large in ["a.go", "b.go"] {
-            let file = fs::File::create(dir.path().join(large)).unwrap();
-            file.set_len(11 * 1024 * 1024).unwrap();
+            fs::write(dir.path().join(large), "a".repeat(11 << 20)).unwrap();
         }
         store.put_text("app", "abc", dir.path()).unwrap();
         assert_eq!(draft.text("app", "abc").unwrap(), Some(2));
