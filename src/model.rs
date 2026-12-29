@@ -284,6 +284,10 @@ pub struct SkippedFileRecord {
     pub identifiers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
+    /// For a Go file, what it defines for its package: `New`, `Client`, `Client.Do`. The fields
+    /// of a type are not listed. None if this isn't known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defines: Option<Vec<String>>,
 }
 
 /// `(scheme, manager, package name)`.

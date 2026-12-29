@@ -11,6 +11,8 @@ pub mod checks;
 pub mod draft;
 pub mod engine;
 pub mod facts;
+mod go_signature;
+mod go_use;
 pub mod ingestion;
 pub mod load;
 pub mod mcp;

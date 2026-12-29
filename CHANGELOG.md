@@ -6,13 +6,21 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 ## [Unreleased]
 
 - Added `linchpin breaks`, also as an MCP tool. Edit a Go library, run it in that folder, and it lists the loaded repositories that stop compiling because of your edit, with the file and line. You don't need to commit first. Projects that already had trouble with the loaded version are listed apart. The MCP tool needs `--workspace-root`.
+- `breaks` and `diff` now read how each Go project calls a function whose signature changed. A call with too few or too many arguments is a certain break, and a new optional argument no longer warns about projects that only call the function. This needs the text that `load` keeps.
+- `breaks` and `diff` no longer count a new name for a parameter as a change.
+- `breaks` and `diff` now say for certain that a removed or renamed Go field or method breaks the projects that use it. Before, that was always "may break". It stays "may break" if an included type could still supply the name.
+- `breaks` and `diff` no longer warn about projects that use a renamed Go type without writing its name, as in `log.New().Info()`. If only the name of the type changed, those projects still compile.
+- Fixed a missed warning in `breaks` and `diff`. If a Go struct includes another type with a tag after it, such as `Base` with `yaml:",inline"`, a change to the included type wasn't passed on.
 - Fixed `load` for programs that carry files made by a build, such as the pages of a web app. Without those files Go refuses the package that embeds them and everything that uses it, so the main program was missing from the map. In Alertmanager 22 files were affected. Go now gets empty files in their place. Your copy of the repository isn't changed.
 - Code whose tests don't compile no longer counts as partly read. Only the test files do. This is common in older releases, whose tests may not compile with a newer Go, and while you change a library and haven't updated its tests yet.
+- `diff` and `breaks` no longer count it as a change when a Go library writes `any` where it had `interface{}`. They are the same type.
+- `breaks` lists a project under `already_breaks` only if it certainly doesn't compile with the loaded version. If that isn't certain, the project is now under `may_already_break`.
 - Loading a map is about a fifth faster on a computer with 4 cores, because source files are read at the same time.
 - Fixed `diff` for a library that brings along a newer version of another one. In a Go build, a project that moves to the new version gets both, but `diff` compared only the library you named. It could say "no break found" for a project that stops compiling because of the other library. It now compares both and lists the other one under `also_moves`. If the other one isn't loaded at the right commit, the project is `not_checked`.
 - `diff` can now check projects that use a type like `prometheus.CounterOpts`, which takes its fields from another type (`type CounterOpts Opts`). It used to answer `not_checked` for each of them.
 - `refs` and `diff` now say what they checked, under `checked`: how many repositories, how many files their maps leave out, and whether any of those files may use the name. Before, a complete answer gave no sign that such files had been searched too.
 - `diff` says more often that a project breaks for certain. A file that the library's map leaves out used to cast doubt on every removed name it mentioned, such as `New`. For Go, only a file in the folder of the name's own package counts now.
+- `diff` and `breaks` no longer doubt that a Go name is gone because a file outside the library's map, such as one for Windows, uses it. Only a file that may define it counts. This changes the database format, so move your database away and load your repositories again.
 
 ## [0.7.0] - 2026-12-28
 

@@ -61,6 +61,11 @@ fn parse(lang: Lang, source: &str) -> Option<tree_sitter::Tree> {
     parser.parse(source, None)
 }
 
+/// The syntax tree of a Go file. None if it has errors.
+pub(crate) fn go_tree(source: &str) -> Option<tree_sitter::Tree> {
+    parse(Lang::Go, source).filter(|tree| !tree.root_node().has_error())
+}
+
 fn text_of<'a>(node: Node<'_>, src: &'a str) -> &'a str {
     node.utf8_text(src.as_bytes()).unwrap_or("")
 }
@@ -845,6 +850,44 @@ fn walk_go_skipped(
     }
 }
 
+/// What a Go file defines for its package. A method comes after its type, as in `Client.Do`.
+fn go_definitions(root: Node<'_>, src: &str) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    let mut open: Vec<Node<'_>> = vec![root];
+    while let Some(node) = open.pop() {
+        match node.kind() {
+            "source_file" | "type_declaration" | "var_declaration" | "var_spec_list"
+            | "const_declaration" => {
+                open.extend(node.named_children(&mut node.walk()));
+            }
+            "method_declaration" => {
+                let name = node.child_by_field_name("name");
+                let receiver = node.child_by_field_name("receiver");
+                let ty = receiver.and_then(|n| first_of_kind(n, "type_identifier"));
+                if let (Some(ty), Some(name)) = (ty, name) {
+                    found.insert(format!("{}.{}", text_of(ty, src), text_of(name, src)));
+                }
+            }
+            "function_declaration" | "type_spec" | "type_alias" | "var_spec" | "const_spec" => {
+                let mut cursor = node.walk();
+                let names = node.children_by_field_name("name", &mut cursor);
+                let names = names.filter(|n| n.kind() != ",");
+                found.extend(names.map(|n| text_of(n, src).to_string()));
+            }
+            _ => {}
+        }
+    }
+    found.into_iter().collect()
+}
+
+fn first_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    if node.kind() == kind {
+        return Some(node);
+    }
+    let children: Vec<Node<'t>> = node.children(&mut node.walk()).collect();
+    children.into_iter().find_map(|n| first_of_kind(n, kind))
+}
+
 fn walk_ts_skipped(
     node: Node<'_>,
     src: &str,
@@ -956,6 +999,7 @@ pub fn summarize_skipped_file(rel_path: &str, source: &str) -> crate::model::Ski
     let mut imports = BTreeSet::new();
     let mut idents = BTreeSet::new();
     let mut flags = BTreeSet::new();
+    let mut defines = None;
 
     if let Some(l) = lang {
         if let Some(tree) = parse(l, source) {
@@ -965,14 +1009,17 @@ pub fn summarize_skipped_file(rel_path: &str, source: &str) -> crate::model::Ski
                 collect_ascii_words(source, &mut idents);
             }
             match l {
-                Lang::Go => walk_go_skipped(
-                    root,
-                    source,
-                    &mut pkg_name,
-                    &mut imports,
-                    &mut idents,
-                    &mut flags,
-                ),
+                Lang::Go => {
+                    walk_go_skipped(
+                        root,
+                        source,
+                        &mut pkg_name,
+                        &mut imports,
+                        &mut idents,
+                        &mut flags,
+                    );
+                    defines = (!root.has_error()).then(|| go_definitions(root, source));
+                }
                 Lang::Ts | Lang::Tsx => {
                     walk_ts_skipped(root, source, &mut imports, &mut idents, &mut flags);
                 }
@@ -1001,6 +1048,7 @@ pub fn summarize_skipped_file(rel_path: &str, source: &str) -> crate::model::Ski
         imports: imports.into_iter().collect(),
         identifiers: idents.into_iter().collect(),
         flags: flags.into_iter().collect(),
+        defines,
     }
 }
 
@@ -1420,4 +1468,56 @@ pub fn changed_lines(base_text: Option<&str>, target_text: &str) -> BTreeSet<usi
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_skipped_go_file_lists_what_it_defines() {
+        let code = r#"package log
+
+import "os"
+
+var A, B = os.Args, New()
+
+var (
+	C int
+)
+
+const (
+	D = 1
+	E
+)
+
+type (
+	File struct{ Name string }
+	Copy = File
+)
+
+func (f *File) Close() { var inner int; _ = inner }
+
+func (List[T]) Len() int { return 0 }
+
+func Open[T any](t T) {}
+"#;
+        let defines = |path: &str, code: &str| summarize_skipped_file(path, code).defines;
+        let names = [
+            "A",
+            "B",
+            "C",
+            "Copy",
+            "D",
+            "E",
+            "File",
+            "File.Close",
+            "List.Len",
+            "Open",
+        ];
+        assert_eq!(defines("a.go", code).unwrap(), names);
+        assert_eq!(defines("a.go", "package log\n"), Some(Vec::new()));
+        assert_eq!(defines("a.go", "package log\nfunc (\n"), None);
+        assert_eq!(defines("a.ts", "export const a = 1;"), None);
+    }
 }

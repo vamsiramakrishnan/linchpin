@@ -101,6 +101,15 @@ impl Store for Overlaid<'_> {
     fn find_indexed_targets_for_commit(&self, repo: &str, commit: &str) -> Result<Vec<Value>> {
         self.store.find_indexed_targets_for_commit(repo, commit)
     }
+    fn text(&self, repo: &str, commit: &str) -> Result<Option<u32>> {
+        self.store.text(repo, commit)
+    }
+    fn text_candidates(&self, repo: &str, commit: &str, slots: &[usize]) -> Result<Vec<String>> {
+        self.store.text_candidates(repo, commit, slots)
+    }
+    fn text_piece(&self, sha256: &str) -> Result<Vec<u8>> {
+        self.store.text_piece(sha256)
+    }
     fn extra_gaps(&self) -> Vec<Gap> {
         self.store.extra_gaps()
     }
@@ -366,12 +375,13 @@ struct Answer {
 /// Repositories that the summary names in each list.
 const NAMED: usize = 5;
 
-const LISTS: [&str; 5] = [
+const LISTS: [&str; 6] = [
     "breaks",
     "may_break",
     "not_checked",
     "no_break_found",
     "already_breaks",
+    "may_already_break",
 ];
 
 /// What an answer says about one name.
@@ -410,7 +420,8 @@ impl Answer {
                 "breaks" | "may_break" if certain(&new) => "breaks",
                 "breaks" | "may_break" if !new.is_empty() => "may_break",
                 "breaks" | "may_break" if after.is_unsure(entry) || old.is_empty() => "not_checked",
-                "breaks" | "may_break" => "already_breaks",
+                "breaks" | "may_break" if certain(&old) => "already_breaks",
+                "breaks" | "may_break" => "may_already_break",
                 "no_break_found" => "no_break_found",
                 _ => "not_checked",
             };
@@ -455,7 +466,11 @@ impl Answer {
         parts.extend(say("not_checked", "Could not be checked"));
         parts.extend(say(
             "already_breaks",
-            "Uses something that the loaded version no longer has or has changed, whatever you do",
+            "Doesn't compile with the loaded version either",
+        ));
+        parts.extend(say(
+            "may_already_break",
+            "Uses something that the loaded version has changed, and nothing of your change",
         ));
         parts.join(" ")
     }

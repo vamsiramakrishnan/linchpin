@@ -496,7 +496,7 @@ fn layout_matches_the_documented_offsets() {
         .unwrap();
     let b = &e.bytes;
     assert_eq!(&b[..8], b"LPFACT\x00\x01");
-    assert_eq!(b[8..12], [1, 0, 0, 0], "format version 1, no flags");
+    assert_eq!(b[8..12], [2, 0, 0, 0], "format version 2, no flags");
     assert_eq!(b[12..16], [2, 0, 0, 0], "UTF-16 positions");
     assert_eq!(b[16..20], [7, 0, 0, 0], "seven sections");
     assert!(b[20..64].iter().all(|x| *x == 0));
