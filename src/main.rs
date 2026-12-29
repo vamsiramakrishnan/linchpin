@@ -8,6 +8,7 @@ use linchpin::activity::{run_activity, ActivityRequest, GitHub};
 use linchpin::api::{create_router, AppState};
 use linchpin::auth::{AuthorizedScope, GrantPolicy, MetricsRegistry, WeightedFairQueue};
 use linchpin::checks::{load_plan, read_results, run_selected};
+use linchpin::draft::{breaks, BreaksOptions};
 use linchpin::engine::{diff, open_store, open_store_readonly, query, scoped_view, QueryRequest};
 use linchpin::ingestion::ingest;
 use linchpin::load::{load, LoadOptions};
@@ -38,6 +39,15 @@ Examples:
 
 Private repositories work if `git clone` and `go build` work for you. Run it again to pick up
 new commits. It loads committed code only, and only Go so far.";
+
+const BREAKS_HELP: &str = "\
+Example:
+  cd pricing             # edit some code, no need to commit it
+  linchpin breaks        # which of the repositories in `main` stop compiling?
+
+Load the repositories first with `linchpin load`. Go code only so far. It compares names and
+signatures and runs no compiler, so `may_break` needs a look. Your folder and the database stay
+as they are.";
 
 #[derive(Parser)]
 #[command(
@@ -187,6 +197,31 @@ enum Commands {
         /// Where scip-go is, if it isn't in the usual places
         #[arg(long)]
         scip_go: Option<PathBuf>,
+    },
+    /// See which other repositories stop compiling because of a change you haven't merged yet
+    #[command(after_help = BREAKS_HELP)]
+    Breaks {
+        /// A folder of the repository, with the change in it
+        #[arg(default_value = ".")]
+        folder: PathBuf,
+        /// The name the other repositories were loaded under
+        #[arg(long, default_value = "main")]
+        view: String,
+        /// Which loaded repository this is, if its go.mod doesn't settle it
+        #[arg(long)]
+        repo: Option<String>,
+        /// How many names to list at most
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
+        /// Seconds before making the map is given up
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Where scip-go is, if it isn't in the usual places
+        #[arg(long)]
+        scip_go: Option<PathBuf>,
+        /// Exit with 3 if something couldn't be checked
+        #[arg(long)]
+        require_complete: bool,
     },
     /// Show an immutable view manifest (or resolve a view pointer)
     View { name: String },
@@ -350,7 +385,7 @@ enum Commands {
         #[arg(long, default_value_t = 8765)]
         port: u16,
     },
-    /// Start the persistent warm stdio MCP server (10 read-only tools)
+    /// Start the persistent warm stdio MCP server (11 read-only tools)
     Mcp {
         #[arg(long)]
         workspace_root: Option<PathBuf>,
@@ -611,6 +646,26 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
                 scip_go,
             };
             load(open_store()?.as_ref(), &options)?
+        }
+        Commands::Breaks {
+            folder,
+            view,
+            repo,
+            limit,
+            timeout,
+            scip_go,
+            require_complete,
+        } => {
+            strict = require_complete;
+            let options = BreaksOptions {
+                view,
+                folder,
+                repo,
+                limit,
+                timeout_secs: timeout,
+                scip_go,
+            };
+            breaks(open_store_readonly()?.as_ref(), &options, scope)?
         }
         Commands::View { name } => scoped_view(open_store()?.as_ref(), &name, scope)?,
         Commands::Pointer { action } => {
@@ -904,6 +959,7 @@ async fn run_command(cmd: Commands) -> Result<(Value, u8)> {
         | Commands::Diff { .. }
         | Commands::Ingest { .. }
         | Commands::Load { .. }
+        | Commands::Breaks { .. }
         | Commands::View { .. }
         | Commands::Pointer { .. } => run_query_cmd(cmd, &scope).await?,
         Commands::Capsule { .. }

@@ -914,9 +914,31 @@ pub(crate) struct Assessment {
     commit: Value,
     checked: Checked,
     lists: BTreeMap<&'static str, Vec<Value>>,
+    /// Repositories and targets where something could not be compared.
+    unsure: BTreeSet<(String, String)>,
+}
+
+/// The repository and target that an entry of an assessment is about.
+pub(crate) fn project(entry: &Value) -> (String, String) {
+    let text = |key: &str| entry[key].as_str().unwrap_or("").to_string();
+    (text("repo"), text("target"))
 }
 
 impl Assessment {
+    /// Every project, with the list it is in.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&'static str, &Value)> {
+        let lists = self.lists.iter();
+        lists.flat_map(|(list, rows)| rows.iter().map(|row| (*list, row)))
+    }
+
+    pub(crate) fn is_unsure(&self, entry: &Value) -> bool {
+        self.unsure.contains(&project(entry))
+    }
+
+    pub(crate) fn checked(&self) -> Value {
+        self.checked.to_json()
+    }
+
     /// Keep the walk for immediate dependencies. For verified upgrades, a
     /// build warning requires evidence at the consumer's own pin. A project
     /// can have several targets, so a compatible one cannot clear another.
@@ -972,6 +994,7 @@ pub(crate) fn assess(w: &mut Investigation<'_>, repo: &str) -> Result<Assessment
         commit: library.first().map_or(Value::Null, |r| r["commit"].clone()),
         checked: Checked::default(),
         lists: BTreeMap::new(),
+        unsure: BTreeSet::new(),
     };
     if library.is_empty() {
         let detail = "repository missing from view";
@@ -1032,6 +1055,21 @@ pub(crate) fn assess(w: &mut Investigation<'_>, repo: &str) -> Result<Assessment
         }
     }
     Ok(found)
+}
+
+/// The names of `repo` that two views define in different ways, as join keys.
+pub(crate) fn changed_names<'a>(
+    before: &Investigation<'a>,
+    after: &Investigation<'a>,
+    repo: &str,
+) -> Result<BTreeSet<String>> {
+    let repo = repo_id(repo)?;
+    let rows = |w: &Investigation<'_>| w.repos.get(&repo).cloned().unwrap_or_default();
+    let new = Version::load(after, &rows(after))?;
+    let whole = new.complete && !new.defined.is_empty();
+    let changes = Comparison::new(Version::load(before, &rows(before))?, &new, whole)?;
+    let names = changes.changed.into_keys();
+    Ok(names.chain(changes.grown.into_keys()).collect())
 }
 
 /// Work that is the same for every project.
@@ -1255,6 +1293,9 @@ fn check_row<'a>(
                 if !also.is_empty() {
                     entry["also_moves"] = json!(also);
                 }
+                if !finding.gaps.is_empty() || finding.truncated {
+                    found.unsure.insert(self::project(row));
+                }
                 let complete =
                     EpistemicCoverage::from_state(finding.gaps.is_empty(), finding.truncated);
                 w.gaps.extend(finding.gaps);
@@ -1292,6 +1333,7 @@ mod tests {
         let assessment = Assessment {
             checked: Checked::default(),
             commit: json!("head"),
+            unsure: BTreeSet::new(),
             lists: BTreeMap::from([
                 (
                     "no_break_found",

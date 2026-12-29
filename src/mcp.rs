@@ -1,8 +1,9 @@
 //! Persistent warm stdio JSON-RPC 2.0 MCP server (`linchpin mcp`).
-//! Opens the read-only store once at startup and exposes strictly 10 read-only tools.
+//! Opens the read-only store once at startup and exposes strictly 11 read-only tools.
 
 use crate::activity::{run_activity, ActivityRequest, GitHub};
 use crate::auth::AuthorizedScope;
+use crate::draft::{breaks, BreaksOptions};
 use crate::engine::{diff, query, scoped_view, QueryRequest};
 use crate::model::{ConfinedDir, LinchpinError, Operation, Result};
 use crate::primitives::{
@@ -14,14 +15,19 @@ use schemars::{schema_for, JsonSchema};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_MCP_LINE: usize = 2 * 1024 * 1024;
+/// Seconds before making a map of edited code is given up.
+const BREAKS_TIMEOUT: u64 = 600;
 fn def_n<const N: usize>() -> usize {
     N
 }
 fn default_true() -> bool {
     true
+}
+fn default_view() -> String {
+    "main".to_string()
 }
 fn default_intent() -> String {
     "change_signature".to_string()
@@ -67,6 +73,21 @@ struct DiffArgs {
     #[schemars(range(min = 1, max = 32))]
     depth: usize,
     #[serde(default = "def_n::<500>")]
+    #[schemars(range(min = 1, max = 5000))]
+    limit: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct BreaksArgs {
+    /// The folder with the edited code. Leave it out for the folder that this server was given.
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default = "default_view")]
+    view: String,
+    /// Which loaded repository the folder is. Only needed if its go.mod doesn't settle it.
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default = "def_n::<200>")]
     #[schemars(range(min = 1, max = 5000))]
     limit: usize,
 }
@@ -182,10 +203,12 @@ fn read_annotations(reaches_out: bool) -> Value {
 }
 
 fn tool_def<T: JsonSchema>(name: &str, description: &str) -> Value {
+    // `activity` asks GitHub. For `breaks`, Go may download a module that it doesn't have.
+    let reaches_out = matches!(name, "activity" | "breaks");
     json!({
         "name": name,
         "description": description,
-        "annotations": read_annotations(name == "activity"),
+        "annotations": read_annotations(reaches_out),
         "inputSchema": serde_json::to_value(schema_for!(T)).unwrap_or_else(|_| json!({"type": "object"})),
     })
 }
@@ -203,6 +226,10 @@ pub fn tool_definitions() -> Value {
         tool_def::<DiffArgs>(
             "diff",
             "See what a change to a repository affects. `compatibility` lists the projects that stop compiling when they move to the version in the head view, and `checked` says what that rests on. To check one version, give the same view twice.",
+        ),
+        tool_def::<BreaksArgs>(
+            "breaks",
+            "Check code you have just edited, committed or not: which other repositories stop compiling because of it, and where. Use it after changing or removing anything exported from a Go library. Takes a few seconds, or longer for a large repository.",
         ),
         tool_def::<SearchArgs>(
             "search",
@@ -238,6 +265,26 @@ pub fn tool_definitions() -> Value {
 fn parse_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T> {
     serde_json::from_value(args.clone())
         .map_err(|e| LinchpinError::Usage(format!("invalid tool arguments: {e}")))
+}
+
+/// The folder that the caller named, or the one this server was given. Never one outside it.
+fn folder_in(root: &Path, named: Option<&str>) -> Result<PathBuf> {
+    let root = ConfinedDir::open(root)?;
+    let Some(named) = named else {
+        return Ok(root.root().to_path_buf());
+    };
+    if !Path::new(named).is_absolute() {
+        return root.resolve_path(named);
+    }
+    let folder = Path::new(named)
+        .canonicalize()
+        .map_err(|e| LinchpinError::Usage(format!("invalid workspace_root: {e}")))?;
+    if !folder.starts_with(root.root()) {
+        return Err(LinchpinError::Forbidden(
+            "workspace_root escapes server-configured root".to_string(),
+        ));
+    }
+    Ok(folder)
 }
 
 async fn dispatch_tool(
@@ -343,6 +390,25 @@ async fn dispatch_tool(
                 scope,
             )
         }
+        "breaks" => {
+            let Some(root) = allowed_workspace_root else {
+                return Err(LinchpinError::Forbidden(
+                    "breaks needs to know which folder it may read. Start the server with \
+                     --workspace-root or LINCHPIN_WORKSPACE_ROOT"
+                        .to_string(),
+                ));
+            };
+            let a: BreaksArgs = parse_args(args)?;
+            let options = BreaksOptions {
+                view: a.view,
+                folder: folder_in(root, a.folder.as_deref())?,
+                repo: a.repo,
+                limit: a.limit,
+                timeout_secs: BREAKS_TIMEOUT,
+                scip_go: None,
+            };
+            breaks(store, &options, scope)
+        }
         "linchpin_overlay" => {
             let Some(root) = allowed_workspace_root else {
                 return Err(LinchpinError::Forbidden(
@@ -350,26 +416,7 @@ async fn dispatch_tool(
                 ));
             };
             let a: OverlayArgs = parse_args(args)?;
-            let root_dir = ConfinedDir::open(root)?;
-            let ws_path = match a.workspace_root.as_deref() {
-                Some(caller_ws) => {
-                    let p = Path::new(caller_ws);
-                    if p.is_absolute() {
-                        let c = p.canonicalize().map_err(|e| {
-                            LinchpinError::Usage(format!("invalid workspace_root: {e}"))
-                        })?;
-                        if !c.starts_with(root_dir.root()) {
-                            return Err(LinchpinError::Forbidden(
-                                "workspace_root escapes server-configured root".to_string(),
-                            ));
-                        }
-                        c
-                    } else {
-                        root_dir.resolve_path(caller_ws)?
-                    }
-                }
-                None => root_dir.root().to_path_buf(),
-            };
+            let ws_path = folder_in(root, a.workspace_root.as_deref())?;
             overlay(
                 store,
                 &OverlayOptions {

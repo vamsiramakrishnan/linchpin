@@ -661,9 +661,9 @@ fn verdict_envelope_rejects_extra_injected_field() {
 fn mcp_tool_definitions_match_readonly_object_schema_contract() {
     let tools = tool_definitions();
     let arr = tools.as_array().unwrap();
-    assert_eq!(arr.len(), 10);
+    assert_eq!(arr.len(), 11);
     for t in arr {
-        let reaches_out = t["name"] == "activity";
+        let reaches_out = t["name"] == "activity" || t["name"] == "breaks";
         assert_eq!(t["annotations"]["openWorldHint"], reaches_out);
         assert_eq!(t["annotations"]["readOnlyHint"], true);
         assert_eq!(t["annotations"]["destructiveHint"], false);

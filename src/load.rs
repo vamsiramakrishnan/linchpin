@@ -89,13 +89,13 @@ fn usage(why: impl Into<String>) -> LinchpinError {
 
 /// A repository as the user named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Source {
+pub(crate) struct Source {
     /// The name that answers show.
-    name: String,
-    repo: RepoName,
-    url: String,
+    pub(crate) name: String,
+    pub(crate) repo: RepoName,
+    pub(crate) url: String,
     /// A branch, tag or commit. Without one, the repository's default branch.
-    reference: Option<String>,
+    pub(crate) reference: Option<String>,
 }
 
 impl Source {
@@ -189,23 +189,23 @@ fn address(place: &str) -> Result<(RepoName, String)> {
 
 /// One Go module at one commit of a repository.
 #[derive(Debug, Clone)]
-struct Module {
+pub(crate) struct Module {
     /// The folder in the repository. Empty at the top.
-    folder: String,
+    pub(crate) folder: String,
     /// The name in its `go.mod`.
-    path: String,
+    pub(crate) path: String,
     /// The map, relative to the work folder, or why there is none.
-    map: std::result::Result<Map, String>,
+    pub(crate) map: std::result::Result<Map, String>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct Map {
+pub(crate) struct Map {
     /// The file, relative to the work folder.
-    file: String,
+    pub(crate) file: String,
     /// Files that the map covers only in part, from the top of the repository.
     partial_files: Vec<String>,
     /// The first reason for that.
-    problem: Option<String>,
+    pub(crate) problem: Option<String>,
 }
 
 impl Module {
@@ -219,14 +219,14 @@ impl Module {
 
 /// One commit of a repository, checked out and mapped.
 #[derive(Debug, Clone)]
-struct Snapshot {
-    source: usize,
-    commit: String,
-    modules: Vec<Module>,
+pub(crate) struct Snapshot {
+    pub(crate) source: usize,
+    pub(crate) commit: String,
+    pub(crate) modules: Vec<Module>,
 }
 
 /// Runs the tools, all inside the work folder.
-struct Workshop<'a> {
+pub(crate) struct Workshop<'a> {
     opts: &'a LoadOptions,
     work: PathBuf,
     scip_go: String,
@@ -234,7 +234,22 @@ struct Workshop<'a> {
     tools: String,
 }
 
-impl Workshop<'_> {
+impl<'a> Workshop<'a> {
+    /// A work folder with everything the tools need to start.
+    pub(crate) fn open(opts: &'a LoadOptions, work: PathBuf) -> Result<Self> {
+        for folder in ["git", "src", "maps"] {
+            fs::create_dir_all(work.join(folder))?;
+        }
+        let mut shop = Self {
+            opts,
+            work,
+            scip_go: "scip-go".to_string(),
+            tools: String::new(),
+        };
+        shop.find_tools()?;
+        Ok(shop)
+    }
+
     fn find_tools(&mut self) -> Result<()> {
         let missing = |tool: &str, why: String| {
             usage(format!(
@@ -272,7 +287,7 @@ impl Workshop<'_> {
     }
 
     /// Run a program. An error holds the end of what it printed, without anything secret.
-    fn run(
+    pub(crate) fn run(
         &self,
         argv: &[&str],
         cwd: Option<&Path>,
@@ -299,7 +314,7 @@ impl Workshop<'_> {
     }
 
     /// Where the files of one commit are.
-    fn source_dir(&self, source: &Source, commit: &str) -> PathBuf {
+    pub(crate) fn source_dir(&self, source: &Source, commit: &str) -> PathBuf {
         self.work.join("src").join(source.id()).join(commit)
     }
 
@@ -409,7 +424,7 @@ impl Workshop<'_> {
     }
 
     /// Check out one commit and map its Go modules, or only those that `wanted` accepts.
-    fn snapshot(
+    pub(crate) fn snapshot(
         &self,
         index: usize,
         source: &Source,
@@ -687,7 +702,12 @@ fn providers(snapshots: &[Snapshot]) -> BTreeMap<String, Option<(usize, Module)>
     found
 }
 
-fn row(work: &Path, source: &Source, snapshot: &Snapshot, module: &Module) -> Result<Value> {
+pub(crate) fn row(
+    work: &Path,
+    source: &Source,
+    snapshot: &Snapshot,
+    module: &Module,
+) -> Result<Value> {
     let mut row = json!({
         "host": source.repo.host(),
         "repo": source.repo.path(),
@@ -1055,20 +1075,12 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
             opts.name
         )));
     }
-    for folder in ["git", "src", "maps"] {
-        fs::create_dir_all(opts.work_dir.join(folder))?;
-    }
+    fs::create_dir_all(&opts.work_dir)?;
     let work = opts.work_dir.canonicalize()?;
     let lock = fs::File::create(work.join("lock"))?;
     lock.try_lock()
         .map_err(|_| usage("another `linchpin load` is using this work folder"))?;
-    let mut shop = Workshop {
-        opts,
-        work,
-        scip_go: "scip-go".to_string(),
-        tools: String::new(),
-    };
-    shop.find_tools()?;
+    let shop = Workshop::open(opts, work)?;
 
     let commits = fetch_all(&shop, &sources)?;
     let mut snapshots = map_all(&shop, &sources, commits)?;
