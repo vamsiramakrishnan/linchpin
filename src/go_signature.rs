@@ -27,11 +27,11 @@ pub(crate) fn body(signature: &str) -> Option<Body<'_>> {
         // The text after a type, in quotes, is only read while the program runs.
         let member = rest[..end].split(['"', '`']).next().unwrap_or("").trim();
         body.add(member)?;
-        let last = rest[end..].starts_with('}');
-        rest = &rest[end + 1..];
-        if last {
-            return rest.trim().is_empty().then_some(body);
+        let after = &rest[end..];
+        if let Some(after) = after.strip_prefix('}') {
+            return after.trim().is_empty().then_some(body);
         }
+        rest = after.strip_prefix([';', '\n'])?;
     }
 }
 
@@ -193,12 +193,12 @@ impl<'a> Function<'a> {
 /// same list without names.
 fn types(list: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
-    let mut rest = list;
-    while !rest.trim().is_empty() {
-        let end = outside(rest, |c| c == ',');
-        let end = end.unwrap_or(rest.len());
-        parts.push(rest[..end].trim());
-        rest = rest.get(end + 1..).unwrap_or("");
+    let mut rest = Some(list.trim()).filter(|list| !list.is_empty());
+    while let Some(list) = rest {
+        let end = outside(list, |c| c == ',').unwrap_or(list.len());
+        let (part, after) = list.split_at(end);
+        parts.push(part.trim());
+        rest = after.strip_prefix(',');
     }
     // Either all have a name, or none.
     fn named(part: &str) -> Option<&str> {
