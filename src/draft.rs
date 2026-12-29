@@ -339,20 +339,20 @@ fn lay_over<'a>(
     })
 }
 
-/// A project without a pin uses the loaded version. Say so, or it would look as if it had moved
-/// to the draft already.
+/// A project that follows a branch uses the loaded version. Pin it to that, or it would look as if
+/// it had moved to the draft already.
 fn pin_to_loaded(view: &mut Value, repo: &str, commit: &Value, before: &Assessment) {
-    let unpinned: BTreeSet<(String, String)> = before
+    let following: BTreeSet<(String, String)> = before
         .entries()
         .filter(|(list, _)| *list == "immediate")
         .map(|(_, entry)| project(entry))
         .collect();
     for row in view["targets"].as_array_mut().into_iter().flatten() {
-        if row["repo"] != repo && !is_evidence_row(row) && unpinned.contains(&project(row)) {
-            if !row["pins"].is_object() {
-                row["pins"] = json!({});
-            }
-            row["pins"][repo] = commit.clone();
+        if is_evidence_row(row) || !following.contains(&project(row)) {
+            continue;
+        }
+        if let Some(pins) = row["pins"].as_object_mut() {
+            pins.insert(repo.to_string(), commit.clone());
         }
     }
 }
@@ -548,6 +548,7 @@ pub fn breaks(store: &dyn Store, opts: &BreaksOptions, scope: &AuthorizedScope) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifact_store::ArtifactStore;
     use crate::store::SQLiteStore;
 
     #[test]
@@ -582,6 +583,30 @@ mod tests {
         expected.sort();
         let all = [&batches[..], &["ours".to_string()]].concat();
         assert_eq!(draft.candidates(&all, &quote, true).unwrap(), expected);
+
+        // Warnings of the store count for the draft too.
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |file: &str, text: Value| {
+            fs::write(dir.path().join(file), text.to_string()).unwrap();
+        };
+        let vague = json!({"name": "bad", "version": "^1.0.0"});
+        write(
+            "npm.json",
+            json!({"name": "app", "version": "1.0.0", "dependencies": {"bad": vague}}),
+        );
+        write(
+            "gaps.json",
+            json!({"view": "gaps", "targets": [], "supply": {"npm": "npm.json"}}),
+        );
+        let warns = ArtifactStore::open(&dir.path().join("gaps.json")).unwrap();
+        let batch = warns.view("gaps").unwrap()["targets"][0]["batch"].clone();
+        warns.facts(batch.as_str().unwrap()).unwrap();
+        let over = Overlaid {
+            store: &warns,
+            view: json!({}),
+            facts: BTreeMap::new(),
+        };
+        assert_eq!(over.extra_gaps().len(), 1);
 
         assert!(draft.publish("new", &demo, &BTreeMap::new()).is_err());
         assert!(draft.set_pointer("main", "demo", None).is_err());

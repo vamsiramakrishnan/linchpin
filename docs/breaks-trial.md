@@ -35,4 +35,4 @@ Five runs on a computer with 4 cores, each with a different edit, after one run 
 | `prometheus/common` | 79 | 1.6 s | 1.5 to 1.6 s | 3.4 s |
 | `prometheus/prometheus` | 790 | 29.9 s | 29.7 to 30.3 s | 46.9 s |
 
-Most of the time goes to Go, which compiles the edited code again. For Prometheus, about 10 seconds are Linchpin's own work on the new map.
+Most of the time goes to Go, which compiles the edited code again. For Prometheus, about 10 seconds are Linchpin's own work on the new map. If Go has never built the code on this computer, the first run also builds everything it uses: that took 4 minutes for Prometheus.
