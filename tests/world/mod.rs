@@ -104,13 +104,31 @@ pub const GO: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 case "$1" in
   version) echo "go version stand-in" ;;
-  env) echo "$here/gopath" ;;
+  env)
+    case "$2" in
+      GOFLAGS) echo "$GOFLAGS" ;;
+      *) echo "$here/gopath" ;;
+    esac ;;
   list)
     echo "$PWD GOWORK=$GOWORK" >> "$here/log"
     module=$(sed -n 's/^module //p' go.mod | tr / _)
     if [ -f "$here/problem_$module" ]; then
       printf 'problem\t%s\t"%s"\n' "$PWD" "$(cat "$here/problem_$module")"
-    fi ;;
+    fi
+    case "$GOFLAGS" in
+      *-overlay=*)
+        overlay=${GOFLAGS##*-overlay=}
+        cp "${overlay%\'}" "$here/overlay"
+        echo "$GOFLAGS" > "$here/flags"
+        if [ -f "$here/refuses_overlay" ]; then exit 1; fi ;;
+      *)
+        if [ -f "$here/embeds_$module" ]; then
+          printf 'problem\t%s\t"no matching files found"\n' "$PWD"
+          while read -r pattern; do
+            printf 'embed\t%s\t"%s"\n' "$PWD" "$pattern"
+          done < "$here/embeds_$module"
+        fi ;;
+    esac ;;
 esac
 "#;
 

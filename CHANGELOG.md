@@ -6,6 +6,7 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 ## [Unreleased]
 
 - Added `linchpin breaks`, also as an MCP tool. Edit a Go library, run it in that folder, and it lists the loaded repositories that stop compiling because of your edit, with the file and line. You don't need to commit first. Projects that already had trouble with the loaded version are listed apart. The MCP tool needs `--workspace-root`.
+- Fixed `load` for programs that carry files made by a build, such as the pages of a web app. Without those files Go refuses the package that embeds them and everything that uses it, so the main program was missing from the map. In Alertmanager 22 files were affected. Go now gets empty files in their place. Your copy of the repository isn't changed.
 - Loading a map is about a fifth faster on a computer with 4 cores, because source files are read at the same time.
 - Fixed `diff` for a library that brings along a newer version of another one. In a Go build, a project that moves to the new version gets both, but `diff` compared only the library you named. It could say "no break found" for a project that stops compiling because of the other library. It now compares both and lists the other one under `also_moves`. If the other one isn't loaded at the right commit, the project is `not_checked`.
 - `diff` can now check projects that use a type like `prometheus.CounterOpts`, which takes its fields from another type (`type CounterOpts Opts`). It used to answer `not_checked` for each of them.
