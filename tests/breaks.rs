@@ -1264,3 +1264,155 @@ fn partial_maps_cannot_clear_a_consumer_or_prove_a_removal() {
     assert_eq!(repos(&answer, "may_break"), ["demo/app"]);
     assert!(repos(&answer, "breaks").is_empty());
 }
+
+const DEP_OLD: &str = "4444444444444444444444444444444444444444";
+const DEP_NEW: &str = "5555555555555555555555555555555555555555";
+
+/// A name in another library, which the library uses too.
+fn dep(version: &str, name: &str) -> String {
+    go(version, name).replace("example.org/lib", "example.org/dep")
+}
+
+/// The other library at one commit, in a view of its own.
+fn load_dep(case: &Case, commit: &str, mut code: Code) {
+    let home = "file:demo/dep//main.go";
+    for edge in &mut code.batch.edges {
+        edge.dst = home.into();
+    }
+    for meta in &mut code.batch.symbol_meta {
+        meta.def_file = home.into();
+    }
+    let view = format!("dep-{}", &commit[..4]);
+    let targets = [row("demo/dep", commit, &view, json!({}))];
+    let body = json!({"version": 1, "view": view, "targets": targets});
+    let batches = BTreeMap::from([(view.clone(), code.batch)]);
+    case.store.publish(&view, &body, &batches).unwrap();
+}
+
+/// A project uses `Keep` of the library at v1 and `Gone` of the other library at `now`. The new
+/// version of the library uses `Stay` of the other library at `then`, which has no `Gone`.
+fn dep_case(now: &str, then: &str) -> Case {
+    let lib = |v: &str| Code::default().define(&go(v, "log/Keep()."), FUNC, "func Keep()");
+    let new = lib("v2").uses("demo/lib", &[&dep(then, "api/Stay().")]);
+    let app = Code::default().uses(
+        "demo/app",
+        &[&go("v1", "log/Keep()."), &dep(now, "api/Gone().")],
+    );
+    let pins = json!({"demo/lib": OLD, "demo/dep": DEP_OLD});
+    let mut case = Case::new(lib("v1"), new).pinned("demo/app", app, pins);
+    case.targets[0]["pins"] = json!({"demo/dep": DEP_NEW});
+    case
+}
+
+fn dep_maps(case: &Case, now: &str, then: &str) {
+    let stay = |v: &str| Code::default().define(&dep(v, "api/Stay()."), FUNC, "func Stay()");
+    let old = stay(now).define(&dep(now, "api/Gone()."), FUNC, "func Gone()");
+    load_dep(case, DEP_OLD, old);
+    load_dep(case, DEP_NEW, stay(then));
+}
+
+#[test]
+fn a_project_breaks_on_another_library_that_moves_along() {
+    let case = dep_case("v1.9.0", "v1.10.0");
+    dep_maps(&case, "v1.9.0", "v1.10.0");
+    let answer = case.run();
+    assert_eq!(
+        changes(&answer, "breaks"),
+        [pair("example.org/dep/api.Gone", "removed")]
+    );
+    let moves = json!([{"repo": "demo/dep", "uses_commit": DEP_OLD, "moves_to": DEP_NEW}]);
+    assert_eq!(answer["breaks"][0]["also_moves"], moves);
+    assert_eq!(codes(&answer), Vec::<&str>::new());
+}
+
+#[test]
+fn a_library_never_moves_a_project_back() {
+    for (now, then) in [("v1.10.0", "v1.9.0"), ("v1.10.0", "v1.10.0-rc.1")] {
+        let case = dep_case(now, then);
+        dep_maps(&case, now, then);
+        let answer = case.run();
+        assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
+        assert!(answer["no_break_found"][0].get("also_moves").is_none());
+    }
+}
+
+#[test]
+fn an_unknown_order_counts_as_a_move() {
+    for (now, then) in [("v1.10.0", "abc123"), ("abc123", "v1.9.0"), ("v1", "v2")] {
+        let case = dep_case(now, then);
+        dep_maps(&case, now, then);
+        assert_eq!(repos(&case.run(), "breaks"), ["demo/app"], "{now} {then}");
+    }
+}
+
+#[test]
+fn the_other_library_tells_its_own_version() {
+    // The new version of the library has a pin, but its map shows no use of the other library.
+    for (now, then, list) in [
+        ("v1.9.0", "v1.10.0", "breaks"),
+        ("v1.10.0", "v1.9.0", "no_break_found"),
+    ] {
+        let mut case = dep_case(now, then);
+        let new = Code::default().define(&go("v2", "log/Keep()."), FUNC, "func Keep()");
+        case.batches.insert("new".into(), new.batch);
+        dep_maps(&case, now, then);
+        let answer = case.run();
+        assert_eq!(repos(&answer, list), ["demo/app"], "{answer}");
+    }
+}
+
+#[test]
+fn a_library_that_moves_along_but_is_not_loaded_is_a_gap() {
+    let case = dep_case("v1.9.0", "v1.10.0");
+    let answer = case.run();
+    assert_eq!(repos(&answer, "not_checked"), ["demo/app"], "{answer}");
+    assert_eq!(codes(&answer), ["UNINDEXED"]);
+    assert_eq!(answer["gaps"][0]["target"], "demo/dep");
+
+    // With only the new version loaded, there is nothing to compare it with.
+    let stay = Code::default().define(&dep("v1.10.0", "api/Stay()."), FUNC, "func Stay()");
+    let gone = dep("v1.10.0", "api/Gone().");
+    let case = dep_case("v1.9.0", "v1.10.0");
+    load_dep(&case, DEP_NEW, stay.define(&gone, FUNC, "func Gone()"));
+    let answer = case.run();
+    assert_eq!(repos(&answer, "not_checked"), ["demo/app"], "{answer}");
+}
+
+#[test]
+fn a_library_the_project_does_not_use_does_not_matter() {
+    let mut case = dep_case("v1.9.0", "v1.10.0");
+    dep_maps(&case, "v1.9.0", "v1.10.0");
+    let app = Code::default().uses("demo/app", &[&go("v1", "log/Keep().")]);
+    case.batches.insert("demo/app".into(), app.batch);
+    let answer = case.run();
+    assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
+    assert!(answer["no_break_found"][0].get("also_moves").is_none());
+}
+
+#[test]
+fn a_library_that_moves_along_is_not_shown_to_those_who_may_not_read_it() {
+    let case = dep_case("v1.9.0", "v1.10.0");
+    dep_maps(&case, "v1.9.0", "v1.10.0");
+    case.publish();
+    let allowed = BTreeSet::from(["demo/lib".into(), "demo/app".into()]);
+    let answer = case.ask(100, &AuthorizedScope::from_repos(allowed));
+    assert_eq!(repos(&answer, "not_checked"), ["demo/app"], "{answer}");
+    let shown = answer.to_string();
+    for hidden in ["demo/dep", "example.org/dep", DEP_NEW] {
+        assert!(!shown.contains(hidden), "{hidden}: {answer}");
+    }
+}
+
+#[test]
+fn outside_go_each_package_keeps_its_own_copy() {
+    let ts_dep = |v: &str, name: &str| ts(v, name).replace("@demo/lib", "@demo/dep");
+    let lib = |v: &str| Code::default().define(&ts(v, "keep()."), FUNC, "function keep(): void");
+    let new = lib("2.0.0").uses("demo/lib", &[&ts_dep("2.0.0", "stay().")]);
+    let uses = [ts("1.0.0", "keep()."), ts_dep("1.0.0", "gone().")];
+    let app = Code::default().uses("demo/app", &[&uses[0], &uses[1]]);
+    let pins = json!({"demo/lib": OLD, "demo/dep": DEP_OLD});
+    let mut case = Case::new(lib("1.0.0"), new).pinned("demo/app", app, pins);
+    case.targets[0]["pins"] = json!({"demo/dep": DEP_NEW});
+    let answer = case.run();
+    assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
+}

@@ -12,7 +12,7 @@ use crate::engine::{
 };
 use crate::model::{
     parse_scip_symbol, repo_id, split_file_id, symbol_join_key, symbol_package_key, Edge,
-    EpistemicCoverage, Gap, PackageKey, Result, SkippedFileRecord, SymbolMeta,
+    EpistemicCoverage, Gap, PackageKey, PackageVersionsMap, Result, SkippedFileRecord, SymbolMeta,
 };
 use crate::store::Store;
 use serde_json::{json, Value};
@@ -75,7 +75,16 @@ struct Version<'a> {
     members: BTreeMap<String, BTreeSet<String>>,
     packages: BTreeSet<PackageKey>,
     skipped: Vec<SkippedFileRecord>,
+    modules: Vec<Module>,
     complete: bool,
+}
+
+/// One module of the library, and the commits of other repositories that it uses.
+struct Module {
+    batch: String,
+    /// What it defines, with the versions its names carry.
+    packages: PackageVersionsMap,
+    pins: Value,
 }
 
 fn row_complete(row: &Value) -> bool {
@@ -88,10 +97,16 @@ impl<'a> Version<'a> {
     fn load(w: &Investigation<'a>, rows: &[Value]) -> Result<Self> {
         let mut batches = Vec::new();
         let mut files = Vec::new();
+        let mut modules = Vec::new();
         for row in rows {
             let indexed = row["status"].as_str() == Some("indexed");
             if let Some(id) = row["batch"].as_str().filter(|_| indexed) {
                 batches.push(id.to_string());
+                modules.push(Module {
+                    batch: id.to_string(),
+                    packages: PackageVersionsMap::new(),
+                    pins: row["pins"].clone(),
+                });
                 files.extend(row["files"].as_object().into_iter().flatten().map(|f| f.0));
             }
         }
@@ -105,16 +120,23 @@ impl<'a> Version<'a> {
             members: BTreeMap::new(),
             packages: BTreeSet::new(),
             skipped: Vec::new(),
+            modules,
             complete: rows.iter().all(row_complete),
             batches,
         };
-        for id in &version.batches {
+        for (id, module) in version.batches.iter().zip(&mut version.modules) {
             let facts = w.store.facts(id)?;
             for edge in facts.lookup(&files, true, Some(&["defined_in"]))? {
                 if !edge_allowed(&edge, &w.scope, &w.denied_nodes) {
                     continue;
                 }
-                version.packages.extend(symbol_package_key(&edge.src));
+                if let Some(package) = symbol_package_key(&edge.src) {
+                    let versions = module.packages.entry(package).or_default();
+                    let version = parse_scip_symbol(&edge.src).map_or("", |s| s.version);
+                    if !versions.contains(version) {
+                        versions.insert(version.to_string());
+                    }
+                }
                 let at = (edge.dst.clone(), line_of(&edge));
                 let key = symbol_join_key(&edge.src);
                 version.defined.entry(key).or_default().push(at);
@@ -129,6 +151,7 @@ impl<'a> Version<'a> {
                 }
                 version.metas.insert(meta.join_key.clone(), meta);
             }
+            version.packages.extend(module.packages.keys().cloned());
             version.skipped.extend_from_slice(facts.skipped_files());
         }
         Ok(version)
@@ -830,7 +853,7 @@ pub(crate) fn assess(w: &mut Investigation<'_>, repo: &str) -> Result<Assessment
                 "no provider definitions to compare",
             ));
         }
-        let mut comparisons: BTreeMap<String, Comparison<'_>> = BTreeMap::new();
+        let mut comparisons = Comparisons::default();
         // The existing directory can skip unrelated, unpinned batches. Explicit
         // pins must always be checked, including packages absent from head.
         let names: Vec<String> = new.defined.keys().cloned().collect();
@@ -876,12 +899,160 @@ pub(crate) fn assess(w: &mut Investigation<'_>, repo: &str) -> Result<Assessment
     })
 }
 
+/// Work that is the same for every project.
+#[derive(Default)]
+struct Comparisons<'a> {
+    /// Two versions of a repository, by its key and their commits.
+    done: BTreeMap<(String, String, String), Comparison<'a>>,
+    /// The packages that a commit of a repository defines, and their versions.
+    packages: BTreeMap<(String, String), PackageVersionsMap>,
+}
+
+/// Another library that a project also gets a newer version of when it moves to the new version of
+/// the library it was asked about.
+struct Moved {
+    repo: String,
+    from: String,
+    to: String,
+}
+
+fn exact_commit(pin: Option<(String, String)>) -> Option<(String, String)> {
+    let (key, raw) = pin?;
+    match crate::model::parse_pin_spec(&key, &raw) {
+        Ok(crate::model::PinSpec::ExactCommit { repo, sha }) => Some((repo, sha)),
+        _ => None,
+    }
+}
+
+/// Its three numbers, whether it is a full release, and the rest.
+type GoVersion<'a> = ([u64; 3], bool, &'a str);
+
+/// `v1.2.3` as something that sorts in the order of releases. A version made from a commit holds
+/// the time of the commit, so it sorts as well.
+fn go_version(text: &str) -> Option<GoVersion<'_>> {
+    let text = text.strip_prefix('v')?;
+    let text = text.split_once('+').map_or(text, |(version, _)| version);
+    let (numbers, early) = text.split_once('-').unwrap_or((text, ""));
+    let mut parts = numbers.split('.').map(|n| n.parse().ok());
+    let numbers = [parts.next()??, parts.next()??, parts.next()??];
+    parts
+        .next()
+        .is_none()
+        .then_some((numbers, early.is_empty(), early))
+}
+
+/// Whether a build that has both of these sets of versions uses one of the second set. None if
+/// there is no telling.
+fn moves_up(ours: &BTreeSet<String>, theirs: &BTreeSet<String>) -> Option<bool> {
+    fn newest(versions: &BTreeSet<String>) -> Option<GoVersion<'_>> {
+        let all: Option<Vec<_>> = versions.iter().map(|v| go_version(v)).collect();
+        all?.into_iter().max()
+    }
+    Some(newest(theirs)? > newest(ours)?)
+}
+
+/// A Go build has one version of each module: the newest that anything in it asks for. So moving
+/// to a new version of a library also moves the project to what that version uses, if it is newer.
+fn also_moved<'a>(
+    w: &mut Investigation<'a>,
+    row: &Value,
+    batch: &str,
+    library: &str,
+    new: &Version<'a>,
+    comparisons: &mut Comparisons<'a>,
+) -> Result<Vec<Moved>> {
+    let facts = w.store.facts(batch)?;
+    let ours = facts.package_versions();
+    let mut moved = BTreeMap::new();
+    for module in &new.modules {
+        let used = |p: &PackageKey| p.1 == "gomod" && ours.contains_key(p);
+        if !module.packages.keys().any(used) {
+            continue;
+        }
+        let facts = w.store.facts(&module.batch)?;
+        let theirs = facts.package_versions();
+        for (key, raw) in module.pins.as_object().into_iter().flatten() {
+            let pin = raw.as_str().map(|raw| (key.clone(), raw.to_string()));
+            let Some((repo, to)) = exact_commit(pin).filter(|(repo, _)| repo != library) else {
+                continue;
+            };
+            let pin = Investigation::find_pin_key_for_provider(row, &repo);
+            let Some((_, from)) = exact_commit(pin).filter(|(_, from)| *from != to) else {
+                continue;
+            };
+            let key = (repo.clone(), to.clone());
+            if !comparisons.packages.contains_key(&key) {
+                let rows = w.resolve_historical_targets(&repo, &to)?;
+                let modules = Version::load(w, &rows)?.modules;
+                let packages = modules.into_iter().flat_map(|m| m.packages).collect();
+                comparisons.packages.insert(key.clone(), packages);
+            }
+            // Without its map, there is no telling what the project uses.
+            let packages = &comparisons.packages[&key];
+            let moves = packages.is_empty()
+                || packages.iter().any(|(package, own)| {
+                    let theirs = theirs.get(package).unwrap_or(own);
+                    ours.get(package)
+                        .is_some_and(|ours| moves_up(ours, theirs) != Some(false))
+                });
+            if moves {
+                moved.insert((repo.clone(), to.clone()), Moved { repo, from, to });
+            }
+        }
+    }
+    Ok(moved.into_values().collect())
+}
+
+/// Checks a project against the new version of a library that moves along.
+fn check_moved<'a>(
+    w: &mut Investigation<'a>,
+    row: &Value,
+    batch: &str,
+    library: &str,
+    moved: &Moved,
+    comparisons: &mut Comparisons<'a>,
+    room: &mut usize,
+) -> Result<Finding> {
+    let project = row["repo"].as_str().unwrap_or("");
+    let key = (moved.repo.clone(), moved.from.clone(), moved.to.clone());
+    if !comparisons.done.contains_key(&key) {
+        let rows = w.resolve_historical_targets(&moved.repo, &moved.to)?;
+        let new = Version::load(w, &rows)?;
+        if new.defined.is_empty() || !new.complete {
+            let detail = format!(
+                "{project} moves to commit {} of this library along with {library}, and that \
+                 commit is not loaded in full",
+                moved.to
+            );
+            return Ok(Finding {
+                gaps: vec![Gap::new("UNINDEXED", &moved.repo, detail)],
+                ..Finding::default()
+            });
+        }
+        let rows = w.resolve_historical_targets(&moved.repo, &moved.from)?;
+        let old = Version::load(w, &rows)?;
+        let comparison = Comparison::new(old, &new, true)?;
+        comparisons.done.insert(key.clone(), comparison);
+    }
+    check_project(w, row, batch, &comparisons.done[&key], room)
+}
+
+impl Finding {
+    fn add(&mut self, more: Finding) {
+        self.names.extend(more.names);
+        self.gaps.extend(more.gaps);
+        self.certain |= more.certain;
+        self.possible |= more.possible;
+        self.truncated |= more.truncated;
+    }
+}
+
 fn check_row<'a>(
     w: &mut Investigation<'a>,
     row: &Value,
     library: &str,
     (new, whole): (&Version<'a>, bool),
-    comparisons: &mut BTreeMap<String, Comparison<'a>>,
+    comparisons: &mut Comparisons<'a>,
     room: &mut usize,
     lists: &mut BTreeMap<&'static str, Vec<Value>>,
 ) -> Result<()> {
@@ -921,14 +1092,31 @@ fn check_row<'a>(
         PinBindingStatus::VerifiedAtPinnedCommit { pinned_sha, .. } => {
             entry["uses_commit"] = json!(pinned_sha);
             if let Some(id) = batch {
-                if !comparisons.contains_key(&pinned_sha) {
+                let key = (library.to_string(), pinned_sha.clone(), String::new());
+                if !comparisons.done.contains_key(&key) {
                     let rows = w.resolve_historical_targets(library, &pinned_sha)?;
                     let old = Version::load(w, &rows)?;
                     let comparison = Comparison::new(old, new, whole)?;
-                    comparisons.insert(pinned_sha.clone(), comparison);
+                    comparisons.done.insert(key.clone(), comparison);
                 }
-                let comparison = &comparisons[&pinned_sha];
-                let finding = check_project(w, row, id, comparison, room)?;
+                let old_complete = comparisons.done[&key].old.complete;
+                let mut finding = check_project(w, row, id, &comparisons.done[&key], room)?;
+                let mut also = Vec::new();
+                for moved in also_moved(w, row, id, library, new, comparisons)? {
+                    if !w.scope.allows_repo(&moved.repo) {
+                        let detail = "external dependency outside caller grant scope";
+                        let gap = Gap::new("UNVERIFIED_BINDING", project, detail);
+                        finding.gaps.push(gap);
+                        continue;
+                    }
+                    finding.add(check_moved(w, row, id, library, &moved, comparisons, room)?);
+                    also.push(json!({
+                        "repo": moved.repo, "uses_commit": moved.from, "moves_to": moved.to,
+                    }));
+                }
+                if !also.is_empty() {
+                    entry["also_moves"] = json!(also);
+                }
                 let complete =
                     EpistemicCoverage::from_state(finding.gaps.is_empty(), finding.truncated);
                 w.gaps.extend(finding.gaps);
@@ -937,11 +1125,7 @@ fn check_row<'a>(
                     "breaks"
                 } else if finding.possible {
                     "may_break"
-                } else if complete.is_complete()
-                    && whole
-                    && comparison.old.complete
-                    && row_complete(row)
-                {
+                } else if complete.is_complete() && whole && old_complete && row_complete(row) {
                     "no_break_found"
                 } else {
                     "not_checked"

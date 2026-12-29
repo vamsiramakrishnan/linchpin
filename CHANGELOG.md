@@ -3,6 +3,10 @@
 All notable changes to `linchpin` are documented in this file.
 CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/receipt schemas are preserved across `0.3.0` → `0.4.0`.
 
+## [Unreleased]
+
+- Fixed `diff` for a library that brings along a newer version of another one. In a Go build, a project that moves to the new version gets both, but `diff` compared only the library you named. It could say "no break found" for a project that stops compiling because of the other library. It now compares both and lists the other one under `also_moves`. If the other one isn't loaded at the right commit, the project is `not_checked`.
+
 ## [0.7.0] - 2026-12-28
 
 - **Breaking:** removed `--zoekt` and the `zoekt` field of `search`, which needed a Zoekt server that you ran yourself. Use `--mode text`. Databases from earlier versions are refused with a message to load again.

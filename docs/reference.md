@@ -112,8 +112,17 @@ Lines start at one. `--brief` gives target counts and up to 20 repository names 
 A Go alias can preserve access to a moved type and its methods. Linchpin follows
 the target reference at the alias declaration and compares the resulting types.
 A changed comment cannot mask a changed signature. Neither successful comparison
-nor a clean build establishes runtime compatibility. Transitive dependencies,
-unkeyed struct literals and other build configurations need separate validation.
+nor a clean build establishes runtime compatibility. Unkeyed struct literals and
+other build configurations need separate validation.
+
+A Go build has one version of each module. When a project moves to a library's new
+version, it also moves to newer versions of what that library uses. If the project
+uses such a module directly, and its repository is loaded, Linchpin compares it too.
+`also_moves` lists these repositories with the old commit (`uses_commit`) and the new
+one (`moves_to`), and their changed names appear in `names`. If one of the two commits
+is not loaded, the project is `not_checked`. Linchpin does not know about modules
+from repositories that are not loaded, or that the library requires without using
+them itself.
 A concrete warning can coexist with partial coverage. `--require-complete` still
 exits 3 on gaps or truncation.
 
