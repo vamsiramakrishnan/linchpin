@@ -1084,8 +1084,11 @@ fn a_removal_is_certain_unless_a_skipped_library_file_may_hold_the_name() {
 fn a_skipped_library_file_that_only_uses_a_name_does_not_hold_it() {
     let certain = |gone: &str, defines: &[&str]| {
         let gone = go("v1", gone);
-        let old = Code::default().define(&gone, FUNC, "old");
-        let mut new = Code::within("log/").define(&go("v2", "log/Keep()."), FUNC, "kept");
+        let file = |v: &str| {
+            Code::within("log/").define(&go(v, "log/File#"), STRUCT, "type File struct{}")
+        };
+        let old = file("v1").define(&gone, FUNC, "old");
+        let mut new = file("v2");
         new.batch.skipped_files.push(SkippedFileRecord {
             path: "log/a_windows.go".into(),
             language: "go".into(),
@@ -1100,10 +1103,10 @@ fn a_skipped_library_file_that_only_uses_a_name_does_not_hold_it() {
     };
     assert!(certain("log/New().", &["Open", "File.New"]));
     assert!(!certain("log/New().", &["Open", "New"]));
+    assert!(certain("log/File#Close().", &["Close", "New.Close"]));
     assert!(!certain("log/File#Close().", &["File.Close"]));
     // The type is defined there, perhaps with a field of this name.
     assert!(!certain("log/File#Close().", &["File"]));
-    assert!(!certain("log/File#", &["File"]));
 }
 
 #[test]
