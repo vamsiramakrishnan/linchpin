@@ -56,6 +56,21 @@ pub fn open_store_readonly() -> Result<Box<dyn Store>> {
     open_store_mode(true)
 }
 
+/// What is known about the files that the maps leave out, such as those for another operating system.
+pub(crate) fn outside_note(files: usize, may_use: usize, what: &str) -> String {
+    let left_out = format!(
+        "Files left out of the maps, for example because they are for another operating system: \
+         {files}. Their code was searched for {what} too"
+    );
+    match (files, may_use) {
+        (0, _) => String::new(),
+        (_, 0) => format!(" {left_out}, and none of them uses it."),
+        _ => format!(
+            " {left_out}. Files that may use it: {may_use}, see SKIPPED_FILE_MATCH in the gaps."
+        ),
+    }
+}
+
 pub(crate) fn is_evidence_row(r: &Value) -> bool {
     r.get("status").and_then(Value::as_str) == Some("evidence")
         && r.get("repo")
@@ -424,6 +439,8 @@ pub struct Investigation<'a> {
     embed_sym_cache: Option<BTreeMap<String, String>>,
     non_alias_type_cache: BTreeMap<String, Option<bool>>,
     skipped_files_cache: Option<Vec<(String, crate::model::SkippedFileRecord)>>,
+    /// Files outside the maps that were searched, and whether they may use a name asked about.
+    outside: BTreeMap<String, bool>,
     pub owners: BTreeMap<String, Option<String>>,
     pub(crate) kept_rows: Vec<Value>,
     historical_cache: BTreeMap<(String, String), Vec<Value>>,
@@ -1125,6 +1142,7 @@ impl<'a> Investigation<'a> {
             embed_sym_cache: None,
             non_alias_type_cache: BTreeMap::new(),
             skipped_files_cache: None,
+            outside: BTreeMap::new(),
             owners,
             kept_rows: kept,
             historical_cache: BTreeMap::new(),
@@ -2451,6 +2469,10 @@ impl<'a> Investigation<'a> {
             if !node_allowed(&fnode, &self.scope, &self.denied_nodes) {
                 continue;
             }
+            let same_language = matches!(
+                (sf.language.as_str(), parsed.manager),
+                ("go", "gomod") | ("typescript", "npm")
+            );
             let has_flag = |f: &str| sf.flags.binary_search_by(|x| x.as_str().cmp(f)).is_ok();
             let has_ident = |id: &str| {
                 !id.is_empty()
@@ -2546,6 +2568,9 @@ impl<'a> Investigation<'a> {
             } else {
                 None
             };
+            if same_language || reason_detail.is_some() {
+                *self.outside.entry(fnode.clone()).or_default() |= reason_detail.is_some();
+            }
             if let Some(why) = reason_detail {
                 to_insert.push(Gap::new(
                     "SKIPPED_FILE_MATCH",
@@ -2973,6 +2998,27 @@ impl<'a> Investigation<'a> {
             }
         }
         EpistemicCoverage::from_state(self.gaps.is_empty(), self.truncated)
+    }
+
+    /// What an answer about one name rests on, in words. Without it, a reader who hears of files
+    /// outside the maps can't tell that they were searched too.
+    pub(crate) fn what_was_checked(&self) -> Value {
+        let mapped = |row: &&Value| row["status"] == "indexed";
+        let rows = self.kept_rows.iter().filter(mapped);
+        let maps = rows.clone().count();
+        let repos: BTreeSet<_> = rows.filter_map(|row| row["repo"].as_str()).collect();
+        let may_use = self.outside.values().filter(|may| **may).count();
+        json!({
+            "maps": maps,
+            "repositories": repos.len(),
+            "files_outside_maps": self.outside.len(),
+            "may_use_it": may_use,
+            "note": format!(
+                "Repositories whose compiler maps were searched: {}.{}",
+                repos.len(),
+                outside_note(self.outside.len(), may_use, "this name"),
+            ),
+        })
     }
 
     pub fn summary(&mut self) -> Value {

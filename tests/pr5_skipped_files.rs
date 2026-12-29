@@ -270,6 +270,24 @@ fn pr5_go_skipped_files_exclude_nested_gomod_and_enforce_clearance() {
         del_res["coverage"], "indexed_scope",
         "Delete should clear all skipped files: {del_res}"
     );
+    let checked = &del_res["checked"];
+    assert_eq!(checked["may_use_it"], 0, "{del_res}");
+    let files = checked["files_outside_maps"].as_u64().unwrap();
+    assert!(files > 1, "{del_res}");
+    let note = checked["note"].as_str().unwrap();
+    assert!(
+        note.contains(&format!("operating system: {files}.")),
+        "{note}"
+    );
+    assert!(note.ends_with("too, and none of them uses it."), "{note}");
+    let checked = &max_res["checked"];
+    assert_eq!(checked["files_outside_maps"], files);
+    assert_eq!(checked["may_use_it"], gap_targets.len());
+    let note = checked["note"].as_str().unwrap();
+    assert!(
+        note.contains(&format!("may use it: {},", gap_targets.len())),
+        "{note}"
+    );
 
     // 4. Unexported secretLimit must NOT trigger SKIPPED_FILE_MATCH from external/ext.go.
     let sec_res = run_refs(

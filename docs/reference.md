@@ -109,6 +109,10 @@ Lines start at one. `--brief` gives target counts and up to 20 repository names 
 | `up_to_date` | The exact pin already matches the head commit. |
 | `immediate` | A workspace, branch or local replacement follows the normal change walk. |
 
+`checked` says what the lists rest on: how many projects were compared, how many of
+their files are not in the maps, and how many of those may use a changed name.
+`refs` has a `checked` field too, for the name you ask about.
+
 A Go alias can preserve access to a moved type and its methods. Linchpin follows
 the target reference at the alias declaration and compares the resulting types.
 A changed comment cannot mask a changed signature. Neither successful comparison

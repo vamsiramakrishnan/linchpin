@@ -7,7 +7,7 @@
 
 use crate::auth::AuthorizedScope;
 use crate::engine::{
-    check_bounds, edge_allowed, go_is_exported, go_pkg_of, is_evidence_row,
+    check_bounds, edge_allowed, go_is_exported, go_pkg_of, is_evidence_row, outside_note,
     scip_symbol_ident_and_role, Investigation, PinBindingStatus,
 };
 use crate::model::{
@@ -695,6 +695,8 @@ struct Finding {
     possible: bool,
     gaps: Vec<Gap>,
     truncated: bool,
+    /// The project's files that its map leaves out, and whether they may use a changed name.
+    outside: BTreeMap<String, bool>,
 }
 
 fn check_project(
@@ -797,17 +799,18 @@ fn check_project(
     }
     let repo = row["repo"].as_str().unwrap_or("");
     for file in facts.skipped_files() {
-        if may_use(
-            file,
-            comparison.changed.keys().chain(comparison.grown.keys()),
-        ) {
-            let node = crate::model::file_id(repo, &file.path)?;
-            if crate::engine::node_allowed(&node, &w.scope, &w.denied_nodes) {
-                let detail = format!("skipped file may use a changed name: {}", file.path);
-                finding
-                    .gaps
-                    .push(Gap::new("SKIPPED_FILE_MATCH", node, detail));
-            }
+        let node = crate::model::file_id(repo, &file.path)?;
+        if !crate::engine::node_allowed(&node, &w.scope, &w.denied_nodes) {
+            continue;
+        }
+        let names = comparison.changed.keys().chain(comparison.grown.keys());
+        let may = may_use(file, names);
+        finding.outside.insert(node.clone(), may);
+        if may {
+            let detail = format!("skipped file may use a changed name: {}", file.path);
+            finding
+                .gaps
+                .push(Gap::new("SKIPPED_FILE_MATCH", node, detail));
         }
     }
     Ok(finding)
@@ -864,8 +867,35 @@ pub fn breaks(
     Ok(w.names.render(result))
 }
 
+/// What the comparison looked at.
+#[derive(Default)]
+struct Checked {
+    compared: usize,
+    outside: BTreeMap<String, bool>,
+}
+
+impl Checked {
+    fn to_json(&self) -> Value {
+        let may_use = self.outside.values().filter(|may| **may).count();
+        let files = self.outside.len();
+        let note = format!(
+            "Projects compared with the new version, each from the version it uses now: {}. \
+             Names and signatures were compared. No compiler was run.{}",
+            self.compared,
+            outside_note(files, may_use, "the changed names"),
+        );
+        json!({
+            "compared": self.compared,
+            "files_outside_maps": files,
+            "may_use_a_changed_name": may_use,
+            "note": note,
+        })
+    }
+}
+
 pub(crate) struct Assessment {
     commit: Value,
+    checked: Checked,
     lists: BTreeMap<&'static str, Vec<Value>>,
 }
 
@@ -901,6 +931,7 @@ impl Assessment {
 
     pub(crate) fn append_to(mut self, mut result: Value) -> Value {
         result["commit"] = self.commit;
+        result["checked"] = self.checked.to_json();
         for key in [
             "breaks",
             "may_break",
@@ -920,7 +951,11 @@ impl Assessment {
 pub(crate) fn assess(w: &mut Investigation<'_>, repo: &str) -> Result<Assessment> {
     let limit = w.limit;
     let library = w.repos.get(&repo_id(repo)?).cloned().unwrap_or_default();
-    let mut lists: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
+    let mut found = Assessment {
+        commit: library.first().map_or(Value::Null, |r| r["commit"].clone()),
+        checked: Checked::default(),
+        lists: BTreeMap::new(),
+    };
     if library.is_empty() {
         let detail = "repository missing from view";
         w.gaps.insert(Gap::new("UNINDEXED", repo, detail));
@@ -975,14 +1010,11 @@ pub(crate) fn assess(w: &mut Investigation<'_>, repo: &str) -> Result<Assessment
                 (&new, whole),
                 &mut comparisons,
                 &mut room,
-                &mut lists,
+                &mut found,
             )?;
         }
     }
-    Ok(Assessment {
-        commit: library.first().map_or(Value::Null, |r| r["commit"].clone()),
-        lists,
-    })
+    Ok(found)
 }
 
 /// Work that is the same for every project.
@@ -1130,6 +1162,9 @@ impl Finding {
         self.certain |= more.certain;
         self.possible |= more.possible;
         self.truncated |= more.truncated;
+        for (file, may) in more.outside {
+            *self.outside.entry(file).or_default() |= may;
+        }
     }
 }
 
@@ -1140,7 +1175,7 @@ fn check_row<'a>(
     (new, whole): (&Version<'a>, bool),
     comparisons: &mut Comparisons<'a>,
     room: &mut usize,
-    lists: &mut BTreeMap<&'static str, Vec<Value>>,
+    found: &mut Assessment,
 ) -> Result<()> {
     let project = row["repo"].as_str().unwrap_or("");
     let batch = row["batch"].as_str();
@@ -1206,6 +1241,8 @@ fn check_row<'a>(
                 let complete =
                     EpistemicCoverage::from_state(finding.gaps.is_empty(), finding.truncated);
                 w.gaps.extend(finding.gaps);
+                found.checked.compared += 1;
+                found.checked.outside.extend(finding.outside);
                 w.truncated |= finding.truncated;
                 let list = if finding.certain {
                     "breaks"
@@ -1225,7 +1262,7 @@ fn check_row<'a>(
             }
         }
     };
-    lists.entry(list).or_default().push(entry);
+    found.lists.entry(list).or_default().push(entry);
     Ok(())
 }
 
@@ -1236,6 +1273,7 @@ mod tests {
     #[test]
     fn a_safe_pin_only_clears_walk_results_for_the_targets_it_covers() {
         let assessment = Assessment {
+            checked: Checked::default(),
             commit: json!("head"),
             lists: BTreeMap::from([
                 (

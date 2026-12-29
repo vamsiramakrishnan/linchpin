@@ -1566,3 +1566,109 @@ fn only_a_whole_struct_lists_fields() {
         assert_eq!(repos(&answer, list), ["demo/app"], "{answer}");
     }
 }
+
+#[test]
+fn an_answer_says_what_it_rests_on() {
+    let gone = go("v1", "log/New().");
+    let kept = go("v1", "log/Keep().");
+    let old = Code::default()
+        .define(&gone, FUNC, "func New()")
+        .define(&kept, FUNC, "func Keep()");
+    let new = Code::default().define(&go("v2", "log/Keep()."), FUNC, "func Keep()");
+    let app = |repo: &str, name: Option<&str>| {
+        let mut app = Code::default().uses(repo, &[&kept]);
+        if let Some(name) = name {
+            app.batch.skipped_files.push(SkippedFileRecord {
+                path: "main_windows.go".into(),
+                language: "go".into(),
+                package_name: "main".into(),
+                imports: vec!["example.org/lib/log".into()],
+                identifiers: vec![name.into()],
+                ..SkippedFileRecord::default()
+            });
+        }
+        app
+    };
+    let case = Case::new(old, new)
+        .project("demo/plain", app("demo/plain", None))
+        .project("demo/safe", app("demo/safe", Some("Keep")))
+        .project("demo/unsure", app("demo/unsure", Some("New")))
+        .pinned("demo/current", Code::default(), json!({"demo/lib": NEW}));
+    let answer = case.run();
+    let checked = &answer["checked"];
+    assert_eq!(checked["compared"], 3, "{answer}");
+    assert_eq!(checked["files_outside_maps"], 2);
+    assert_eq!(checked["may_use_a_changed_name"], 1);
+    let note = checked["note"].as_str().unwrap();
+    assert!(note.contains("uses now: 3."), "{note}");
+    assert!(note.contains("may use it: 1,"), "{note}");
+
+    // Nothing that a caller may not read is counted.
+    for (repo, files) in [("demo/plain", 0), ("demo/safe", 1)] {
+        let allowed = BTreeSet::from(["demo/lib".into(), repo.into()]);
+        let answer = case.ask(100, &AuthorizedScope::from_repos(allowed));
+        let checked = &answer["checked"];
+        assert_eq!(checked["compared"], 1, "{answer}");
+        assert_eq!(checked["files_outside_maps"], files);
+        assert_eq!(checked["may_use_a_changed_name"], 0);
+        let note = checked["note"].as_str().unwrap();
+        assert_eq!(note.contains("left out"), files > 0, "{note}");
+    }
+}
+
+#[test]
+fn a_file_counts_once_even_if_two_libraries_change() {
+    let mut case = dep_case("v1.9.0", "v1.10.0");
+    dep_maps(&case, "v1.9.0", "v1.10.0");
+    let old = Code::default().define(&go("v1", "log/Lost()."), FUNC, "func Lost()");
+    let mut case_old = Case::new(old, Code::default());
+    std::mem::swap(&mut case.store, &mut case_old.store);
+    dep_maps(&case, "v1.9.0", "v1.10.0");
+    let mut app = Code::default().uses(
+        "demo/app",
+        &[&go("v1", "log/Lost()."), &dep("v1.9.0", "api/Stay().")],
+    );
+    app.batch.skipped_files.push(SkippedFileRecord {
+        path: "main_windows.go".into(),
+        language: "go".into(),
+        package_name: "main".into(),
+        imports: vec!["example.org/lib/log".into()],
+        identifiers: vec!["Lost".into()],
+        ..SkippedFileRecord::default()
+    });
+    case.batches.insert("demo/app".into(), app.batch);
+    let answer = case.run();
+    assert_eq!(repos(&answer, "breaks"), ["demo/app"], "{answer}");
+    assert!(answer["breaks"][0]["also_moves"].is_array(), "{answer}");
+    let checked = &answer["checked"];
+    assert_eq!(checked["files_outside_maps"], 1, "{answer}");
+    assert_eq!(checked["may_use_a_changed_name"], 1, "{answer}");
+}
+
+#[test]
+fn only_compiler_maps_count_as_searched() {
+    let lib = |v: &str| Code::default().define(&go(v, "log/Keep()."), FUNC, "func Keep()");
+    let app = Code::default().uses("demo/app", &[&go("v2", "log/Keep().")]);
+    let mut case =
+        Case::new(lib("v1"), lib("v2")).pinned("demo/app", app, json!({"demo/lib": NEW}));
+    let mut unmapped = row("demo/unmapped", APP, "none", json!({}));
+    unmapped["status"] = json!("unindexed");
+    unmapped["batch"] = Value::Null;
+    case.targets.push(unmapped);
+    case.publish();
+    let request = linchpin::search::RefsRequest {
+        view: "org",
+        repo: "demo/lib",
+        file: "lib.go",
+        line: 2,
+        column: 1,
+        encoding: Some("utf-8"),
+        limit: 50,
+        cursor: None,
+    };
+    let scope = AuthorizedScope::unrestricted_local();
+    let answer = linchpin::search::run_refs(&case.store, &request, &scope).unwrap();
+    assert_eq!(answer["results"].as_array().unwrap().len(), 1, "{answer}");
+    assert_eq!(answer["checked"]["maps"], 2, "{answer}");
+    assert_eq!(answer["checked"]["repositories"], 2, "{answer}");
+}
