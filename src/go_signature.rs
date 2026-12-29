@@ -179,6 +179,7 @@ mod tests {
                 "type A struct{B \"yaml:\\\",inline\\\"\"; c struct{d int; e int}; f []F `x;}`}",
                 one(vec![("c", "struct{d int; e int}"), ("f", "[]F")], vec!["B"]),
             ),
+            ("type A interface{ (int) }", one(vec![], vec!["(int)"])),
             (
                 "type A interface{ Close() error }",
                 one(vec![("Close", "() error")], vec![]),

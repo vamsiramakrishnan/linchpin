@@ -29,8 +29,6 @@ const INTERFACE_METHOD: i32 = 67;
 const PLACES: usize = 5;
 /// An alias can point to an alias. A longer chain is not followed.
 const ALIAS_HOPS: usize = 8;
-/// A type can include a type that includes another. A longer chain is not followed.
-const INCLUDE_HOPS: usize = 8;
 /// Marks a file that was too large to read or was not text, so nothing is known about it.
 const UNREAD: &str = "oversized_or_binary";
 
@@ -229,13 +227,18 @@ impl<'a> Version<'a> {
     /// Whether a value of the Go type `owner` surely has no field or method `ident`, neither its
     /// own nor one of a type that it includes.
     fn lacks(&self, owner: &str, ident: &str) -> Result<bool> {
-        let mut types = vec![(owner.to_string(), 0)];
-        while let Some((owner, hops)) = types.pop() {
+        let mut types = vec![owner.to_string()];
+        let mut seen = BTreeSet::new();
+        while let Some(owner) = types.pop() {
             let real = self.resolve_type(&owner)?;
             let meta = real.and_then(|name| self.metas.get(&name));
-            let Some(meta) = meta.filter(|m| !m.sig_truncated && hops < INCLUDE_HOPS) else {
+            let Some(meta) = meta.filter(|m| !m.sig_truncated) else {
                 return Ok(false);
             };
+            // Two types can include each other.
+            if !seen.insert(&meta.join_key) {
+                continue;
+            }
             let mut members = self.members.get(&meta.join_key).into_iter().flatten();
             let known = members.any(|m| scip_symbol_ident_and_role(m).0 == ident);
             if known || self.may_hide(&format!("{}{ident}().", meta.join_key)) {
@@ -255,7 +258,7 @@ impl<'a> Version<'a> {
                 let (None, name) = included_name(included) else {
                     return Ok(false);
                 };
-                types.push((format!("{}{name}#", package_part(&meta.join_key)), hops + 1));
+                types.push(format!("{}{name}#", package_part(&meta.join_key)));
             }
         }
         Ok(true)
@@ -413,15 +416,8 @@ fn renamed_types(old: &Version<'_>, new: &Version<'_>) -> BTreeMap<String, Strin
                 let tail = |m: &String| m[owner.len()..].to_string();
                 members.map(tail).collect::<BTreeSet<_>>()
             };
-            let ours = members(old, &gone.join_key);
-            if same(&gone, added)
-                && ours == members(new, &added.join_key)
-                && ours.iter().all(|tail| {
-                    let before = &old.metas[&format!("{}{tail}", gone.join_key)];
-                    let after = &new.metas[&format!("{}{tail}", added.join_key)];
-                    !before.sig_truncated && same(before, after)
-                })
-            {
+            // A member that changed counts as a change of its own.
+            if same(&gone, added) && members(old, &gone.join_key) == members(new, &added.join_key) {
                 pairs.push((gone.join_key.clone(), added.join_key.clone()));
             }
         }

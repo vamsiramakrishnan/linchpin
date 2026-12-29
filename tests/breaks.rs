@@ -1723,6 +1723,7 @@ fn a_removed_field_may_not_matter_if_the_project_now_gets_another_type() {
         ("func New(level int) *Config", uses_new(), "breaks"),
         ("func New() *Other", Code::default(), "breaks"),
         ("var New int", uses_new(), "may_break"),
+        ("", uses_new(), "may_break"),
     ] {
         let old = config("v1", "    Name string", true);
         let (found, answer) = list_of(old, now(signature), code);
@@ -1784,6 +1785,9 @@ fn a_renamed_type_breaks_only_the_projects_that_name_it() {
             .project("demo/app", Code::default().uses("demo/app", &used))
             .run()
     };
+    let mut cut = level("v1", "Level", "s string");
+    cut.batch.symbol_meta[2].sig_truncated = true;
+    assert_eq!(repos(&from(cut), "may_break"), ["demo/app"]);
     // Either of the two could have the new name.
     let two = from(twin(level("v1", "Level", "s string"), "v1"));
     assert_eq!(repos(&two, "may_break"), ["demo/app"], "{two}");
@@ -1814,6 +1818,20 @@ fn a_renamed_type_breaks_only_the_projects_that_name_it() {
         assert_eq!(repos(&answer, "may_break"), ["demo/app"], "{answer}");
         assert_eq!(repos(&answer, "breaks"), ["demo/names"], "{answer}");
     }
+}
+
+#[test]
+fn a_type_can_include_one_that_got_another_name() {
+    let file = |v: &str, name: &str| {
+        let text = format!("type File struct{{ {name} }}");
+        let code = level(v, name, "s string").define(&go(v, "log/File#"), STRUCT, &text);
+        code.includes(&go(v, &format!("log/{name}#")))
+    };
+    let app = Code::default().uses("demo/app", &[&go("v1", "log/File#")]);
+    let answer = Case::new(file("v1", "Level"), file("v2", "Severity"))
+        .project("demo/app", app)
+        .run();
+    assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
 }
 
 #[test]
@@ -1864,13 +1882,13 @@ fn a_skipped_library_file_can_give_a_type_a_borrowed_field_as_a_method() {
 }
 
 #[test]
-fn types_that_include_each_other_have_no_certain_answer() {
+fn types_can_include_each_other() {
     let base = |v: &str| {
         let code = config(v, "    *Base", v == "v1");
         code.define(&go(v, "log/Base#"), STRUCT, "type Base struct{ *Config }")
     };
     let (list, answer) = list_of(base("v1"), base("v2"), Code::default());
-    assert_eq!(list, "may_break", "{answer}");
+    assert_eq!(list, "breaks", "{answer}");
 }
 
 #[test]
