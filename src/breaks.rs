@@ -406,9 +406,7 @@ fn renamed_types(old: &Version<'_>, new: &Version<'_>) -> BTreeMap<String, Strin
             let pair = BTreeMap::from([(gone.join_key.clone(), added.join_key.clone())]);
             let same = |before: &SymbolMeta, after: &SymbolMeta| {
                 let after = with_old_names(new, after, &pair);
-                before.signature == after.signature
-                    && before.embedded_types == after.embedded_types
-                    && before.access_modifier == after.access_modifier
+                before.signature == after.signature && before.embedded_types == after.embedded_types
             };
             let members = |v: &Version<'_>, owner: &str| {
                 let members = v.members.get(owner).into_iter().flatten();
