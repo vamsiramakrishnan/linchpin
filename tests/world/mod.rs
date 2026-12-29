@@ -153,7 +153,7 @@ pub struct World {
 pub struct Module<'a> {
     pub folder: &'a str,
     pub name: &'a str,
-    /// The functions it defines, one on each line from line 3.
+    /// The functions it defines, one on each line from line 3: `Calc`, or `Calc(n int)`.
     pub defines: &'a [&'a str],
     /// The functions it calls after those, each with its module and version.
     pub calls: &'a [(&'a str, &'a str, &'a str)],
@@ -230,13 +230,16 @@ impl World {
             let mut text = "package x\n\n".to_string();
             let mut uses = Vec::new();
             let mut functions = Vec::new();
-            for function in module.defines {
+            for defined in module.defines {
+                let function = defined.split('(').next().unwrap();
+                let takes = &defined[function.len()..];
+                let takes = if takes.is_empty() { "()" } else { takes };
                 let line = i32::try_from(text.lines().count()).unwrap();
                 let end = 5 + i32::try_from(function.len()).unwrap();
                 let name = symbol(module.name, HERE, function);
                 uses.push(enc_occ(&[line, 5, end], &name, 1));
-                functions.push(enc_function(&name, &format!("func {function}()")));
-                text += &format!("func {function}() {{}}\n");
+                functions.push(enc_function(&name, &format!("func {function}{takes}")));
+                text += &format!("func {function}{takes} {{}}\n");
             }
             for (from, version, function) in module.calls {
                 let line = i32::try_from(text.lines().count()).unwrap();

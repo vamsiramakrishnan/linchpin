@@ -11,7 +11,7 @@ use crate::engine::{
     scip_symbol_ident_and_role, Investigation, PinBindingStatus,
 };
 use crate::facts::FactFile;
-use crate::go_signature::{body, included_name, is_plain, Function};
+use crate::go_signature::{body, included_name, is_plain, with_any, Function};
 use crate::go_use::{still_compiles, Source};
 use crate::model::{
     parse_scip_symbol, repo_id, split_file_id, symbol_join_key, symbol_package_key, Edge,
@@ -181,6 +181,12 @@ impl<'a> Version<'a> {
             }
             version.packages.extend(module.packages.keys().cloned());
             version.skipped.extend_from_slice(facts.skipped_files());
+        }
+        for meta in version.metas.values_mut().filter(|m| is_go(&m.join_key)) {
+            let own_any = format!("{}any#", package_part(&meta.join_key));
+            let text =
+                with_any(&meta.signature).filter(|_| !version.defined.contains_key(&own_any));
+            meta.signature = text.unwrap_or(std::mem::take(&mut meta.signature));
         }
         Ok(version)
     }

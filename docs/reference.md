@@ -95,7 +95,8 @@ Linchpin maps the files as they are now, committed or not, and compares them wit
 | `may_break` | Uses something your edit changed, such as a function's arguments, or a removed field that could still come from somewhere else. Compile it to be sure. |
 | `not_checked` | Something was missing. `gaps` says what. |
 | `no_break_found` | Nothing it uses changed in a way that matters. If you rename a type and change nothing else about it, that includes projects that use the type but never write its name. |
-| `already_breaks` | It was behind before your edit, and your edit adds nothing. |
+| `already_breaks` | It uses an older version and doesn't compile with the one you loaded. Your edit adds nothing to that. |
+| `may_already_break` | The same, but only a compile would show whether it breaks. |
 
 Each entry has the names, with up to five places per name. `changed_before` lists names that had already changed in the version you loaded. `does_not_compile` lists the parts of your library, its tests included, that don't compile right now. Fix those first: the answer is less sure while they are there.
 

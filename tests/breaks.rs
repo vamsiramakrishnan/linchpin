@@ -864,6 +864,24 @@ fn signatures_are_compared_only_as_far_as_they_are_known() {
 }
 
 #[test]
+fn any_is_the_same_type_as_an_empty_interface() {
+    let used = go("v1", "log/New().");
+    let compare = |before: &str, after: &str, own_any: bool| {
+        let mut new = Code::default().define(&go("v2", "log/New()."), FUNC, after);
+        if own_any {
+            new = new.define(&go("v2", "log/any#"), TYPE, "type any int");
+        }
+        verdict(&used, Code::default().define(&used, FUNC, before), new)
+    };
+    let (old, new) = ("func New(v ...interface{})", "func New(v ...any)");
+    assert_eq!(compare(old, new, false), "fine");
+    assert_eq!(compare(new, old, false), "fine");
+    assert_eq!(compare(old, "func New(v any)", false), "signature_changed");
+    // This package has a type of its own with that name.
+    assert_eq!(compare(new, old, true), "signature_changed");
+}
+
+#[test]
 fn only_the_body_of_a_go_type_is_compared_one_by_one() {
     let same_name = |name: &str, kind: i32, old: &str, new: &str| {
         let used = go("v1", name);
