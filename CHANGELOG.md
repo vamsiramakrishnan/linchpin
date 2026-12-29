@@ -8,6 +8,7 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 - Fixed `diff` for a library that brings along a newer version of another one. In a Go build, a project that moves to the new version gets both, but `diff` compared only the library you named. It could say "no break found" for a project that stops compiling because of the other library. It now compares both and lists the other one under `also_moves`. If the other one isn't loaded at the right commit, the project is `not_checked`.
 - `diff` can now check projects that use a type like `prometheus.CounterOpts`, which takes its fields from another type (`type CounterOpts Opts`). It used to answer `not_checked` for each of them.
 - `refs` and `diff` now say what they checked, under `checked`: how many repositories, how many files their maps leave out, and whether any of those files may use the name. Before, a complete answer gave no sign that such files had been searched too.
+- `diff` says more often that a project breaks for certain. A file that the library's map leaves out used to cast doubt on every removed name it mentioned, such as `New`. For Go, only a file in the folder of the name's own package counts now.
 
 ## [0.7.0] - 2026-12-28
 
