@@ -259,14 +259,12 @@ ul,ol{list-style:none}
 .all{max-width:25em;font-size:calc(var(--w)*42);text-wrap:balance}
 .agent{position:relative;padding:calc(var(--w)*120) calc(var(--w)*90) calc(var(--w)*20);overflow-x:clip}
 .agent h2{font-size:calc(var(--w)*80)}
-.agent .lead,.agent .note{margin-top:calc(var(--w)*22);width:calc(var(--w)*700);max-width:100%;font-size:max(17px,calc(var(--w)*24))}
-.agent .note a{font-weight:700;padding:10px 0}
+.agent .lead{margin-top:calc(var(--w)*22);width:calc(var(--w)*700);max-width:100%;font-size:max(17px,calc(var(--w)*24))}
 .meas i{font-style:normal;white-space:nowrap}
 .sand .c0 p{top:calc(var(--w)*728)}
-.trial{display:grid;grid-template-columns:auto 1fr;gap:calc(var(--w)*46) calc(var(--w)*44);align-items:center;margin:calc(var(--w)*54) 0 calc(var(--w)*50)}
-.trial dt{font:400 calc(var(--w)*40)/1.1 var(--big);letter-spacing:-.02em}
-.trial svg{width:100%;display:block}
-.twenty svg+svg{margin-top:calc(var(--w)*4)}
+.talk{display:grid;grid-template-columns:auto 1fr;gap:calc(var(--w)*46) calc(var(--w)*44);align-items:center;margin:calc(var(--w)*54) 0 calc(var(--w)*50)}
+.talk dt{font:400 calc(var(--w)*40)/1.1 var(--big);letter-spacing:-.02em}
+.talk dd{font-size:max(17px,calc(var(--w)*24));max-width:34em}
 .how li{display:grid;grid-template-columns:calc(var(--w)*200) 1fr;gap:calc(var(--w)*34);align-items:center;width:calc(var(--w)*690);margin-top:calc(var(--w)*34)}
 .how h3{font-size:calc(var(--w)*42);line-height:1.1}
 .how p{margin-top:.35em;font-weight:700;font-size:max(17px,calc(var(--w)*24));line-height:1.32}
@@ -309,9 +307,9 @@ ul,ol{list-style:none}
 .all{font-size:calc(var(--w)*25)}
 .agent{padding:calc(var(--w)*62) calc(var(--w)*18) 0}
 .agent h2{font-size:calc(var(--w)*43)}
-.agent .lead,.agent .note{width:auto;max-width:34em;font-size:max(17px,calc(var(--w)*17));margin-top:calc(var(--w)*14)}
-.trial{display:block;margin:calc(var(--w)*30) 0 calc(var(--w)*24)}
-.trial dt{font-size:calc(var(--w)*24);padding:0}.trial dd{margin:calc(var(--w)*8) 0 calc(var(--w)*20)}
+.agent .lead{width:auto;max-width:34em;font-size:max(17px,calc(var(--w)*17));margin-top:calc(var(--w)*14)}
+.talk{display:block;margin:calc(var(--w)*30) 0 calc(var(--w)*24)}
+.talk dt{font-size:calc(var(--w)*24);padding:0}.talk dd{font-size:max(17px,calc(var(--w)*17));margin:calc(var(--w)*8) 0 calc(var(--w)*20)}
 .how li{width:auto;max-width:600px;grid-template-columns:calc(var(--w)*104) 1fr;gap:calc(var(--w)*16);margin-top:calc(var(--w)*24);align-items:start}
 .how h3{font-size:calc(var(--w)*25)}
 .how p{font-size:max(17px,calc(var(--w)*17))}

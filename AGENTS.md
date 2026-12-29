@@ -23,3 +23,4 @@ Guidelines for agents working in this repository:
 - Test storage, query and impact changes with the verify-linchpin skill. The fixtures in examples/ are too small to show scale bugs.
 - Report a measurement as a median and range over at least five runs, and name what limits it.
 - One pull request makes one change. The pull request that moves the last caller also deletes the old path.
+- On the site and in the README, say what Linchpin does for the reader. Test a feature on the problem it is built for before writing about the result. How we tested, and tests that show no difference, go in `docs/`. Never claim a result we don't have.

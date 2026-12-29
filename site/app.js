@@ -417,16 +417,6 @@ all('.legs li').forEach(function(li,i){mod(li,function(){var svg=li.querySelecto
    svg.style.translate=x.x||y.x?N(x.x*D*s)+'px '+N(y.x)+'px':'';T(toe,r.x?'rotate('+N(r.x)+' 2404 84)':'');return go},
   quiet:function(){svg.style.translate='';T(toe,'');x.x=x.t=x.v=y.x=y.v=y.t=r.x=r.v=r.t=0;down=true}};walk.push(me);return me})});
 
-/* ---------- twenty questions, twenty small crabs. They sit low in the sand and stand up when you arrive; all of them always show */
-all('.ten').forEach(function(svg,si){mod(svg,function(){var q=all('.q',svg).map(function(e,i){return {g:e.firstElementChild,x:+e.getAttribute('transform').match(/\d+/)[0],p:spr(rnd(170,260),rnd(8,11),1),r:spr(150,8),w:.06+((i*7+si*3)%10)*.07,t:0}}),up=false;
- function low(o,s){o.p.t=.9;o.t=s}
- function near(e,all){var b=svg.getBoundingClientRect(),x=(e.clientX-b.left)*1040/b.width;q.forEach(function(o){var d=Math.abs(o.x-x);if(d<54&&o.t<=0)low(o,.55);else if(all&&d<170){o.p.v-=6;o.r.v+=(o.x>x?1:-1)*70}});wake()}
- svg.addEventListener('pointermove',function(e){if(e.pointerType==='mouse'&&!paused&&!calm())near(e)},{passive:true});svg.addEventListener('click',function(e){if(!calm())near(e,true)});
- return {meas:function(){},step:function(dt){var m=this,go=false;if(!up&&sy+vh*.9>m.b){up=true;q.forEach(function(o){o.t=o.w})}else if(up&&sy+vh<m.t){up=false;q.forEach(function(o){o.p.x=o.p.t=1;o.p.v=o.t=0})}
-   q.forEach(function(o,i){if(o.t>0){go=true;o.t-=dt;if(o.t<=0){o.p.t=0;o.r.v+=(i%2?1:-1)*60}}if(sstep(o.p,dt))go=true;if(sstep(o.r,dt))go=true;
-    T(o.g,o.p.x||o.r.x?'translate(0 '+N(o.p.x*33)+') rotate('+N(o.r.x)+')':'')});return go},
-  quiet:function(){q.forEach(function(o){o.p.x=o.p.t=o.p.v=o.r.x=o.r.v=o.t=0;T(o.g,'')});up=true}}})});
-
 /* ---------- how it works: each step is acted out once, and again if you ask */
 all('.how li').forEach(function(li,i){mod(li,function(){var kd=li.querySelector('.kd>g'),pr=li.querySelector('.pr'),map=li.querySelector('.map'),o={x:0,y:0,m:0,h:0},L=new Line(function(){return o}),r=spr(130,8),b=spr(260,11),k=spr(170,9),was=false,far=0;
  function run(){L.play(i===0?[c(0,1,{x:-74}),c(30,520,{x:6},sine),on(520,function(){r.v+=95;k.v-=90}),c(560,200,{x:0},back),hop(900,170,'y',13),hop(1120,170,'y',9),on(1290,function(){r.v-=45})]:

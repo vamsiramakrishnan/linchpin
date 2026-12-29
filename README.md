@@ -101,7 +101,7 @@ Linchpin works with agents that support MCP, such as Claude Code, Cursor and Ant
 
 The agent can ask questions, but it can't change anything through Linchpin.
 
-Does it help? We have tried one kind of question so far, "who uses this?" We gave an agent 20 of them, with and without Linchpin. It found every place in 19 of 20 with it and 18 of 20 without, which is too close to call. The agent had all the code on its machine and could search it. We haven't yet tested an agent that has only one of the repositories. [Read the trials](docs/agent-trial.md).
+An agent sees only the repository it is working in. With Linchpin it can ask about the others: who uses the function it is about to change, in which version, and which projects may stop compiling.
 
 ## How accurate is it?
 
@@ -109,20 +109,20 @@ We asked for every use of 200 names in each of two open-source projects, and com
 
 | Project | Complete lists | Of those, with something missing | Marked "not complete" | Usual answer time |
 | --- | --- | --- | --- | --- |
-| Prometheus (Go) | 171 | 0 | 29 | 48 ms (40 to 320) |
-| TypeORM (TypeScript) | 168 | 0 | 32 | 46 ms (39 to 514) |
+| Prometheus (Go) | 171 | 0 | 29 | 61 ms (47 to 290) |
+| TypeORM (TypeScript) | 168 | 0 | 32 | 83 ms (63 to 919) |
 
-Names that are used widely get "not complete" more often. It was 5 of the 10 names in our [first agent trial](docs/agent-trial.md), and most often Go interfaces.
+"Not complete" is most common for names that are used widely, and for Go interfaces.
 
 Each question started a new Linchpin process on a 4-core cloud machine. Most of the time goes to opening the data file.
 
-## What it doesn't do yet
+## Limits
 
-- It shows what a change affects, but it can't yet tell you which of those projects will stop working. [We tried it](docs/agent-trial.md#a-harder-question-what-breaks).
+- `diff` warns which projects may stop compiling. Only a compiler can say for sure, and Linchpin doesn't run one.
 - It reads issues, pull requests and build results from github.com only. It doesn't read other trackers or chat.
 - It doesn't watch your repositories. Run `load` again to pick up new commits.
 - `load` handles Go only. For TypeScript, you make the maps yourself.
-- It has been tested on large projects only in Go and TypeScript. The package, security and service answers have only been tried on small examples.
+- Go and TypeScript are tested on large projects. The package, security and service answers are tested on small examples.
 - It keeps its data in one SQLite database on one machine.
 - It has no web page to search from, and no ready-made program to download.
 
