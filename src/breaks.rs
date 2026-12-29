@@ -1080,9 +1080,7 @@ fn check_project(
     let only_members = |names: &[&String]| {
         !names.is_empty() && names.iter().all(|n| is_go(n) && split_member(n).is_some())
     };
-    let readable = outside.iter().filter(|(_, file, names)| {
-        !has_flag(file, UNREAD) && file.path.ends_with(".go") && only_members(names)
-    });
+    let readable = outside.iter().filter(|(_, _, names)| only_members(names));
     paths.extend(readable.map(|(_, file, _)| file.path.clone()));
     let commit = row["commit"].as_str().unwrap_or("");
     let texts = read_files(w.store, project, commit, &paths)?;

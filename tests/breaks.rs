@@ -1991,6 +1991,20 @@ fn a_file_outside_the_map_uses_a_method_only_after_a_dot() {
         called.app = app;
     };
     assert_eq!(list(package, &variable), "not_checked");
+    // These are not variables: a function, a field and a package.
+    for own in ["app`/errors().", "app`/State#errors.", "app/errors`/"] {
+        let other = |called: &mut Called| {
+            let own = format!("scip:scip-go gomod example.org/app v1 `example.org/{own}");
+            let app = std::mem::take(&mut called.app);
+            let mut app = app.define(&own, 0, "errors");
+            let edge = app.batch.edges.last_mut().unwrap();
+            edge.dst = "file:demo/app//main.go".into();
+            edge.proof["path"] = json!("main.go");
+            app.batch.symbol_meta.last_mut().unwrap().def_file = edge.dst.clone();
+            called.app = app;
+        };
+        assert_eq!(list(package, &other), "no_break_found", "{own}");
+    }
     // The file can't be read at all.
     let mut called = Called::new(
         "log/Config#New().",

@@ -184,12 +184,12 @@ impl<'a> Function<'a> {
 /// same list without names.
 fn types(list: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
-    let mut rest = list;
-    while !rest.trim().is_empty() {
-        let end = outside(rest, |c| c == ',');
-        let end = end.unwrap_or(rest.len());
-        parts.push(rest[..end].trim());
-        rest = rest.get(end + 1..).unwrap_or("");
+    let mut rest = Some(list.trim()).filter(|list| !list.is_empty());
+    while let Some(list) = rest {
+        let end = outside(list, |c| c == ',').unwrap_or(list.len());
+        let (part, after) = list.split_at(end);
+        parts.push(part.trim());
+        rest = after.strip_prefix(',');
     }
     // Either all have a name, or none.
     fn named(part: &str) -> Option<&str> {

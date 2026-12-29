@@ -142,6 +142,25 @@ fn it_says_who_an_uncommitted_change_breaks_and_leaves_everything_as_it_was() {
 }
 
 #[test]
+fn it_reads_the_calls_of_a_function_whose_arguments_changed() {
+    let world = World::new();
+    world.commit("a/lib", &[lib(&["Calc(a int)"])]);
+    world.git("a/lib", &["tag", "v1.0.0"]);
+    let call = |code| [("ex.org/lib", "v1.0.0", code)];
+    world.commit("a/one", &[user("ex.org/one", &call("Calc(1)"))]);
+    world.commit("a/other", &[user("ex.org/other", &call("Calc"))]);
+    world.load(&["./a/lib", "./a/one", "./a/other"]);
+    world.write("a/lib", &[lib(&["Calc(a int, b int)"])]);
+    let answer = breaks(&world, &["a/lib"]);
+    assert_eq!(repos(&answer, "breaks"), ["a/one"], "{answer}");
+    assert_eq!(repos(&answer, "may_break"), ["a/other"]);
+    world.write("a/lib", &[lib(&["Calc(a int, more ...int)"])]);
+    let answer = breaks(&world, &["a/lib"]);
+    assert_eq!(repos(&answer, "no_break_found"), ["a/one"], "{answer}");
+    assert_eq!(repos(&answer, "may_break"), ["a/other"]);
+}
+
+#[test]
 fn a_project_that_is_behind_can_also_be_broken_by_the_change() {
     let world = three_projects();
     world.write("a/lib", &[lib(&["Calc"])]);
