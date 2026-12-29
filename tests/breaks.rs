@@ -1327,7 +1327,11 @@ fn a_project_breaks_on_another_library_that_moves_along() {
 
 #[test]
 fn a_library_never_moves_a_project_back() {
-    for (now, then) in [("v1.10.0", "v1.9.0"), ("v1.10.0", "v1.10.0-rc.1")] {
+    for (now, then) in [
+        ("v1.10.0", "v1.9.0"),
+        ("v1.10.0", "v1.10.0-rc.1"),
+        ("v1.10.0", "v1.10.0+incompatible"),
+    ] {
         let case = dep_case(now, then);
         dep_maps(&case, now, then);
         let answer = case.run();
