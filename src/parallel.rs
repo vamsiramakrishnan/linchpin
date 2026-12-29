@@ -43,6 +43,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn it_uses_more_than_one_core_if_there_are_any_and_never_too_many() {
+        let there = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(cores() > 1, there > 1);
+        assert!((1..=8).contains(&cores()));
+    }
+
+    #[test]
     fn work_is_shared_and_keeps_its_order() {
         let items: Vec<usize> = (0..50).collect();
         for jobs in [0, 1, 4, 100] {
