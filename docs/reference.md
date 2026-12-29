@@ -92,9 +92,9 @@ Linchpin maps the files as they are now, committed or not, and compares them wit
 | List | What it means |
 | --- | --- |
 | `breaks` | Uses something your edit removed or renamed. It stops compiling when it moves to your version. |
-| `may_break` | Uses something your edit changed, such as a function's arguments. Compile it to be sure. |
+| `may_break` | Uses something your edit changed, such as a function's arguments, or a removed field that could still come from somewhere else. Compile it to be sure. |
 | `not_checked` | Something was missing. `gaps` says what. |
-| `no_break_found` | Nothing it uses changed in a way that matters. |
+| `no_break_found` | Nothing it uses changed in a way that matters. If you rename a type and change nothing else about it, that includes projects that use the type but never write its name. |
 | `already_breaks` | It was behind before your edit, and your edit adds nothing. |
 
 Each entry has the names, with up to five places per name. `changed_before` lists names that had already changed in the version you loaded. `does_not_compile` lists the parts of your library, its tests included, that don't compile right now. Fix those first: the answer is less sure while they are there.
@@ -126,8 +126,8 @@ Lines start at one. `--brief` gives target counts and up to 20 repository names 
 
 | List | Interpretation |
 | --- | --- |
-| `breaks` | A referenced Go package or package-level declaration disappeared from the indexed build. |
-| `may_break` | A signature, member, type dependency or implementation requirement changed, or evidence of removal is inconclusive. Compile to decide. |
+| `breaks` | A referenced Go package, package-level declaration, field or method disappeared from the indexed build. A field or method counts only if no included type can supply it and the project still gets the same type. |
+| `may_break` | A signature, type dependency or implementation requirement changed, or evidence of removal is inconclusive. Compile to decide. |
 | `not_checked` | Insufficient evidence. Inspect `head.gaps` for missing pins, ambiguous versions or skipped files. |
 | `no_break_found` | No incompatible use found in the compared maps. |
 | `up_to_date` | The exact pin already matches the head commit. |

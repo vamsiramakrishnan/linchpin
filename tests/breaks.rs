@@ -336,7 +336,7 @@ fn an_alias_does_not_hide_a_changed_type_or_a_lost_method() {
     );
     let lost = moved_type("type Secret string", false);
     assert_eq!(
-        changes(&lost, "may_break"),
+        changes(&lost, "breaks"),
         [
             pair("example.org/lib/config.Secret", "uses_changed_type"),
             pair("example.org/lib/config.Secret.Show", "member_removed"),
@@ -1491,22 +1491,30 @@ fn a_field_that_a_go_type_takes_from_another_is_compared() {
         assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
         assert_eq!(codes(&answer), Vec::<&str>::new());
     }
-    for (new, change, after) in [
+    for (new, list, change, after) in [
         (
             "type CounterOpts struct {\n    Name string\n}",
+            "breaks",
+            "member_removed",
+            None,
+        ),
+        (
+            "type CounterOpts struct {\n    Name string\n    base.Opts\n}",
+            "may_break",
             "member_removed",
             None,
         ),
         (
             "type CounterOpts struct {\n    Help []string\n}",
+            "may_break",
             "signature_changed",
             Some("struct field Help []string"),
         ),
     ] {
         let answer = borrowed_field(old, new);
         let name = "example.org/lib/log.CounterOpts.Help";
-        assert_eq!(changes(&answer, "may_break"), [pair(name, change)]);
-        let shown = &answer["may_break"][0]["names"][0];
+        assert_eq!(changes(&answer, list), [pair(name, change)]);
+        let shown = &answer[list][0]["names"][0];
         assert_eq!(shown["before"], "struct field Help string");
         assert_eq!(shown["after"].as_str(), after);
     }
@@ -1518,16 +1526,391 @@ fn a_field_that_cannot_be_read_from_the_signature_is_a_gap() {
     for (before, after) in [
         ("type CounterOpts struct {\n    Name string\n}", old),
         ("type CounterOpts struct {\n    Help string", old),
-        (
-            "type CounterOpts struct {\n    Help string\n    In struct {\n        A int\n    }\n}",
-            old,
-        ),
+        ("type CounterOpts struct {\n    Help, Name string\n}", old),
         (old, "type CounterOpts int"),
     ] {
         let answer = borrowed_field(before, after);
         assert!(codes(&answer).contains(&"UNINDEXED_SYMBOL"), "{answer}");
         assert_eq!(repos(&answer, "no_break_found"), Vec::<String>::new());
     }
+}
+
+const FIELD: i32 = 15;
+
+/// `Config` with this body, and the field `Name` if `named`.
+fn config(v: &str, body: &str, named: bool) -> Code {
+    let text = format!("type Config struct {{\n{body}\n}}");
+    let code = Code::default().define(&go(v, "log/Config#"), STRUCT, &text);
+    let code = code.define(&go(v, "log/New()."), FUNC, "func New() *Config");
+    match named {
+        true => code.define(
+            &go(v, "log/Config#Name."),
+            FIELD,
+            "struct field Name string",
+        ),
+        false => code,
+    }
+}
+
+/// The list that a project is in which uses `Config.Name` and what else `code` says.
+fn list_of(old: Code, new: Code, code: Code) -> (String, Value) {
+    let app = code.uses("demo/app", &[&go("v1", "log/Config#Name.")]);
+    let answer = Case::new(old, new).project("demo/app", app).run();
+    let lists = ["breaks", "may_break", "not_checked", "no_break_found"];
+    let list = lists.into_iter().find(|l| !repos(&answer, l).is_empty());
+    (list.unwrap().to_string(), answer)
+}
+
+#[test]
+fn a_removed_field_breaks_a_project_unless_an_included_type_may_have_it() {
+    let named = || config("v1", "    Name string", true);
+    let base = |code: Code, body: &str| {
+        let text = format!("type Base struct {{\n{body}\n}}");
+        code.define(&go("v2", "log/Base#"), STRUCT, &text)
+    };
+    let label = go("v2", "log/Base#Name.");
+    for (new, list) in [
+        (config("v2", "    Label string", false), "breaks"),
+        // The included type is known, and has no such field either.
+        (
+            base(config("v2", "    *Base", false), "    A int"),
+            "breaks",
+        ),
+        (
+            base(config("v2", "    *Base", false), "    Name string"),
+            "may_break",
+        ),
+        (
+            base(config("v2", "    *Base", false), "    A int").define(
+                &label,
+                METHOD,
+                "func (Base).Name() string",
+            ),
+            "may_break",
+        ),
+        // Nothing is known about these.
+        (config("v2", "    *Base", false), "may_break"),
+        (
+            config("v2", "    other.Base \"yaml:\\\",inline\\\"\"", false),
+            "may_break",
+        ),
+        (config("v2", "    A, B int", false), "may_break"),
+        (
+            Code::default().define(&go("v2", "log/New()."), FUNC, "func New() int"),
+            "may_break",
+        ),
+    ] {
+        let (found, answer) = list_of(named(), new, Code::default());
+        assert_eq!(found, list, "{answer}");
+        let name = &answer[list][0]["names"][0];
+        assert_eq!(name["change"], "member_removed");
+        assert_eq!(name["certain"], list == "breaks");
+    }
+    let mut cut = config("v2", "    Label string", false);
+    cut.batch.symbol_meta[0].sig_truncated = true;
+    assert_eq!(list_of(named(), cut, Code::default()).0, "may_break");
+}
+
+#[test]
+fn a_skipped_library_file_can_give_a_type_a_method_only_if_it_names_both() {
+    let certain = |path: &str, package: &str, words: &[&str], flag: &str| {
+        let old = config("v1", "    Name string", true);
+        let mut new = Code::within("log/").define(&go("v2", "log/"), 35, "package log");
+        let body = "type Config struct{ Label string }";
+        new = new.define(&go("v2", "log/Config#"), STRUCT, body);
+        new = new.define(&go("v2", "log/New()."), FUNC, "func New() *Config");
+        new.batch.skipped_files.push(SkippedFileRecord {
+            path: path.into(),
+            package_name: package.into(),
+            identifiers: words.iter().map(|w| w.to_string()).collect(),
+            flags: vec![flag.into()],
+            ..SkippedFileRecord::default()
+        });
+        list_of(old, new, Code::default()).0 == "breaks"
+    };
+    let both = ["Config", "Name"];
+    assert!(!certain("log/a_windows.go", "log", &both, ""));
+    assert!(certain("log/a_windows.go", "log", &["Name"], ""));
+    assert!(certain("log/a_windows.go", "log", &["Config"], ""));
+    // A program and a test in the same folder are not part of the package.
+    assert!(certain("log/generate.go", "main", &both, ""));
+    assert!(certain("log/a_windows_test.go", "log", &both, ""));
+    // Not even its package is known.
+    assert!(!certain("log/a_windows.go", "", &both, ""));
+    assert!(!certain("log/a_windows.go", "", &[], "oversized_or_binary"));
+}
+
+#[test]
+fn a_removed_method_breaks_a_project_if_its_type_brings_no_others() {
+    let answer = |after: &str, kind: i32| {
+        let used = go("v1", "log/Time#Add().");
+        let old = Code::default()
+            .define(&go("v1", "log/Time#"), TYPE, "type Time int64")
+            .define(&used, METHOD, "func (Time).Add(d int) Time");
+        let new = Code::default().define(&go("v2", "log/Time#"), kind, after);
+        let app = Code::default().uses("demo/app", &[&used]);
+        Case::new(old, new).project("demo/app", app).run()
+    };
+    for (after, kind, list) in [
+        ("type Time int64", TYPE, "breaks"),
+        ("type Time other.Time", TYPE, "may_break"),
+        ("type Time interface{ Sub() }", INTERFACE, "breaks"),
+        ("type Time interface{ Clock }", INTERFACE, "may_break"),
+    ] {
+        let answer = answer(after, kind);
+        assert_eq!(repos(&answer, list), ["demo/app"], "{answer}");
+    }
+}
+
+#[test]
+fn a_removed_field_may_still_be_there_through_a_type_that_included_it() {
+    // `Outer` included `Config`, so `outer.Name` was `Config.Name`. Now it has its own.
+    let outer = |v: &str, body: &str, code: Code| {
+        let text = format!("type Outer struct {{\n{body}\n}}");
+        code.define(&go(v, "log/Outer#"), STRUCT, &text)
+    };
+    for (after, list) in [("    Name string", "may_break"), ("    *Config", "breaks")] {
+        let old = outer("v1", "    *Config", config("v1", "    Name string", true));
+        let new = outer("v2", after, config("v2", "    Label string", false));
+        let (found, answer) = list_of(old, new, Code::default());
+        assert_eq!(found, list, "{answer}");
+    }
+}
+
+#[test]
+fn a_type_of_the_project_can_get_a_removed_field_elsewhere() {
+    let own =
+        |name: &str| format!("scip:scip-go gomod example.org/app v1 `example.org/app`/{name}#");
+    let answer = |types: &[(&str, &str)]| {
+        let old = config("v1", "    Name string", true);
+        let mut code = Code::default();
+        for (name, body) in types {
+            let text = format!("type {name} struct {{\n{body}\n}}");
+            code = code.define(&own(name), STRUCT, &text);
+            let edge = code.batch.edges.last_mut().unwrap();
+            edge.dst = "file:demo/app//main.go".into();
+            edge.proof["path"] = json!("main.go");
+            code.batch.symbol_meta.last_mut().unwrap().def_file = edge.dst.clone();
+        }
+        list_of(old, config("v2", "    Label string", false), code).0
+    };
+    for (types, list) in [
+        (&[("App", "    log.Config\n    Port int")][..], "breaks"),
+        (&[("App", "    Other\n    Third")], "breaks"),
+        (&[("App", "    log.Config\n    Other")], "may_break"),
+        (
+            &[("App", "    Mid\n    Other"), ("Mid", "    *log.Config")],
+            "may_break",
+        ),
+        (&[("App", "    A, B int")], "may_break"),
+    ] {
+        assert_eq!(answer(types), list, "{types:?}");
+    }
+}
+
+#[test]
+fn a_removed_field_may_not_matter_if_the_project_now_gets_another_type() {
+    let now = |signature: &str| {
+        let text = "type Config struct {\n    Label string\n}";
+        Code::default()
+            .define(&go("v2", "log/Config#"), STRUCT, text)
+            .define(&go("v2", "log/New()."), FUNC, signature)
+    };
+    let uses_new = || Code::default().uses("demo/app", &[&go("v1", "log/New().")]);
+    for (signature, code, list) in [
+        ("func New() *Other", uses_new(), "may_break"),
+        // What the function takes makes no difference, or the project doesn't call it.
+        ("func New(level int) *Config", uses_new(), "breaks"),
+        ("func New() *Other", Code::default(), "breaks"),
+        ("var New int", uses_new(), "may_break"),
+        ("", uses_new(), "may_break"),
+    ] {
+        let old = config("v1", "    Name string", true);
+        let (found, answer) = list_of(old, now(signature), code);
+        assert_eq!(found, list, "{answer}");
+    }
+}
+
+/// `log.Level` with a method, under any name, and functions that mention it.
+fn level(v: &str, name: &str, method: &str) -> Code {
+    Code::default()
+        .define(&go(v, "log/"), 35, "package log")
+        .define(&go(v, "app/"), 35, "package app")
+        .define(
+            &go(v, &format!("log/{name}#")),
+            TYPE,
+            &format!("type {name} int"),
+        )
+        .define(
+            &go(v, &format!("log/{name}#Set().")),
+            METHOD,
+            &format!("func (*{name}).Set({method}) *{name}"),
+        )
+        .define(
+            &go(v, "log/New()."),
+            FUNC,
+            &format!("func New(l ...{name}) *{name}"),
+        )
+        .define(
+            &go(v, "app/Get()."),
+            FUNC,
+            &format!("func Get() map[string]log.{name}"),
+        )
+}
+
+#[test]
+fn a_renamed_type_breaks_only_the_projects_that_name_it() {
+    let used = ["log/New().", "log/Level#Set().", "app/Get()."].map(|n| go("v1", n));
+    let used: Vec<&str> = used.iter().map(String::as_str).collect();
+    let ty = go("v1", "log/Level#");
+    let answer = |new: Code| {
+        Case::new(level("v1", "Level", "s string"), new)
+            .project("demo/app", Code::default().uses("demo/app", &used))
+            .project("demo/names", Code::default().uses("demo/names", &[&ty]))
+            .run()
+    };
+    let renamed = answer(level("v2", "Severity", "s string"));
+    assert_eq!(repos(&renamed, "no_break_found"), ["demo/app"], "{renamed}");
+    assert_eq!(repos(&renamed, "breaks"), ["demo/names"], "{renamed}");
+    assert_eq!(renamed["coverage"], "indexed_scope");
+
+    let other = |v: &str| go(v, "log/Other#");
+    let twin = |code: Code, v: &str| {
+        let code = code.define(&other(v), TYPE, "type Other int");
+        let set = go(v, "log/Other#Set().");
+        code.define(&set, METHOD, "func (*Other).Set(s string) *Other")
+    };
+    let from = |old: Code| {
+        Case::new(old, level("v2", "Severity", "s string"))
+            .project("demo/app", Code::default().uses("demo/app", &used))
+            .run()
+    };
+    let mut cut = level("v1", "Level", "s string");
+    cut.batch.symbol_meta[2].sig_truncated = true;
+    assert_eq!(repos(&from(cut), "may_break"), ["demo/app"]);
+    // Either of the two could have the new name.
+    let two = from(twin(level("v1", "Level", "s string"), "v1"));
+    assert_eq!(repos(&two, "may_break"), ["demo/app"], "{two}");
+    // A type that looks the same but is still there has nothing to do with it.
+    let new = twin(level("v2", "Severity", "s string"), "v2");
+    let both = Case::new(twin(level("v1", "Level", "s string"), "v1"), new)
+        .project("demo/app", Code::default().uses("demo/app", &used))
+        .run();
+    assert_eq!(repos(&both, "no_break_found"), ["demo/app"], "{both}");
+    for new in [
+        // More changed than the name.
+        level("v2", "Severity", "s int"),
+        level("v2", "Severity", "s string").define(
+            &go("v2", "log/Severity#Get()."),
+            METHOD,
+            "func (Severity).Get()",
+        ),
+        // Either of the two could be the old one.
+        level("v2", "Severity", "s string")
+            .define(&other("v2"), TYPE, "type Other int")
+            .define(
+                &go("v2", "log/Other#Set()."),
+                METHOD,
+                "func (*Other).Set(s string) *Other",
+            ),
+    ] {
+        let answer = answer(new);
+        assert_eq!(repos(&answer, "may_break"), ["demo/app"], "{answer}");
+        assert_eq!(repos(&answer, "breaks"), ["demo/names"], "{answer}");
+    }
+}
+
+#[test]
+fn a_type_can_include_one_that_got_another_name() {
+    let file = |v: &str, name: &str| {
+        let text = format!("type File struct{{ {name} }}");
+        let code = level(v, name, "s string").define(&go(v, "log/File#"), STRUCT, &text);
+        code.includes(&go(v, &format!("log/{name}#")))
+    };
+    let app = Code::default().uses("demo/app", &[&go("v1", "log/File#")]);
+    let answer = Case::new(file("v1", "Level"), file("v2", "Severity"))
+        .project("demo/app", app)
+        .run();
+    assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
+}
+
+#[test]
+fn a_type_that_moved_or_includes_another_is_not_a_renamed_one() {
+    let used = go("v1", "log/New().");
+    let answer = |old: Code, new: Code| {
+        let get = |code: Code, v: &str, ty: &str| {
+            let signature = format!("func New() *{ty}");
+            code.define(&go(v, "log/New()."), FUNC, &signature)
+        };
+        let app = Code::default().uses("demo/app", &[&used]);
+        let case = Case::new(get(old, "v1", "Level"), get(new, "v2", "Severity"));
+        let answer = case.project("demo/app", app).run();
+        repos(&answer, "no_break_found") == ["demo/app"]
+    };
+    let ty = |v: &str, name: &str, other: &str| {
+        let text = format!("type {} struct{{ base.Base }}", &name[4..name.len() - 1]);
+        let code = Code::default().define(&go(v, name), STRUCT, &text);
+        code.includes(&go(v, other))
+    };
+    let old = || ty("v1", "log/Level#", "base/Base#");
+    assert!(answer(old(), ty("v2", "log/Severity#", "base/Base#")));
+    assert!(!answer(old(), ty("v2", "app/Severity#", "base/Base#")));
+    // `base` is another package now.
+    assert!(!answer(old(), ty("v2", "log/Severity#", "x/Base#")));
+}
+
+#[test]
+fn a_skipped_library_file_can_give_a_type_a_borrowed_field_as_a_method() {
+    let list = |words: &[&str], gaps: Value| {
+        let opts = |v: &str, body: &str| {
+            let text = format!("type CounterOpts struct{{ {body} }}");
+            Code::within("log/").define(&go(v, "log/CounterOpts#"), STRUCT, &text)
+        };
+        let mut new = opts("v2", "Name string");
+        new.batch.skipped_files.push(SkippedFileRecord {
+            path: "log/a_windows.go".into(),
+            identifiers: words.iter().map(|w| w.to_string()).collect(),
+            ..SkippedFileRecord::default()
+        });
+        let app = Code::default().uses("demo/app", &[&go("v1", "log/CounterOpts#Help.")]);
+        let case = Case::new(opts("v1", "Name string; Help string"), new);
+        let mut case = case.project("demo/app", app);
+        case.targets[0]["gaps"] = gaps;
+        let answer = case.run();
+        repos(&answer, "breaks") == ["demo/app"]
+    };
+    assert!(list(&["Help"], json!([])));
+    assert!(!list(&["Help", "CounterOpts"], json!([])));
+    // Something is missing from the map of the new version.
+    let gap = json!([{"code": "MISSING", "target": "demo/lib", "detail": "x"}]);
+    assert!(!list(&["Help"], gap));
+}
+
+#[test]
+fn types_can_include_each_other() {
+    let base = |v: &str| {
+        let code = config(v, "    *Base", v == "v1");
+        code.define(&go(v, "log/Base#"), STRUCT, "type Base struct{ *Config }")
+    };
+    let (list, answer) = list_of(base("v1"), base("v2"), Code::default());
+    assert_eq!(list, "breaks", "{answer}");
+}
+
+#[test]
+fn an_included_type_can_have_text_after_it() {
+    let code = |v: &str| {
+        let (file, field) = (go(v, "log/File#"), go(v, "log/File#Base."));
+        let text = "type File struct {\n    Base \"yaml:\\\",inline\\\"\"\n}";
+        Code::default()
+            .define(&go(v, "log/Base#"), STRUCT, "type Base struct{ A int }")
+            .define(&file, STRUCT, text)
+            .define(&field, FIELD, "struct field Base Base")
+    };
+    let close = go("v1", "log/Base#Close().");
+    let old = code("v1").define(&close, METHOD, "func (Base).Close() error");
+    let answer = unnamed_type(old, code("v2"));
+    let open = pair("example.org/lib/log.Open", "uses_changed_type");
+    assert_eq!(changes(&answer, "may_break"), [open]);
 }
 
 #[test]
