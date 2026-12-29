@@ -1420,3 +1420,25 @@ fn outside_go_each_package_keeps_its_own_copy() {
     let answer = case.run();
     assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
 }
+
+#[test]
+fn a_changed_name_in_a_library_that_moves_along_may_break() {
+    let mut case = dep_case("v1.9.0", "v1.10.0");
+    let names = ["api/Gone().", "api/Other()."];
+    let api = |v: &str, signature: &str| {
+        let code = Code::default().define(&dep(v, names[0]), FUNC, signature);
+        code.define(&dep(v, names[1]), FUNC, signature)
+    };
+    load_dep(&case, DEP_OLD, api("v1.9.0", "func(int)"));
+    load_dep(&case, DEP_NEW, api("v1.10.0", "func(string)"));
+    let [gone, other] = names.map(|name| dep("v1.9.0", name));
+    let app = Code::default().uses("demo/app", &[&go("v1", "log/Keep()."), &gone, &other]);
+    case.batches.insert("demo/app".into(), app.batch);
+    let answer = case.run();
+    assert_eq!(changes(&answer, "may_break").len(), 2, "{answer}");
+    assert_eq!(answer["truncated"], false);
+
+    let answer = case.ask(1, &AuthorizedScope::unrestricted_local());
+    assert_eq!(changes(&answer, "may_break").len(), 1, "{answer}");
+    assert_eq!(answer["truncated"], true);
+}
