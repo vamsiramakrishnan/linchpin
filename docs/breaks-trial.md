@@ -40,7 +40,7 @@ This was the third round. The first two are why the numbers are what they are.
 
 No round had a missed break or a wrong entry in `breaks`.
 
-Two things went wrong on the way. In the second round, the tool that renames things changed a file that all projects share, so we threw away the answers for `client_golang` and ran the same edits again. In the third, the disk was nearly full after 37 of the 40 edits to `client_golang`. We ran the last 3, already drawn, after making room.
+Two things went wrong on the way. In the second round, the tool that renames things changed a file that all projects share, so we threw away the answers for `client_golang` and ran the same edits again. That time we also loaded the older releases that some projects use, as `linchpin load` does. Our test copies had been missing them. In the third, the disk was nearly full after 37 of the 40 edits to `client_golang`. We ran the last 3, already drawn, after making room.
 
 ## What this doesn't show
 
