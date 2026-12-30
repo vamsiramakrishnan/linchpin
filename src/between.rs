@@ -183,26 +183,19 @@ impl Libraries {
     pub(crate) fn between(&self, report: &str, jobs: usize) -> Vec<Between> {
         let all = packages(report);
         let is_shared = |p: &Package| self.shared.contains(&p.module);
-        let mut reaches: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for (path, _) in all.iter().filter(|(_, p)| is_shared(p)) {
-            reaches.entry(path).or_default().insert(path);
-        }
         let mut importers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (path, package) in &all {
             for import in &package.imports {
                 importers.entry(import).or_default().push(path);
             }
         }
-        // Pass on what a package reaches to those that import it, until nothing is new.
-        let mut open: Vec<&str> = reaches.keys().copied().collect();
-        while let Some(path) = open.pop() {
-            let passed = reaches.get(path).cloned().unwrap_or_default();
-            for importer in importers.get(path).into_iter().flatten() {
-                let known = reaches.entry(importer).or_default();
-                let before = known.len();
-                known.extend(&passed);
-                if known.len() > before {
-                    open.push(importer);
+        // What each package reaches, itself included if it belongs to a loaded repository.
+        let mut reaches: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (shared, _) in all.iter().filter(|(_, p)| is_shared(p)) {
+            let mut open = vec![shared.as_str()];
+            while let Some(path) = open.pop() {
+                if reaches.entry(path).or_default().insert(shared) {
+                    open.extend(importers.get(path).into_iter().flatten());
                 }
             }
         }

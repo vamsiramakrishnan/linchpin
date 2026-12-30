@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 const KEEP_BYTES: usize = 256 * 1024;
 /// For output that Linchpin reads itself. Go's list of what a large project uses takes megabytes.
-const KEEP_RAW_BYTES: usize = 64 * 1024 * 1024;
+const KEEP_RAW_BYTES: usize = 1 << 24;
 const TAIL_BYTES: usize = 4096;
 const ENV_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -254,16 +254,9 @@ impl BoundedRedactor {
 
     fn push_tail(&mut self, bytes: &[u8]) {
         self.redacted_bytes = self.redacted_bytes.saturating_add(bytes.len());
-        if bytes.len() >= self.keep {
-            self.tail.clear();
-            self.tail.extend(&bytes[bytes.len() - self.keep..]);
-        } else {
-            let excess = (self.tail.len() + bytes.len()).saturating_sub(self.keep);
-            if excess > 0 {
-                self.tail.drain(..excess);
-            }
-            self.tail.extend(bytes);
-        }
+        self.tail.extend(bytes);
+        let excess = self.tail.len().saturating_sub(self.keep);
+        self.tail.drain(..excess);
     }
 
     fn push_deque_capped(d: &mut VecDeque<u8>, bytes: &[u8]) {
@@ -651,9 +644,8 @@ fn run_program(
     }
     let keep = limit(raw);
     let truncated = raw_total > keep || red_total > keep;
-    if output.len() > keep {
-        output.drain(..output.len() - keep);
-    }
+    let excess = output.len().saturating_sub(keep);
+    output.drain(..excess);
     if truncated {
         let mut keep_start = 0;
         while keep_start < output.len() && (output[keep_start] & 0xC0) == 0x80 {
