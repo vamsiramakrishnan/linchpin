@@ -27,6 +27,7 @@ pub mod repos;
 pub mod runtime;
 pub mod scip;
 pub mod search;
+mod settle;
 pub mod store;
 pub mod supply;
 pub mod syntax;

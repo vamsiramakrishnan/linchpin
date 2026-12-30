@@ -68,7 +68,7 @@ const MAP_FORMAT: u32 = 2;
 /// Makes `go list` print one line for each package that has a problem: its folder, its name, the
 /// package it was built to test, if any, then why. If the problem is with the package itself, a
 /// line follows for each pattern of files it embeds.
-const PROBLEMS: &str = concat!(
+pub(crate) const PROBLEMS: &str = concat!(
     r#"{{if or .Error .DepsErrors}}problem{{"\t"}}{{.Dir}}{{"\t"}}{{.ImportPath}}{{"\t"}}{{.ForTest}}"#,
     r#"{{with .Error}}{{"\t"}}{{printf "%q" .Err}}{{end}}"#,
     r#"{{range .DepsErrors}}{{"\t"}}{{printf "%q" .Err}}{{end}}{{end}}"#,
@@ -540,7 +540,7 @@ impl<'a> Workshop<'a> {
 
     /// Makes Go act as if there were an empty file at each of these paths. Returns the list that
     /// Go reads, and the setting that points to it. Nothing is written to the paths themselves.
-    fn stand_in(
+    pub(crate) fn stand_in(
         &self,
         paths: &BTreeSet<PathBuf>,
         key: &str,
@@ -563,7 +563,7 @@ impl<'a> Workshop<'a> {
 /// Files that a package embeds and that are not there, often because a build step makes them, such
 /// as the pages of a web app. Go refuses the package and every package that uses it. What is in
 /// the files makes no difference to a map.
-fn missing_embeds(report: &str, dir: &Path) -> BTreeSet<PathBuf> {
+pub(crate) fn missing_embeds(report: &str, dir: &Path) -> BTreeSet<PathBuf> {
     let mut missing = BTreeSet::new();
     for line in report.lines() {
         let fields = line
@@ -686,7 +686,7 @@ fn go_tag(module: &Module, version: &str) -> String {
 }
 
 /// Every Go module under `dir` that has Go code: its folder, and its name.
-fn go_modules(dir: &Path) -> Result<Vec<(String, String)>> {
+pub(crate) fn go_modules(dir: &Path) -> Result<Vec<(String, String)>> {
     let mut modules: BTreeMap<String, String> = BTreeMap::new();
     let mut with_code = BTreeSet::new();
     let mut stack = vec![(String::new(), None::<String>)];

@@ -219,6 +219,9 @@ enum Commands {
         /// Where scip-go is, if it isn't in the usual places
         #[arg(long)]
         scip_go: Option<PathBuf>,
+        /// Don't compile the repositories where names and signatures leave a doubt
+        #[arg(long)]
+        no_compile: bool,
         /// Exit with 3 if something couldn't be checked
         #[arg(long)]
         require_complete: bool,
@@ -654,6 +657,7 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
             limit,
             timeout,
             scip_go,
+            no_compile,
             require_complete,
         } => {
             strict = require_complete;
@@ -664,6 +668,7 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
                 limit,
                 timeout_secs: timeout,
                 scip_go,
+                compile: !no_compile,
             };
             breaks(open_store_readonly()?.as_ref(), &options, scope)?
         }

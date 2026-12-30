@@ -191,11 +191,11 @@ fn it_reads_the_calls_of_a_function_whose_arguments_changed() {
     world.commit("a/other", &[user("ex.org/other", &call("Calc"))]);
     world.load(&["./a/lib", "./a/one", "./a/other"]);
     world.write("a/lib", &[lib(&["Calc(a int, b int)"])]);
-    let answer = breaks(&world, &["a/lib"]);
+    let answer = breaks(&world, &["a/lib", "--no-compile"]);
     assert_eq!(repos(&answer, "breaks"), ["a/one"], "{answer}");
     assert_eq!(repos(&answer, "may_break"), ["a/other"]);
     world.write("a/lib", &[lib(&["Calc(a int, more ...int)"])]);
-    let answer = breaks(&world, &["a/lib"]);
+    let answer = breaks(&world, &["a/lib", "--no-compile"]);
     assert_eq!(repos(&answer, "no_break_found"), ["a/one"], "{answer}");
     assert_eq!(repos(&answer, "may_break"), ["a/other"]);
 }
@@ -388,7 +388,7 @@ fn code_that_does_not_compile_yet_is_said_and_never_called_fine() {
     // The map may have left out something that the code defines.
     code += "func Calc() {}\n";
     fs::write(world.path("a/lib/a.go"), code).unwrap();
-    let answer = breaks(&world, &["a/lib"]);
+    let answer = breaks(&world, &["a/lib", "--no-compile"]);
     assert_eq!(repos(&answer, "breaks"), Vec::<&str>::new(), "{answer}");
     assert_eq!(repos(&answer, "may_break"), ["a/app"]);
 

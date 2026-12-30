@@ -153,7 +153,7 @@ For a Go library that you loaded with `linchpin load`, change some code and run 
 linchpin breaks --view main
 ```
 
-`breaks` lists the repositories that stop compiling because of your edit, with the file and line. `may_break` lists the ones to compile first. The [reference](reference.md#who-does-my-edit-break) explains the rest.
+`breaks` lists the repositories that stop compiling because of your edit, with the file and line. Where the names and signatures leave a doubt, it compiles the repository, which can take a few minutes the first time. `may_break` lists what it couldn't settle. The [reference](reference.md#who-does-my-edit-break) explains the rest.
 
 ## 5. Stop a build when the list isn't complete
 

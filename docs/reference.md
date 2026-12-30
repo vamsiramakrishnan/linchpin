@@ -87,14 +87,14 @@ Edit a Go library, then run this in its folder:
 linchpin breaks --view main
 ```
 
-Linchpin maps the files as they are now, committed or not, and compares them with the version you loaded. Then it looks at how each loaded repository uses the names you changed. It doesn't touch your folder, its `.git` or the loaded data. It needs Git, Go and `scip-go`, as `load` does, and the library must be one you loaded with `load`.
+Linchpin maps the files as they are now, committed or not, and compares them with the version you loaded. Then it looks at how each loaded repository uses the names you changed. If that leaves a doubt about a repository, Linchpin compiles it with your version. It doesn't touch your folder, its `.git` or the loaded data. It needs Git, Go and `scip-go`, as `load` does, and the library must be one you loaded with `load`.
 
 | List | What it means |
 | --- | --- |
-| `breaks` | Uses something your edit removed or renamed, or calls a function with arguments that no longer fit. It stops compiling when it moves to your version. |
-| `may_break` | Uses something your edit changed, such as a function's arguments, or a removed field that could still come from somewhere else. Compile it to be sure. |
+| `breaks` | Uses something your edit removed or renamed, or calls a function with arguments that no longer fit. It stops compiling when it moves to your version. If it took a compile to find out, `errors` has the first five messages and `error_count` counts them all. |
+| `may_break` | Uses something your edit changed, and compiling it here gave no answer. `not_settled` says why. |
 | `not_checked` | Something was missing. `gaps` says what. |
-| `no_break_found` | Nothing it uses changed in a way that matters. If you rename a type and change nothing else about it, that includes projects that use the type but never write its name. |
+| `no_break_found` | Nothing it uses changed in a way that matters. If you rename a type and change nothing else about it, that includes projects that use the type but never write its name. With `compiled`, there was a doubt and all of it compiles with your version. |
 | `already_breaks` | It uses an older version and doesn't compile with the one you loaded. Your edit adds nothing to that. |
 | `may_already_break` | The same, but only a compile would show whether it breaks. |
 
@@ -102,9 +102,11 @@ Each entry has the names, with up to five places per name. `changed_before` list
 
 Add `--require-complete` to exit with 3 when something couldn't be checked. Use `--repo` if several loaded repositories have the same Go module. If your edit also moves the library to another version of a loaded repository, Linchpin says so in `gaps` instead of guessing what that does.
 
-If you change what a function takes or returns, Linchpin reads each call in the other repositories. A new required argument breaks every caller. An optional one at the end breaks nobody who only calls the function. For a method, the callers can be fine while the type no longer fits an interface somewhere, so an optional argument there stays `may_break`.
+If you change what a function takes or returns, Linchpin reads each call in the other repositories. A new required argument breaks every caller. An optional one at the end breaks nobody who only calls the function. For a method, the callers can be fine while the type no longer fits an interface somewhere. That is a doubt, and it takes a compile.
 
-Linchpin compares names and signatures. It doesn't compile the other repositories, and it can't see a change in what a function does. If others changed the library since you loaded it and your folder has their changes, those count too. Run `load` again first to see only yours. We [compared it with the Go compiler](breaks-trial.md) on 80 edits to two libraries.
+Only the repositories in doubt are compiled, their tests included, from the files that `load` keeps. Go may download modules they need. The first compile of a large repository can take minutes. After that Go reuses what it built. `--timeout` limits the time, and `--no-compile` leaves the doubts as they are. Go compiles only the files meant for your computer. If a repository has others that the change may affect, such as files for Windows, it isn't cleared. Nothing is compiled for a caller who may not read every repository.
+
+Linchpin can't see a change in what a function does. If others changed the library since you loaded it and your folder has their changes, those count too. Run `load` again first to see only yours. We [compared it with the Go compiler](breaks-trial.md) on 80 edits to two libraries.
 
 ## Which consumers might stop compiling?
 

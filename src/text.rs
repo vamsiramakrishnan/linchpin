@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 /// Larger files are left out, and counted.
@@ -309,6 +309,31 @@ pub(crate) fn read_files(
     });
     let found: Result<Vec<_>> = found.into_iter().collect();
     Ok(found?.into_iter().flatten().collect())
+}
+
+/// Write the text files of a commit under `to`. False if no text was loaded for it.
+pub(crate) fn write_files(store: &dyn Store, repo: &str, commit: &str, to: &Path) -> Result<bool> {
+    if store.text(repo, commit)?.is_none() {
+        return Ok(false);
+    }
+    let pieces = store.text_candidates(repo, commit, &[])?;
+    let done = in_parallel(&pieces, cores(), |sha256| -> Result<()> {
+        let raw = zstd::bulk::decompress(&store.text_piece(sha256)?, MAX_PIECE_BYTES);
+        for [path, text] in fields(&raw.map_err(broken)?)?.as_chunks().0 {
+            let parts = Path::new(path).components();
+            if !parts.into_iter().all(|p| matches!(p, Component::Normal(_))) {
+                return Err(broken(format!("{path} is not inside the repository")));
+            }
+            let file = to.join(path);
+            if let Some(folder) = file.parent() {
+                fs::create_dir_all(folder)?;
+            }
+            fs::write(file, text)?;
+        }
+        Ok(())
+    });
+    done.into_iter().collect::<Result<()>>()?;
+    Ok(true)
 }
 
 /// Find lines of text in the repositories of a view. This finds places to look at. It proves
