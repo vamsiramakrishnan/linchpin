@@ -2,7 +2,7 @@
 
 use linchpin::auth::AuthorizedScope;
 use linchpin::breaks::breaks;
-use linchpin::model::{symbol_join_key, Batch, Edge, SkippedFileRecord, SymbolMeta};
+use linchpin::model::{symbol_join_key, Batch, Between, Edge, SkippedFileRecord, SymbolMeta};
 use linchpin::store::{SQLiteStore, Store};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -160,7 +160,9 @@ impl Case {
         self.pinned(repo, code, json!({"demo/lib": OLD}))
     }
 
-    fn pinned(mut self, repo: &str, code: Code, pins: Value) -> Self {
+    fn pinned(mut self, repo: &str, mut code: Code, pins: Value) -> Self {
+        // Unless a test says otherwise, the project uses no other library.
+        code.batch.between.get_or_insert_default();
         self.targets.push(row(repo, APP, repo, pins));
         self.batches.insert(repo.into(), code.batch);
         self
@@ -1472,7 +1474,8 @@ fn a_library_that_moves_along_but_is_not_loaded_is_a_gap() {
 fn a_library_the_project_does_not_use_does_not_matter() {
     let mut case = dep_case("v1.9.0", "v1.10.0");
     dep_maps(&case, "v1.9.0", "v1.10.0");
-    let app = Code::default().uses("demo/app", &[&go("v1", "log/Keep().")]);
+    let mut app = Code::default().uses("demo/app", &[&go("v1", "log/Keep().")]);
+    app.batch.between = Some(Vec::new());
     case.batches.insert("demo/app".into(), app.batch);
     let answer = case.run();
     assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
@@ -2442,4 +2445,213 @@ fn only_compiler_maps_count_as_searched() {
     assert_eq!(answer["results"].as_array().unwrap().len(), 1, "{answer}");
     assert_eq!(answer["checked"]["maps"], 2, "{answer}");
     assert_eq!(answer["checked"]["repositories"], 2, "{answer}");
+}
+
+/// A package of another library that the project uses. It reaches the changed library.
+fn between(library: &str, named: Value, members: Value) -> Between {
+    serde_json::from_value(json!({
+        "library": library, "version": "v3", "package": format!("{library}/p"),
+        "reaches": ["example.org/lib/log"], "named": named, "members": members,
+        "loose": {}, "unread": [],
+    }))
+    .unwrap()
+}
+
+fn named(name: &str, sure: bool, call: Value) -> Value {
+    json!({
+        "package": "example.org/lib/log", "name": name, "sure": sure, "call": call,
+        "at": {"file": "w.go", "line": 7},
+    })
+}
+
+fn called(arguments: Value) -> Value {
+    json!({"arguments": arguments, "spread": false, "result": "Dropped"})
+}
+
+/// A project that uses only `Keep`, along with these libraries. The new version of the library
+/// has no `Gone` and no field `Lost`, `Ask` takes another argument, and `Fit` can take more.
+fn through(libraries: Vec<Between>) -> Case {
+    let version = |v: &str, ask: &str, fit: &str| {
+        Code::default()
+            .define(&go(v, "log/Keep()."), FUNC, "func Keep()")
+            .define(&go(v, "log/Ask()."), FUNC, ask)
+            .define(&go(v, "log/Fit()."), FUNC, fit)
+            .define(&go(v, "log/Box#"), STRUCT, "type Box struct")
+    };
+    let old = version("v1", "func Ask(a int)", "func Fit()")
+        .define(&go("v1", "log/Box#Lost."), 15, "struct field Lost int")
+        .define(&go("v1", "log/Gone()."), FUNC, "func Gone()")
+        .define(&go("v1", "log/gone()."), FUNC, "func gone()");
+    let mut app = Code::default().uses("demo/app", &[&go("v1", "log/Keep().")]);
+    app.batch.between = Some(libraries);
+    let new = version("v2", "func Ask(a int, b int)", "func Fit(more ...int)");
+    Case::new(old, new).project("demo/app", app)
+}
+
+#[test]
+fn how_a_library_in_between_uses_a_name_decides_whether_it_breaks() {
+    let one = |used: Value| through(vec![between("ex.org/w", json!([used]), json!({}))]).run();
+    for (used, list) in [
+        (named("Gone", true, Value::Null), "breaks"),
+        (named("Gone", false, Value::Null), "may_break"),
+        (named("gone", true, Value::Null), "no_break_found"),
+        (named("Keep", true, Value::Null), "no_break_found"),
+        (named("Ask", true, called(json!(1))), "breaks"),
+        (named("Ask", false, called(json!(1))), "may_break"),
+        (named("Fit", true, called(json!(0))), "no_break_found"),
+        (named("Fit", false, called(json!(0))), "no_break_found"),
+        (named("Fit", true, Value::Null), "may_break"),
+        (named("Ask", true, Value::Null), "may_break"),
+    ] {
+        let answer = one(used.clone());
+        assert_eq!(repos(&answer, list), ["demo/app"], "{used}: {answer}");
+    }
+    let mut elsewhere = named("Gone", true, Value::Null);
+    elsewhere["package"] = json!("example.org/lib/other");
+    assert_eq!(repos(&one(elsewhere), "no_break_found"), ["demo/app"]);
+
+    // One good call doesn't make up for another use that is in doubt.
+    let calls = json!([
+        named("Fit", true, called(json!(0))),
+        named("Fit", true, Value::Null),
+    ]);
+    let answer = through(vec![between("ex.org/w", calls, json!({}))]).run();
+    assert_eq!(repos(&answer, "may_break"), ["demo/app"], "{answer}");
+}
+
+#[test]
+fn a_member_or_an_unread_file_in_between_is_only_a_doubt() {
+    let members = json!({"Lost": {"file": "w.go", "line": 9}});
+    let answer = through(vec![between("ex.org/w", json!([]), members)]).run();
+    assert_eq!(
+        changes(&answer, "may_break"),
+        [pair("example.org/lib/log.Box.Lost", "member_removed")]
+    );
+    let through_it = &answer["may_break"][0]["names"][0]["through"][0];
+    assert_eq!(through_it["used_at"], json!({"file": "w.go", "line": 9}));
+
+    let mut unread = between("ex.org/w", json!([]), json!({}));
+    unread.unread.push("w.go".into());
+    let answer = through(vec![unread.clone()]).run();
+    assert_eq!(repos(&answer, "may_break"), ["demo/app"], "{answer}");
+    // It can only matter if it can reach the library.
+    unread.reaches = vec!["example.org/lib/other".into()];
+    let answer = through(vec![unread.clone()]).run();
+    assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
+
+    // Of a file that can't be understood, the names in it are still known.
+    let mut loose = between("ex.org/w", json!([]), json!({}));
+    let place = |line| serde_json::from_value(json!({"file": "w.go", "line": line})).unwrap();
+    loose.loose = BTreeMap::from([("Keep".into(), place(3))]);
+    let answer = through(vec![loose.clone()]).run();
+    assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
+    loose.loose.insert("Gone".into(), place(4));
+    let answer = through(vec![loose]).run();
+    assert_eq!(
+        changes(&answer, "may_break"),
+        [pair("example.org/lib/log.Gone", "removed")]
+    );
+}
+
+#[test]
+fn the_library_itself_is_not_in_between_and_the_surest_use_is_shown_first() {
+    let gone = |sure| json!([named("Gone", sure, Value::Null)]);
+    let own = between("example.org/lib", gone(true), json!({}));
+    let answer = through(vec![own]).run();
+    assert_eq!(repos(&answer, "no_break_found"), ["demo/app"], "{answer}");
+
+    let answer = through(vec![
+        between("ex.org/a", gone(false), json!({})),
+        between("ex.org/b", gone(false), json!({})),
+        between("ex.org/b", gone(true), json!({})),
+    ])
+    .run();
+    let shown = &answer["breaks"][0]["names"][0]["through"];
+    let shown: Vec<_> = shown.as_array().unwrap().iter().collect();
+    let shown: Vec<_> = shown
+        .iter()
+        .map(|t| (&t["library"], &t["certain"]))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (&json!("ex.org/b"), &json!(true)),
+            (&json!("ex.org/a"), &json!(false))
+        ]
+    );
+}
+
+#[test]
+fn many_uses_in_between_count_towards_the_limit() {
+    let uses = json!([
+        named("Gone", true, Value::Null),
+        named("Ask", true, called(json!(1))),
+    ]);
+    let case = through(vec![between("ex.org/w", uses, json!({}))]);
+    case.publish();
+    let answer = case.ask(1, &AuthorizedScope::unrestricted_local());
+    assert_eq!(changes(&answer, "breaks").len(), 1);
+    assert_eq!(answer["truncated"], true);
+    let answer = case.ask(2, &AuthorizedScope::unrestricted_local());
+    assert_eq!(changes(&answer, "breaks").len(), 2);
+    assert_eq!(answer["truncated"], false);
+}
+
+#[test]
+fn a_library_in_between_that_moves_along_is_only_a_doubt() {
+    let stay = |v: &str| Code::default().define(&dep(v, "api/Stay()."), FUNC, "func Stay()");
+    let gone = go("v1", "log/Gone().");
+    let old = Code::default()
+        .define(&go("v1", "log/Keep()."), FUNC, "func Keep()")
+        .define(&gone, FUNC, "func Gone()");
+    let new = Code::default()
+        .define(&go("v2", "log/Keep()."), FUNC, "func Keep()")
+        .uses("demo/lib", &[&dep("v1.10.0", "api/Stay().")]);
+    let uses = json!([named("Gone", true, Value::Null)]);
+    let mut app = Code::default().uses(
+        "demo/app",
+        &[&go("v1", "log/Keep()."), &dep("v1.9.0", "api/Stay().")],
+    );
+    app.batch.between = Some(vec![between("example.org/dep", uses, json!({}))]);
+    let pins = json!({"demo/lib": OLD, "demo/dep": DEP_OLD});
+    let mut case = Case::new(old, new).pinned("demo/app", app, pins);
+    case.targets[0]["pins"] = json!({"demo/dep": DEP_NEW});
+    load_dep(&case, DEP_OLD, stay("v1.9.0"));
+    load_dep(&case, DEP_NEW, stay("v1.10.0"));
+    let answer = case.run();
+    assert_eq!(repos(&answer, "may_break"), ["demo/app"], "{answer}");
+}
+
+#[test]
+fn a_library_in_between_is_not_shown_to_those_who_may_not_read_it() {
+    let uses = json!([named("Gone", true, Value::Null)]);
+    let mut case = through(vec![between("ex.org/secret", uses, json!({}))]);
+    let mut secret = row("demo/secret", APP, "secret", json!({}));
+    secret["go_module"] = json!("ex.org/secret");
+    case.targets.push(secret);
+    case.batches.insert("secret".into(), Code::default().batch);
+    case.publish();
+    let some = BTreeSet::from(["demo/lib".into(), "demo/app".into()]);
+    let some = AuthorizedScope::from_repos(some);
+    let answer = case.ask(500, &some);
+    assert!(!answer.to_string().contains("secret"), "{answer}");
+    assert_eq!(repos(&answer, "not_checked"), ["demo/app"], "{answer}");
+    assert!(codes(&answer).contains(&"UNVERIFIED_BINDING"), "{answer}");
+    let answer = case.ask(500, &AuthorizedScope::unrestricted_local());
+    assert_eq!(repos(&answer, "breaks"), ["demo/app"], "{answer}");
+}
+
+#[test]
+fn a_library_that_comes_through_another_one_can_move_others_along() {
+    let mut case = dep_case("v1.9.0", "v1.10.0");
+    dep_maps(&case, "v1.9.0", "v1.10.0");
+    // It doesn't use the changed library itself, only `Gone` of the one that moves along.
+    let mut app = Code::default().uses("demo/app", &[&dep("v1.9.0", "api/Gone().")]);
+    app.batch.between = Some(Vec::new());
+    case.batches.insert("demo/app".into(), app.batch);
+    let answer = case.run();
+    assert_eq!(
+        changes(&answer, "breaks"),
+        [pair("example.org/dep/api.Gone", "removed")]
+    );
 }

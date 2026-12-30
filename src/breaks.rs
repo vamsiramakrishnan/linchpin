@@ -14,8 +14,9 @@ use crate::facts::FactFile;
 use crate::go_signature::{body, included_name, is_plain, with_any, Function};
 use crate::go_use::{still_compiles, Source};
 use crate::model::{
-    parse_scip_symbol, repo_id, split_file_id, symbol_join_key, symbol_package_key, Edge,
-    EpistemicCoverage, Gap, PackageKey, PackageVersionsMap, Result, SkippedFileRecord, SymbolMeta,
+    parse_scip_symbol, repo_id, split_file_id, symbol_join_key, symbol_package_key, Between, Edge,
+    EpistemicCoverage, Gap, PackageKey, PackageVersionsMap, Place, Result, SkippedFileRecord,
+    SymbolMeta,
 };
 use crate::parallel::{cores, in_parallel};
 use crate::store::Store;
@@ -996,6 +997,148 @@ fn readable(symbol: &str) -> String {
     }
 }
 
+/// How a library between a project and the changed repository uses a changed name: where it does,
+/// and whether that surely breaks it. None if it doesn't, or if its calls still compile.
+fn library_use<'a>(
+    library: &'a Between,
+    difference: &Difference,
+    name: &str,
+) -> Option<(Option<&'a Place>, bool)> {
+    let (ident, member, package) = scip_symbol_ident_and_role(name);
+    if !package && !go_is_exported(&ident) {
+        return None;
+    }
+    let path = go_pkg_of(name);
+    if !library.reaches.contains(&path) {
+        return None;
+    }
+    // The end of a name says little about a package, so then any such file counts.
+    let mut loose = library
+        .loose
+        .iter()
+        .filter(|(n, _)| package || **n == ident);
+    let loose = loose.next().map(|(_, at)| (Some(at), false));
+    let unread = loose.or((!library.unread.is_empty()).then_some((None, false)));
+    if member {
+        let place = library.members.get(&ident).map(|at| (Some(at), false));
+        return place.or(unread);
+    }
+    let ident = if package { "" } else { ident.as_str() };
+    let uses = library.named.iter();
+    let uses: Vec<_> = uses
+        .filter(|u| u.package == path && u.name == ident)
+        .collect();
+    let Some(first) = uses.first() else {
+        return unread;
+    };
+    if difference.calls == Calls::SayNothing {
+        let sure = uses.iter().find(|u| u.sure && difference.certain);
+        return Some((Some(&sure.unwrap_or(first).at), sure.is_some()));
+    }
+    let functions = Function::read(&difference.before).zip(Function::read(&difference.after));
+    let compiles = |call: &Option<_>| {
+        let (old, new) = functions.as_ref()?;
+        still_compiles(old, new, call.as_ref()?)
+    };
+    if let Some(broken) = uses
+        .iter()
+        .find(|u| u.sure && compiles(&u.call) == Some(false))
+    {
+        return Some((Some(&broken.at), true));
+    }
+    let fine = |call| difference.calls == Calls::Decide && compiles(call) == Some(true);
+    let open = uses.iter().find(|u| !fine(&u.call));
+    open.map(|u| (Some(&u.at), false)).or(unread)
+}
+
+/// The Go modules that need care when they sit between a project and the changed repository.
+struct Along<'a> {
+    /// Those of the changed repository. They get the new version, not the one that was read.
+    changed: &'a BTreeSet<PackageKey>,
+    /// Those that the project gets a newer version of along with the change. What is known about
+    /// the version it uses now makes nothing certain about the new one.
+    moving: BTreeSet<PackageKey>,
+    /// Those of loaded repositories that the caller may not see.
+    hidden: &'a BTreeSet<String>,
+}
+
+/// Changed names that reach a project through libraries it uses, and whether each surely breaks it.
+struct Through {
+    names: Vec<(Value, bool)>,
+    /// Whether a library that the caller may not see was left out.
+    left_out: bool,
+}
+
+fn through_libraries(
+    facts: &FactFile,
+    comparison: &Comparison<'_>,
+    along: &Along<'_>,
+) -> Result<Option<Through>> {
+    let Some(between) = facts.between()? else {
+        return Ok(None);
+    };
+    let has = |keys: &BTreeSet<PackageKey>, module: &String| {
+        keys.iter()
+            .any(|(_, manager, name)| manager == "gomod" && name == module)
+    };
+    let between: Vec<&Between> = between
+        .iter()
+        .filter(|b| !has(&comparison.old.packages, &b.library))
+        .filter(|b| !has(along.changed, &b.library))
+        .collect();
+    let mut found = Through {
+        names: Vec::new(),
+        left_out: false,
+    };
+    let changes = comparison.changed.iter().chain(&comparison.grown);
+    for (name, difference) in changes.filter(|(name, _)| is_go(name)) {
+        let mut libraries: BTreeMap<(&str, &str), (Option<&Place>, bool)> = BTreeMap::new();
+        for library in &between {
+            let Some((place, certain)) = library_use(library, difference, name) else {
+                continue;
+            };
+            if along.hidden.contains(&library.library) {
+                found.left_out = true;
+                continue;
+            }
+            let certain = certain && !has(&along.moving, &library.library);
+            let known = libraries
+                .entry((&library.library, &library.version))
+                .or_insert((place, certain));
+            if certain && !known.1 {
+                *known = (place, true);
+            }
+        }
+        if libraries.is_empty() {
+            continue;
+        }
+        let certain = libraries.values().any(|(_, certain)| *certain);
+        let mut entry = name_json(difference, certain, &[]);
+        let symbol = comparison.old.metas.get(name).map_or(name, |m| &m.symbol);
+        entry["name"] = json!(readable(symbol));
+        entry["symbol"] = json!(symbol);
+        // Its own files say nothing about this.
+        entry[ALL_FILES] = Value::Null;
+        for key in ["uses", "used_at"] {
+            entry.as_object_mut().map(|fields| fields.remove(key));
+        }
+        let sure_first = |(_, (_, certain)): &(_, (_, bool))| !*certain;
+        let mut libraries: Vec<_> = libraries.into_iter().collect();
+        libraries.sort_by_key(sure_first);
+        entry["through"] = libraries
+            .into_iter()
+            .take(PLACES)
+            .map(|((library, version), (place, certain))| {
+                json!({
+                    "library": library, "version": version, "certain": certain, "used_at": place,
+                })
+            })
+            .collect();
+        found.names.push((entry, certain));
+    }
+    Ok(Some(found))
+}
+
 /// Everything found out about one target of one project.
 #[derive(Default)]
 struct Finding {
@@ -1013,6 +1156,7 @@ fn check_project(
     row: &Value,
     batch: &str,
     comparison: &Comparison<'_>,
+    along: &Along<'_>,
     room: &mut usize,
 ) -> Result<Finding> {
     let facts = w.store.facts(batch)?;
@@ -1069,6 +1213,33 @@ fn check_project(
         Ok(found)
     };
     let mut finding = Finding::default();
+    match through_libraries(&facts, comparison, along)? {
+        Some(found) => {
+            if found.left_out {
+                let detail = "external dependency outside caller grant scope";
+                let gap = Gap::new("UNVERIFIED_BINDING", project, detail);
+                finding.gaps.push(gap);
+            }
+            for (name, certain) in found.names {
+                finding.certain |= certain;
+                finding.possible = true;
+                if *room == 0 {
+                    finding.truncated = true;
+                } else {
+                    *room -= 1;
+                    finding.names.push(name);
+                }
+            }
+        }
+        None if facts.metadata().indexer == "scip-go" => {
+            let detail = "the other libraries it uses were not looked at, and one of them may use \
+                          what changed. `linchpin load` does that";
+            finding
+                .gaps
+                .push(Gap::new("UNVERIFIED_BINDING", project, detail));
+        }
+        None => {}
+    }
     let mut add = |difference: &Difference, certain, edges: &[Edge], finding: &mut Finding| {
         if *room == 0 {
             finding.truncated = true;
@@ -1423,7 +1594,10 @@ pub(crate) fn assess(w: &mut Investigation<'_>, repo: &str) -> Result<Assessment
                 "no provider definitions to compare",
             ));
         }
-        let mut comparisons = Comparisons::default();
+        let mut comparisons = Comparisons {
+            hidden: hidden_modules(w)?,
+            ..Comparisons::default()
+        };
         // The existing directory can skip unrelated, unpinned batches. Explicit
         // pins must always be checked, including packages absent from head.
         let names: Vec<String> = new.defined.keys().cloned().collect();
@@ -1468,6 +1642,22 @@ pub(crate) fn assess(w: &mut Investigation<'_>, repo: &str) -> Result<Assessment
     Ok(found)
 }
 
+fn hidden_modules(w: &Investigation<'_>) -> Result<BTreeSet<String>> {
+    if w.scope.is_unrestricted() {
+        return Ok(BTreeSet::new());
+    }
+    let view = w.store.view(&w.name)?;
+    let rows = view["targets"].as_array().into_iter().flatten();
+    let hidden = rows.filter(|row| {
+        row["repo"]
+            .as_str()
+            .is_some_and(|r| !w.scope.allows_repo(r))
+    });
+    Ok(hidden
+        .filter_map(|row| row["go_module"].as_str().map(String::from))
+        .collect())
+}
+
 /// The names of `repo` that two views define in different ways, as join keys.
 pub(crate) fn changed_names<'a>(
     before: &Investigation<'a>,
@@ -1490,6 +1680,8 @@ struct Comparisons<'a> {
     done: BTreeMap<(String, String, String), Comparison<'a>>,
     /// The packages that a commit of a repository defines, and their versions.
     packages: BTreeMap<(String, String), PackageVersionsMap>,
+    /// The Go modules of loaded repositories that the caller may not see.
+    hidden: BTreeSet<String>,
 }
 
 /// Another library that a project also gets a newer version of when it moves to the new version of
@@ -1548,9 +1740,15 @@ fn also_moved<'a>(
     let facts = w.store.facts(batch)?;
     let ours = facts.package_versions();
     let mut moved = BTreeMap::new();
+    let used = |module: &Module, wanted: &dyn Fn(&PackageKey) -> bool| {
+        let mut packages = module.packages.keys();
+        packages.any(|p| p.1 == "gomod" && wanted(p))
+    };
+    // A project that uses the library only through others doesn't say which module it gets.
+    let own = |p: &PackageKey| ours.contains_key(p);
+    let through_others = !new.modules.iter().any(|module| used(module, &own));
     for module in &new.modules {
-        let used = |p: &PackageKey| p.1 == "gomod" && ours.contains_key(p);
-        if !module.packages.keys().any(used) {
+        if !used(module, &|p| through_others || own(p)) {
             continue;
         }
         let facts = w.store.facts(&module.batch)?;
@@ -1592,7 +1790,7 @@ fn check_moved<'a>(
     w: &mut Investigation<'a>,
     row: &Value,
     batch: &str,
-    library: &str,
+    (library, changed): (&str, &BTreeSet<PackageKey>),
     moved: &Moved,
     comparisons: &mut Comparisons<'a>,
     room: &mut usize,
@@ -1618,7 +1816,12 @@ fn check_moved<'a>(
         let comparison = Comparison::new(old, &new, true)?;
         comparisons.done.insert(key.clone(), comparison);
     }
-    check_project(w, row, batch, &comparisons.done[&key], room)
+    let along = Along {
+        changed,
+        moving: BTreeSet::new(),
+        hidden: &comparisons.hidden,
+    };
+    check_project(w, row, batch, &comparisons.done[&key], &along, room)
 }
 
 impl Finding {
@@ -1687,15 +1890,28 @@ fn check_row<'a>(
                     comparisons.done.insert(key.clone(), comparison);
                 }
                 let old_complete = comparisons.done[&key].old.complete;
-                let mut finding = check_project(w, row, id, &comparisons.done[&key], room)?;
+                let all_moved = also_moved(w, row, id, library, new, comparisons)?;
+                let moving = all_moved
+                    .iter()
+                    .filter_map(|m| comparisons.packages.get(&(m.repo.clone(), m.to.clone())))
+                    .flat_map(|packages| packages.keys().cloned())
+                    .collect();
+                let along = Along {
+                    changed: &new.packages,
+                    moving,
+                    hidden: &comparisons.hidden,
+                };
+                let comparison = &comparisons.done[&key];
+                let mut finding = check_project(w, row, id, comparison, &along, room)?;
                 let mut also = Vec::new();
-                for moved in also_moved(w, row, id, library, new, comparisons)? {
+                for moved in all_moved {
                     if !w.scope.allows_repo(&moved.repo) {
                         let detail = "external dependency outside caller grant scope";
                         let gap = Gap::new("UNVERIFIED_BINDING", project, detail);
                         finding.gaps.push(gap);
                         continue;
                     }
+                    let library = (library, &new.packages);
                     finding.add(check_moved(w, row, id, library, &moved, comparisons, room)?);
                     also.push(json!({
                         "repo": moved.repo, "uses_commit": moved.from, "moves_to": moved.to,

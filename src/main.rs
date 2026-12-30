@@ -47,7 +47,7 @@ Example:
   linchpin breaks        # which of the repositories in `main` stop compiling?
 
 Load the repositories first with `linchpin load`. Go code only so far. It compares names and
-signatures and runs no compiler, so `may_break` needs a look. Your folder and the database stay
+signatures, and compiles the projects where that leaves a doubt. Your folder and the database stay
 as they are.";
 
 #[derive(Parser)]

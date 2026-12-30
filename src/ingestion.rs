@@ -91,6 +91,7 @@ pub(crate) fn freeze_target(row: &mut Value, batch: &mut Batch) -> Result<()> {
         gaps_vec,
         batch.symbol_meta,
         batch.skipped_files,
+        batch.between,
     ]));
     row["batch"] = json!(bid);
     gap_set.clear();
@@ -536,6 +537,9 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
             row["skipped_files"] = json!(summary);
             batch.skipped_files = skipped;
         }
+    }
+    if let Some(file) = raw.get("between").and_then(Value::as_str) {
+        batch.between = Some(serde_json::from_slice(&fs::read(safe_join(root, file)?)?)?);
     }
     attach_build_identities(&row, &mut batch)?;
     row["status"] = json!("indexed");

@@ -29,7 +29,7 @@ New here? Start with the [README](../README.md) and [Use Linchpin on your own co
 | `UNINDEXED` | A repository or file wasn't loaded, or has no map. | Make its map again from the same commit, and load it. If the repository has no Go code, search its text instead. |
 | `INCOMPLETE_TEXT` | A text search didn't look everywhere: a repository's text wasn't loaded, a file is over 10 MiB, or the search ran out of time. | Load the repository with `linchpin load`, or name a repository or path to search. |
 | `PIN_MISMATCH` | A repository uses a version that isn't loaded. | Load that version, or correct `pins` in the manifest. |
-| `UNVERIFIED_BINDING` | The manifest doesn't say which version is used. | Add it to `pins`. |
+| `UNVERIFIED_BINDING` | The manifest doesn't say which version is used. For `breaks` and `diff`, it can also mean that nobody looked at the other libraries a project uses. | Add the version to `pins`. `linchpin load` does both. |
 | `UNMATCHED_PACKAGE_REFERENCE` | Someone uses a name from a compiled file of this npm package, such as `dist/index.d.ts`. It is probably the name you asked about, but the maps don't prove it. | Look at the named file. |
 | `SKIPPED_FILE_MATCH` | A file that wasn't read, such as a Windows-only one, mentions the name. | Look at the named file. |
 | `MISSING_IMPLEMENTATION_LINK` | A type may follow the interface, but the map doesn't say so. Checked for the name you ask about, not for every name a deep `query` reaches. | Look at the named types. |
@@ -98,6 +98,10 @@ Linchpin maps the files as they are now, committed or not, and compares them wit
 | `already_breaks` | It uses an older version and doesn't compile with the one you loaded. Your edit adds nothing to that. |
 | `may_already_break` | The same, but only a compile would show whether it breaks. |
 
+A project can also stop compiling because of a library it uses, even if its own code never mentions what you changed. Then the name has `through`: that library, the version the project uses, and where the library uses the name. The library needs a change before the project can move, so `summary` says which libraries to start with. Linchpin reads these libraries when you run `load`, from where Go keeps them.
+
+This includes projects that use your library only through another one.
+
 Each entry has the names, with up to five places per name. `changed_before` lists names that had already changed in the version you loaded. `does_not_compile` lists the parts of your library, its tests included, that don't compile right now. Fix those first: the answer is less sure while they are there.
 
 Add `--require-complete` to exit with 3 when something couldn't be checked. Use `--repo` if several loaded repositories have the same Go module. If your edit also moves the library to another version of a loaded repository, Linchpin says so in `gaps` instead of guessing what that does.
@@ -106,7 +110,7 @@ If you change what a function takes or returns, Linchpin reads each call in the 
 
 Only the repositories in doubt are compiled, their tests included, from the files that `load` keeps. Go may download modules they need. The first compile of a large repository can take minutes. After that Go reuses what it built. `--timeout` limits the time, and `--no-compile` leaves the doubts as they are. Go compiles only the files meant for your computer. If a repository has others that the change may affect, such as files for Windows, it isn't cleared. Nothing is compiled for a caller who may not read every repository.
 
-Linchpin can't see a change in what a function does. If others changed the library since you loaded it and your folder has their changes, those count too. Run `load` again first to see only yours. We [compared it with the Go compiler](breaks-trial.md) on 80 edits to two libraries.
+Linchpin can't see a change in what a function does. If others changed the library since you loaded it and your folder has their changes, those count too. Run `load` again first to see only yours. We [compared it with the Go compiler](breaks-trial.md) on 80 edits to two libraries, and on 57 projects that use other libraries in between.
 
 ## Which consumers might stop compiling?
 

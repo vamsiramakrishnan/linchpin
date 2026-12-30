@@ -1,8 +1,10 @@
 //! How a Go file uses a name, read from its text. A map only says where a name is used.
 
 use crate::go_signature::Function;
+use crate::model::{NamedUse, Place};
 use crate::syntax::go_tree;
-use std::collections::BTreeSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Point, Tree};
 
 /// A Go file without syntax errors.
@@ -12,8 +14,8 @@ pub(crate) struct Source {
 }
 
 /// A place where a function is called.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Call {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Call {
     /// How many arguments it gets. None for `f(g())`, where `g` can give several.
     pub arguments: Option<usize>,
     /// Whether the last argument is a list, as in `f(all...)`.
@@ -21,8 +23,8 @@ pub(crate) struct Call {
     pub result: ResultOf,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResultOf {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ResultOf {
     /// `f()` on its own, or after `go` or `defer`.
     Dropped,
     /// The only argument of another call, which then gets everything that `f` gives.
@@ -94,6 +96,11 @@ impl Source {
     /// new method. `log.Name` is left out if `log` is a package. `variables` are the names that the
     /// rest of the project gives to variables, which can hide a package.
     pub fn members(&self, variables: &BTreeSet<String>) -> BTreeSet<&str> {
+        self.members_at(variables).into_keys().collect()
+    }
+
+    /// As [`Source::members`], each with a line that has it, counted from 1.
+    pub fn members_at(&self, variables: &BTreeSet<String>) -> BTreeMap<&str, usize> {
         let mut packages = BTreeSet::new();
         let mut other = BTreeSet::new();
         let mut found = Vec::new();
@@ -113,14 +120,14 @@ impl Source {
                 "field_identifier" if is("selector_expression") => {
                     let of = above.and_then(|n| n.child_by_field_name("operand"));
                     let of = of.filter(|n| n.kind() == "identifier");
-                    found.push((of.map(|n| self.text_of(n)), self.text_of(node)));
+                    found.push((of.map(|n| self.text_of(n)), node));
                 }
                 // Not the names of the fields in a new type.
                 "field_identifier" if !is("field_declaration") => {
-                    found.push((None, self.text_of(node)));
+                    found.push((None, node));
                 }
                 "identifier" if is("literal_element") => {
-                    found.push((None, self.text_of(node)));
+                    found.push((None, node));
                     other.insert(self.text_of(node));
                 }
                 "identifier" if !is("selector_expression") => {
@@ -132,7 +139,101 @@ impl Source {
         packages.retain(|name| !other.contains(name) && !variables.contains(*name));
         let of_value = |of: &Option<&str>| of.is_none_or(|name| !packages.contains(name));
         let found = found.into_iter().filter(|(of, _)| of_value(of));
-        found.map(|(_, name)| name).collect()
+        found
+            .map(|(_, node)| (self.text_of(node), node.start_position().row + 1))
+            .collect()
+    }
+
+    /// The variables, constants and functions that every file of the package can use.
+    pub fn globals(&self) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut open: Vec<Node<'_>> = Vec::new();
+        let root = self.tree.root_node();
+        open.extend(root.children(&mut root.walk()));
+        while let Some(node) = open.pop() {
+            match node.kind() {
+                "var_declaration" | "var_spec_list" | "const_declaration" => {
+                    open.extend(node.children(&mut node.walk()));
+                }
+                "var_spec" | "const_spec" | "function_declaration" => {
+                    let mut cursor = node.walk();
+                    let names = node.children_by_field_name("name", &mut cursor);
+                    found.extend(names.map(|n| self.text_of(n).to_string()));
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// Every use of `package.Name` for these packages, which are given by path, each with the name
+    /// that code gives it. None if the file takes in all names of one, so that no prefix shows them.
+    pub fn named(
+        &self,
+        file: &str,
+        packages: &BTreeMap<String, String>,
+        variables: &BTreeSet<String>,
+    ) -> Option<Vec<NamedUse>> {
+        let mut imported: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut other = BTreeSet::new();
+        let mut prefixed = Vec::new();
+        let mut found = Vec::new();
+        let place = |node: Node<'_>| Place {
+            file: file.to_string(),
+            line: node.start_position().row + 1,
+        };
+        let mut open = vec![self.tree.root_node()];
+        while let Some(node) = open.pop() {
+            open.extend(node.children(&mut node.walk()));
+            let above = node.parent().map_or("", |n| n.kind());
+            let field = |name: &str| node.child_by_field_name(name);
+            match node.kind() {
+                "import_spec" => {
+                    let path = field("path").map_or("", |n| self.text_of(n));
+                    let Some((path, name)) = packages.get_key_value(path.trim_matches(['"', '`']))
+                    else {
+                        continue;
+                    };
+                    let name = field("name").map_or(name.as_str(), |n| self.text_of(n));
+                    if name == "." {
+                        return None;
+                    }
+                    imported.insert(name, path);
+                    found.push(NamedUse {
+                        package: path.clone(),
+                        name: String::new(),
+                        sure: true,
+                        call: None,
+                        at: place(node),
+                    });
+                }
+                "selector_expression" => {
+                    let of = field("operand").filter(|n| n.kind() == "identifier");
+                    prefixed.extend(of.zip(field("field")));
+                }
+                "qualified_type" => prefixed.extend(field("package").zip(field("name"))),
+                "identifier" if above != "selector_expression" => {
+                    other.insert(self.text_of(node));
+                }
+                _ => {}
+            }
+        }
+        for (of, name) in prefixed {
+            let prefix = self.text_of(of);
+            let Some(path) = imported.get(prefix) else {
+                continue;
+            };
+            let at = name.start_position();
+            let text = self.text_of(name);
+            found.push(NamedUse {
+                package: (*path).to_string(),
+                name: text.to_string(),
+                sure: !other.contains(prefix) && !variables.contains(prefix),
+                call: self.call(text, at.row, at.column),
+                at: place(name),
+            });
+        }
+        Some(found)
     }
 }
 
@@ -368,6 +469,77 @@ mod tests {
         assert_eq!(
             members("func f(a T) { a.Text.Name = b.Other }", &[]),
             ["Name", "Other", "Text"]
+        );
+    }
+
+    #[test]
+    fn it_finds_what_a_file_uses_of_a_package() {
+        let packages = BTreeMap::from([
+            ("ex.org/log/v2".to_string(), "log".to_string()),
+            ("ex.org/other".to_string(), "other".to_string()),
+        ]);
+        let read = |imports: &str, body: &str, variables: &[&str]| {
+            let source = Source::read(format!("package app\n\nimport ({imports})\n\n{body}\n"));
+            let variables = variables.iter().map(|v| v.to_string()).collect();
+            let found = source.unwrap().named("a.go", &packages, &variables)?;
+            Some(
+                found
+                    .iter()
+                    .map(|u| {
+                        let arguments = u.call.as_ref().and_then(|c| c.arguments);
+                        assert_eq!(u.at.file, "a.go");
+                        format!(
+                            "{}.{} {} {:?} {}",
+                            u.package, u.name, u.sure, arguments, u.at.line
+                        )
+                    })
+                    .collect::<BTreeSet<_>>(),
+            )
+        };
+        let set = |lines: &[&str]| Some(lines.iter().map(|l| l.to_string()).collect());
+        let body = "var a log.Box\nfunc f() { log.New(1); b.log.Old(); fmt.Print() }";
+        let import = "ex.org/log/v2. true None 3";
+        assert_eq!(
+            read("\"ex.org/log/v2\"; \"fmt\"", body, &[]),
+            set(&[
+                import,
+                "ex.org/log/v2.Box true None 5",
+                "ex.org/log/v2.New true Some(1) 6"
+            ])
+        );
+        // The file gives the package another name.
+        assert_eq!(
+            read("l `ex.org/log/v2`", "func f() { l.New(1); log.Old() }", &[]),
+            set(&[import, "ex.org/log/v2.New true Some(1) 5"])
+        );
+        // Something else has the package's name too, here or in another file.
+        let unsure = set(&[import, "ex.org/log/v2.New false Some(1) 5"]);
+        let body = "func f(log T) { log.New(1) }";
+        assert_eq!(read("\"ex.org/log/v2\"", body, &[]), unsure);
+        let body = "func f() { log.New(1) }";
+        assert_eq!(read("\"ex.org/log/v2\"", body, &["log"]), unsure);
+        assert_eq!(read(". \"ex.org/log/v2\"", body, &[]), None);
+        assert_eq!(read("\"fmt\"", body, &[]), set(&[]));
+    }
+
+    #[test]
+    fn it_finds_the_names_that_a_whole_package_shares() {
+        let source = source(
+            "var a, b = 1, 2\nvar (\n\tc int\n)\nconst (\n\td = 1\n)\n\
+             func e(f int) { var g int }\nfunc (h T) i() {}\ntype j int",
+        );
+        let expected = ["a", "b", "c", "d", "e"].map(String::from);
+        assert_eq!(source.globals(), BTreeSet::from(expected));
+    }
+
+    #[test]
+    fn members_come_with_a_line() {
+        let source = source("func f() {\n\ta.b.Run()\n\tx.Stop()\n}");
+        let found = source.members_at(&BTreeSet::new());
+        assert_eq!(found.get("Run"), Some(&4), "{found:?}");
+        assert_eq!(
+            source.members(&BTreeSet::new()),
+            found.into_keys().collect()
         );
     }
 }

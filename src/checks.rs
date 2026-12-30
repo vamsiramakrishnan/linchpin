@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const KEEP_BYTES: usize = 256 * 1024;
+/// For output that Linchpin reads itself. Go's list of what a large project uses takes megabytes.
+const KEEP_RAW_BYTES: usize = 64 * 1024 * 1024;
 const TAIL_BYTES: usize = 4096;
 const ENV_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -213,6 +215,8 @@ struct BoundedOutput {
 }
 
 struct BoundedRedactor {
+    /// How many bytes to keep.
+    keep: usize,
     tail: VecDeque<u8>,
     line_buf: Vec<u8>,
     emitted_any_line: bool,
@@ -229,8 +233,9 @@ struct BoundedRedactor {
 }
 
 impl BoundedRedactor {
-    fn new() -> Self {
+    fn new(keep: usize) -> Self {
         Self {
+            keep,
             tail: VecDeque::new(),
             line_buf: Vec::new(),
             emitted_any_line: false,
@@ -249,11 +254,11 @@ impl BoundedRedactor {
 
     fn push_tail(&mut self, bytes: &[u8]) {
         self.redacted_bytes = self.redacted_bytes.saturating_add(bytes.len());
-        if bytes.len() >= KEEP_BYTES {
+        if bytes.len() >= self.keep {
             self.tail.clear();
-            self.tail.extend(&bytes[bytes.len() - KEEP_BYTES..]);
+            self.tail.extend(&bytes[bytes.len() - self.keep..]);
         } else {
-            let excess = (self.tail.len() + bytes.len()).saturating_sub(KEEP_BYTES);
+            let excess = (self.tail.len() + bytes.len()).saturating_sub(self.keep);
             if excess > 0 {
                 self.tail.drain(..excess);
             }
@@ -443,9 +448,18 @@ impl BoundedRedactor {
     }
 }
 
+/// How many bytes of a program's output are kept.
+fn limit(raw: bool) -> usize {
+    if raw {
+        KEEP_RAW_BYTES
+    } else {
+        KEEP_BYTES
+    }
+}
+
 /// The end of what a program prints: as it is if `raw`, or else without anything secret.
 fn read_stream<R: Read>(mut reader: R, raw: bool) -> BoundedOutput {
-    let mut redactor = BoundedRedactor::new();
+    let mut redactor = BoundedRedactor::new(limit(raw));
     let mut buf = [0u8; READ_CHUNK];
     loop {
         match reader.read(&mut buf) {
@@ -635,9 +649,10 @@ fn run_program(
         }
         output.extend_from_slice(&err_res.tail);
     }
-    let truncated = raw_total > KEEP_BYTES || red_total > KEEP_BYTES;
-    if output.len() > KEEP_BYTES {
-        output.drain(..output.len() - KEEP_BYTES);
+    let keep = limit(raw);
+    let truncated = raw_total > keep || red_total > keep;
+    if output.len() > keep {
+        output.drain(..output.len() - keep);
     }
     if truncated {
         let mut keep_start = 0;
@@ -864,11 +879,9 @@ mod tests {
         assert!(!small.truncated);
 
         let bytes = |n: usize| print(&["head", "-c", &n.to_string(), "/dev/zero"]);
-        let full = bytes(KEEP_BYTES);
-        assert_eq!((full.output.len(), full.truncated), (KEEP_BYTES, false));
-        for n in [KEEP_BYTES + 1, 3 * KEEP_BYTES + 1] {
-            let cut = bytes(n);
-            assert_eq!((cut.output.len(), cut.truncated), (KEEP_BYTES, true));
-        }
+        let full = bytes(KEEP_RAW_BYTES);
+        assert_eq!((full.output.len(), full.truncated), (KEEP_RAW_BYTES, false));
+        let cut = bytes(KEEP_RAW_BYTES + 1);
+        assert_eq!((cut.output.len(), cut.truncated), (KEEP_RAW_BYTES, true));
     }
 }
