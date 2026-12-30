@@ -5,6 +5,9 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 ## [Unreleased]
 
+- Fixed a hidden gap in `load`. Linchpin leaves lines that look like secrets out of what it shows, but it also left them out of what it read from Go. If a package didn't compile and its folder or the error had a word like `token`, `secret` or `password` in it, Linchpin missed that and called the map complete. Run `load` again to find out if this affects you: it makes every map once more.
+- Fixed `load` and `breaks` for folders with such a word in their path. They failed with "cannot change to '[REDACTED]'".
+
 ## [0.8.0] - 2026-12-29
 
 - **Breaking:** databases from 0.7.0 and earlier are refused. Move yours away and load your repositories again.

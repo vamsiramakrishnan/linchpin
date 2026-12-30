@@ -194,7 +194,8 @@ fn redact_line<'a>(l: &'a str, in_pem: &mut bool, redact_next: &mut bool) -> &'a
     }
 }
 
-fn redact_text(bytes: &[u8]) -> String {
+/// The text without lines that may hold something secret.
+pub(crate) fn redact_text(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut in_pem = false;
     let mut redact_next = false;
@@ -437,6 +438,27 @@ impl BoundedRedactor {
     }
 }
 
+/// Everything as it is, up to the same size.
+fn read_stream_raw<R: Read>(mut reader: R) -> BoundedOutput {
+    let mut out = BoundedOutput::default();
+    let mut buf = [0u8; READ_CHUNK];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.raw_bytes = out.raw_bytes.saturating_add(n);
+                out.tail.extend_from_slice(&buf[..n]);
+                if out.tail.len() > 2 * KEEP_BYTES {
+                    out.tail.drain(..out.tail.len() - KEEP_BYTES);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    out
+}
+
 fn read_stream_bounded<R: Read>(mut reader: R) -> BoundedOutput {
     let mut redactor = BoundedRedactor::new();
     let mut buf = [0u8; READ_CHUNK];
@@ -449,6 +471,14 @@ fn read_stream_bounded<R: Read>(mut reader: R) -> BoundedOutput {
         }
     }
     redactor.finish()
+}
+
+fn read_stream<R: Read>(reader: R, raw: bool) -> BoundedOutput {
+    if raw {
+        read_stream_raw(reader)
+    } else {
+        read_stream_bounded(reader)
+    }
 }
 
 fn redact_tail(bytes: &[u8]) -> (String, bool) {
@@ -495,17 +525,31 @@ pub fn run_isolated_command(
     cwd: Option<&Path>,
     timeout_secs: u64,
 ) -> Result<CommandOutcome> {
-    run_isolated_command_with(argv, cwd, timeout_secs, &[], &[])
+    run_program(argv, cwd, timeout_secs, &[], &[], false)
 }
 
-/// [`run_isolated_command`] for a program that needs more of the environment: `pass` names
-/// variables to hand on, and `set` gives new ones.
-pub(crate) fn run_isolated_command_with(
+/// [`run_isolated_command`] for a program whose output Linchpin reads. It can get more of the
+/// environment: `pass` names variables to hand on, and `set` gives new ones.
+///
+/// The output is as the program printed it. A line that looks like a secret can be the one that
+/// matters, so call [`redact_text`] before showing any of it, and not before reading it.
+pub(crate) fn run_isolated_command_raw(
     argv: &[String],
     cwd: Option<&Path>,
     timeout_secs: u64,
     pass: &[&str],
     set: &[(&str, &str)],
+) -> Result<CommandOutcome> {
+    run_program(argv, cwd, timeout_secs, pass, set, true)
+}
+
+fn run_program(
+    argv: &[String],
+    cwd: Option<&Path>,
+    timeout_secs: u64,
+    pass: &[&str],
+    set: &[(&str, &str)],
+    raw: bool,
 ) -> Result<CommandOutcome> {
     if argv.is_empty() {
         return Err(LinchpinError::Usage("empty command argv".to_string()));
@@ -543,10 +587,10 @@ pub(crate) fn run_isolated_command_with(
     let (tx_out, rx_out) = mpsc::channel();
     let (tx_err, rx_err) = mpsc::channel();
     let t_out = std::thread::spawn(move || {
-        let _ = tx_out.send(read_stream_bounded(stdout));
+        let _ = tx_out.send(read_stream(stdout, raw));
     });
     let t_err = std::thread::spawn(move || {
-        let _ = tx_err.send(read_stream_bounded(stderr));
+        let _ = tx_err.send(read_stream(stderr, raw));
     });
     let deadline = start + Duration::from_secs(timeout_secs);
     let (mut status_str, mut exit_code) = loop {
@@ -829,5 +873,24 @@ mod tests {
         assert!(!NAME_RE.is_match("../escape"));
         assert!(SENSITIVE_SET.is_match("Authorization: Bearer abc"));
         assert!(KEY_ONLY_RE.is_match("password:"));
+    }
+
+    #[test]
+    fn raw_output_is_kept_as_it_is_and_says_when_it_was_cut() {
+        let print = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|a| (*a).to_string()).collect();
+            run_isolated_command_raw(&argv, None, 30, &[], &[]).unwrap()
+        };
+        let small = print(&["printf", "a token\\n\\nlast"]);
+        assert_eq!(small.output, b"a token\n\nlast");
+        assert!(!small.truncated);
+
+        let bytes = |n: usize| print(&["head", "-c", &n.to_string(), "/dev/zero"]);
+        let full = bytes(KEEP_BYTES);
+        assert_eq!((full.output.len(), full.truncated), (KEEP_BYTES, false));
+        for n in [KEEP_BYTES + 1, 3 * KEEP_BYTES + 1] {
+            let cut = bytes(n);
+            assert_eq!((cut.output.len(), cut.truncated), (KEEP_BYTES, true));
+        }
     }
 }
