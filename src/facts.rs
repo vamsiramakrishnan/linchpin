@@ -1516,6 +1516,13 @@ impl Directory {
         &self.0[section as usize - 1]
     }
 
+    /// The bytes of one section as they are in `file`, whose directory this is.
+    fn packed<'a>(&self, section: Section, file: &'a [u8]) -> &'a [u8] {
+        let e = self.entry(section);
+        let start = e.offset as usize;
+        &file[start..start + e.compressed_len as usize]
+    }
+
     /// Decompress one section and check it against the directory.
     pub fn open(&self, section: Section, packed: &[u8]) -> Result<Vec<u8>> {
         let raw = self.inflate(section, packed)?;
@@ -1557,53 +1564,26 @@ impl FactFile {
         Self::decode_with(bytes, expected_sha256, Directory::open)
     }
 
+    /// The files that the map leaves out, without decoding the rest, and how many bytes of the file
+    /// they take. The whole file is checked, as in [`FactFile::decode`].
+    pub fn decode_skipped(
+        bytes: &[u8],
+        expected_sha256: &str,
+    ) -> Result<(Vec<SkippedFileRecord>, usize)> {
+        let directory = checked_directory(bytes, expected_sha256)?;
+        let section = Section::PackagesAndSkipped;
+        let packed = directory.packed(section, bytes);
+        let raw = directory.inflate(section, packed)?;
+        Ok((read_packages_and_skipped(raw)?.1, packed.len()))
+    }
+
     fn decode_with(
         bytes: &[u8],
         expected_sha256: &str,
         open: fn(&Directory, Section, &[u8]) -> Result<Vec<u8>>,
     ) -> Result<Self> {
-        if sha256_hex(bytes) != expected_sha256 {
-            return Err(corrupt("SHA-256 does not match its name"));
-        }
-        let header = bytes
-            .get(..HEADER_LEN)
-            .ok_or_else(|| corrupt("too short"))?;
-        let mut h = Reader::new(header.to_vec());
-        if h.take(8)? != MAGIC {
-            return Err(corrupt("not a fact file"));
-        }
-        let version = u16::from_le_bytes(h.array()?);
-        let flags = u16::from_le_bytes(h.array()?);
-        if version != FORMAT_VERSION || flags != 0 {
-            return Err(LinchpinError::Storage(format!(
-                "unsupported fact file version {version}, flags {flags}"
-            )));
-        }
-        let _shared_encoding = h.u32()?;
-        let sections = h.u32()? as usize;
-        if sections != SECTION_COUNT {
-            return Err(corrupt(format!("{sections} sections")));
-        }
-        if h.take(HEADER_LEN - 20)?.iter().any(|b| *b != 0) {
-            return Err(corrupt("reserved header bytes are set"));
-        }
-        let split = bytes
-            .len()
-            .checked_sub(FOOTER_LEN)
-            .filter(|n| *n >= HEADER_LEN)
-            .ok_or_else(|| corrupt("too short"))?;
-        let tail = &bytes[split..];
-        let footer = hex::encode(&tail[FOOTER_LEN - 40..FOOTER_LEN - 8]);
-        let directory = Directory::parse(tail, bytes.len() as u64, &footer)?;
-        Self::from_sections(|section| {
-            let e = directory.entry(section);
-            let start = e.offset as usize;
-            open(
-                &directory,
-                section,
-                &bytes[start..start + e.compressed_len as usize],
-            )
-        })
+        let directory = checked_directory(bytes, expected_sha256)?;
+        Self::from_sections(|section| open(&directory, section, directory.packed(section, bytes)))
     }
 
     /// Symbols and occurrences are read side by side, because they take most of the time.
@@ -1705,28 +1685,7 @@ impl FactFile {
             return Err(corrupt("method index disagrees with the facts"));
         }
 
-        let mut r = read(Section::PackagesAndSkipped)?;
-        let packages = (0..r.len(16)?)
-            .map(|_| {
-                let key = (r.str()?, r.str()?, r.str()?);
-                Ok((key, r.strs()?.into_iter().collect()))
-            })
-            .collect::<Result<PackageVersionsMap>>()?;
-        let skipped = (0..r.len(29)?)
-            .map(|_| {
-                Ok(SkippedFileRecord {
-                    path: r.str()?,
-                    language: r.str()?,
-                    reason: r.str()?,
-                    package_name: r.str()?,
-                    imports: r.strs()?,
-                    identifiers: r.strs()?,
-                    flags: r.strs()?,
-                    defines: r.flag()?.then(|| r.strs()).transpose()?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        r.end()?;
+        let (packages, skipped) = read_packages_and_skipped(open(Section::PackagesAndSkipped)?)?;
 
         Ok(Self {
             metadata,
@@ -1743,6 +1702,69 @@ impl FactFile {
             skipped,
         })
     }
+}
+
+/// Check a whole file against its digest, and its header, and return where its sections are.
+fn checked_directory(bytes: &[u8], expected_sha256: &str) -> Result<Directory> {
+    if sha256_hex(bytes) != expected_sha256 {
+        return Err(corrupt("SHA-256 does not match its name"));
+    }
+    let header = bytes
+        .get(..HEADER_LEN)
+        .ok_or_else(|| corrupt("too short"))?;
+    let mut h = Reader::new(header.to_vec());
+    if h.take(8)? != MAGIC {
+        return Err(corrupt("not a fact file"));
+    }
+    let version = u16::from_le_bytes(h.array()?);
+    let flags = u16::from_le_bytes(h.array()?);
+    if version != FORMAT_VERSION || flags != 0 {
+        return Err(LinchpinError::Storage(format!(
+            "unsupported fact file version {version}, flags {flags}"
+        )));
+    }
+    let _shared_encoding = h.u32()?;
+    let sections = h.u32()? as usize;
+    if sections != SECTION_COUNT {
+        return Err(corrupt(format!("{sections} sections")));
+    }
+    if h.take(HEADER_LEN - 20)?.iter().any(|b| *b != 0) {
+        return Err(corrupt("reserved header bytes are set"));
+    }
+    let split = bytes
+        .len()
+        .checked_sub(FOOTER_LEN)
+        .filter(|n| *n >= HEADER_LEN)
+        .ok_or_else(|| corrupt("too short"))?;
+    let tail = &bytes[split..];
+    let footer = hex::encode(&tail[FOOTER_LEN - 40..FOOTER_LEN - 8]);
+    Directory::parse(tail, bytes.len() as u64, &footer)
+}
+
+fn read_packages_and_skipped(raw: Vec<u8>) -> Result<(PackageVersionsMap, Vec<SkippedFileRecord>)> {
+    let mut r = Reader::new(raw);
+    let packages = (0..r.len(16)?)
+        .map(|_| {
+            let key = (r.str()?, r.str()?, r.str()?);
+            Ok((key, r.strs()?.into_iter().collect()))
+        })
+        .collect::<Result<PackageVersionsMap>>()?;
+    let skipped = (0..r.len(29)?)
+        .map(|_| {
+            Ok(SkippedFileRecord {
+                path: r.str()?,
+                language: r.str()?,
+                reason: r.str()?,
+                package_name: r.str()?,
+                imports: r.strs()?,
+                identifiers: r.strs()?,
+                flags: r.strs()?,
+                defines: r.flag()?.then(|| r.strs()).transpose()?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    r.end()?;
+    Ok((packages, skipped))
 }
 
 fn read_symbols(raw: Vec<u8>) -> Result<(Strings, Metas)> {

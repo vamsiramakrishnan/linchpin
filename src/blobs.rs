@@ -1,7 +1,7 @@
 //! Fact files kept next to the SQLite database, each named by its SHA-256.
 
 use crate::facts::{EncodedFacts, FactFile};
-use crate::model::{sha256_hex, LinchpinError, Result};
+use crate::model::{sha256_hex, LinchpinError, Result, SkippedFileRecord};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -9,18 +9,25 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Compressed bytes of the files kept decoded. In memory a file takes about nine times as much.
-const MAX_OPEN_BYTES: usize = 32 << 20;
+const MAX_OPEN_BYTES: usize = 64 << 20;
+/// The same for the lists of files that maps leave out, each kept without the rest of its file.
+const MAX_LIST_BYTES: usize = 8 << 20;
 
 fn storage(why: impl std::fmt::Display) -> LinchpinError {
     LinchpinError::Storage(why.to_string())
 }
 
-/// Name, contents and compressed size of each decoded file, the least recently used first.
-#[derive(Default)]
-struct Open(Vec<(String, Arc<FactFile>, usize)>);
+/// Name, contents and compressed size of what was decoded, the least recently used first.
+struct Open<T>(Vec<(String, Arc<T>, usize)>);
 
-impl Open {
-    fn get(&mut self, sha256: &str) -> Option<Arc<FactFile>> {
+impl<T> Default for Open<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> Open<T> {
+    fn get(&mut self, sha256: &str) -> Option<Arc<T>> {
         let at = self.0.iter().position(|f| f.0 == sha256)?;
         let entry = self.0.remove(at);
         let file = entry.1.clone();
@@ -29,7 +36,7 @@ impl Open {
     }
 
     /// Keep a file, and drop the least recently used ones that no longer fit.
-    fn keep(&mut self, sha256: &str, file: Arc<FactFile>, size: usize, max: usize) {
+    fn keep(&mut self, sha256: &str, file: Arc<T>, size: usize, max: usize) {
         self.0.retain(|f| f.0 != sha256);
         self.0.push((sha256.to_string(), file, size));
         while self.0.len() > 1 && self.0.iter().map(|f| f.2).sum::<usize>() > max {
@@ -43,7 +50,8 @@ pub struct FactFiles {
     /// live in `memory`.
     disk: Option<(PathBuf, PathBuf)>,
     memory: Mutex<HashMap<String, Vec<u8>>>,
-    open: Mutex<Open>,
+    open: Mutex<Open<FactFile>>,
+    lists: Mutex<Open<Vec<SkippedFileRecord>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
@@ -92,6 +100,7 @@ impl FactFiles {
             }),
             memory: Mutex::default(),
             open: Mutex::default(),
+            lists: Mutex::default(),
         }
     }
 
@@ -142,6 +151,19 @@ impl FactFiles {
         let file = Arc::new(FactFile::decode(&bytes, sha256)?);
         lock(&self.open)?.keep(sha256, file.clone(), bytes.len(), MAX_OPEN_BYTES);
         Ok(file)
+    }
+
+    /// The files that a map leaves out. This reads a small part of the map's file, because every
+    /// question needs these lists, and from every map. Errors are as in `get`.
+    pub fn skipped(&self, sha256: &str) -> Result<Arc<Vec<SkippedFileRecord>>> {
+        if let Some(list) = lock(&self.lists)?.get(sha256) {
+            return Ok(list);
+        }
+        let bytes = self.read(&format!("{sha256}.lpf"))?;
+        let (list, size) = FactFile::decode_skipped(&bytes, sha256)?;
+        let list = Arc::new(list);
+        lock(&self.lists)?.keep(sha256, list.clone(), size, MAX_LIST_BYTES);
+        Ok(list)
     }
 
     /// Read a piece of text. A missing or damaged one is an error, as in `get`.
@@ -202,7 +224,7 @@ mod tests {
         }
         assert!(open.get("a").is_some());
         open.keep("d", Arc::default(), 10, 30);
-        let kept = |open: &Open| {
+        let kept = |open: &Open<FactFile>| {
             let names: Vec<&str> = open.0.iter().map(|f| f.0.as_str()).collect();
             names.concat()
         };
@@ -219,7 +241,14 @@ mod tests {
         let files = FactFiles::new(None);
         let row =
             |target: &str| serde_json::json!({"repo": "o/r", "target": target, "commit": "c"});
-        let batch = Batch::default();
+        let left_out = SkippedFileRecord {
+            path: "a_windows.go".into(),
+            ..SkippedFileRecord::default()
+        };
+        let batch = Batch {
+            skipped_files: vec![left_out],
+            ..Batch::default()
+        };
         let names = ["a", "b"].map(|target| {
             let row = row(target);
             let source = FactSource::from_row(&row, &batch).unwrap();
@@ -231,6 +260,10 @@ mod tests {
         let open = || names.each_ref().map(|name| files.get(name).unwrap());
         let (first, second) = (open(), open());
         assert!(first.iter().zip(&second).all(|(a, b)| Arc::ptr_eq(a, b)));
+        let lists = || names.each_ref().map(|name| files.skipped(name).unwrap());
+        let (first, second) = (lists(), lists());
+        assert!(first.iter().zip(&second).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert_eq!(*first[0], batch.skipped_files);
     }
 
     #[test]
@@ -243,7 +276,12 @@ mod tests {
             .path()
             .join("db.sqlite.blobs/sha256")
             .join(format!("{}.lpf", facts.sha256));
-        let read = || FactFiles::new(Some(&db)).get(&facts.sha256);
+        let read = || {
+            let files = FactFiles::new(Some(&db));
+            let (all, list) = (files.get(&facts.sha256), files.skipped(&facts.sha256));
+            assert_eq!(all.is_ok(), list.is_ok());
+            all
+        };
         assert!(read().unwrap_err().to_string().contains("next to"));
         for damage in [&facts.bytes[..facts.bytes.len() - 1], b""] {
             FactFiles::new(Some(&db)).put(&facts).unwrap();

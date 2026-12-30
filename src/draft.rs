@@ -13,6 +13,7 @@ use crate::ingestion::build_target;
 use crate::load::{row, LoadOptions, Snapshot, Source, Workshop};
 use crate::model::{
     sha256_hex, symbol_join_key, Batch, Gap, LinchpinError, PackageVersionsMap, Result,
+    SkippedFileRecord,
 };
 use crate::repos::{RepoDirectory, RepoName};
 use crate::settle::{settle, Doubt, Library, Verdict};
@@ -86,6 +87,12 @@ impl Store for Overlaid<'_> {
         match self.facts.get(batch_id) {
             Some(facts) => Ok(facts.clone()),
             None => self.store.facts(batch_id),
+        }
+    }
+    fn skipped_files(&self, batch_id: &str) -> Result<Arc<Vec<SkippedFileRecord>>> {
+        match self.facts.get(batch_id) {
+            Some(facts) => Ok(Arc::new(facts.skipped_files().to_vec())),
+            None => self.store.skipped_files(batch_id),
         }
     }
     fn candidates(
@@ -653,6 +660,25 @@ mod tests {
             view: json!({"view": DRAFT}),
             facts: BTreeMap::from([("ours".to_string(), store.facts(&batches[0]).unwrap())]),
         };
+        // The files that a map leaves out come from the draft too, if it has the map.
+        let left_out = SkippedFileRecord {
+            path: "a_windows.go".into(),
+            ..SkippedFileRecord::default()
+        };
+        let batch = Batch {
+            skipped_files: vec![left_out],
+            ..Batch::default()
+        };
+        let source = FactSource::from_row(&demo["targets"][0], &batch).unwrap();
+        let facts = Arc::new(FactFile::build(&source).unwrap());
+        let changed = Overlaid {
+            store: &store,
+            view: json!({}),
+            facts: BTreeMap::from([("ours".to_string(), facts)]),
+        };
+        assert_eq!(*changed.skipped_files("ours").unwrap(), batch.skipped_files);
+        assert!(changed.skipped_files(&batches[0]).unwrap().is_empty());
+
         assert_eq!(draft.view(DRAFT).unwrap()["view"], DRAFT);
         assert_eq!(draft.view("demo").unwrap(), demo);
         assert_eq!(draft.list_views().unwrap(), ["demo"]);
