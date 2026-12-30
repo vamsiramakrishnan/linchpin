@@ -140,7 +140,8 @@ fn new_compile_errors_are_a_certain_break() {
     let first = json!({"file": "a.go", "line": 1, "message": "wrong 1"});
     assert_eq!(shown[0], first);
     assert_eq!(entry["names"][0]["used_at"][0]["file"], "a.go");
-    assert_eq!(answer["checked"]["compiled"], 1);
+    let note = answer["checked"]["note"].as_str().unwrap();
+    assert!(note.contains("left a doubt: 1. Settled: 1."), "{note}");
     let summary = answer["summary"].as_str().unwrap();
     assert!(
         summary.contains("Stops compiling because of this change: a/app"),
