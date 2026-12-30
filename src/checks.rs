@@ -426,6 +426,11 @@ impl BoundedRedactor {
         self.push_line_bytes(rest);
     }
 
+    fn push_raw(&mut self, chunk: &[u8]) {
+        self.raw_bytes = self.raw_bytes.saturating_add(chunk.len());
+        self.push_tail(chunk);
+    }
+
     fn finish(mut self) -> BoundedOutput {
         if !self.line_buf.is_empty() || self.streaming_long {
             self.finish_line();
@@ -438,47 +443,20 @@ impl BoundedRedactor {
     }
 }
 
-/// Everything as it is, up to the same size.
-fn read_stream_raw<R: Read>(mut reader: R) -> BoundedOutput {
-    let mut out = BoundedOutput::default();
-    let mut buf = [0u8; READ_CHUNK];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                out.raw_bytes = out.raw_bytes.saturating_add(n);
-                out.tail.extend_from_slice(&buf[..n]);
-                if out.tail.len() > 2 * KEEP_BYTES {
-                    out.tail.drain(..out.tail.len() - KEEP_BYTES);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
-        }
-    }
-    out
-}
-
-fn read_stream_bounded<R: Read>(mut reader: R) -> BoundedOutput {
+/// The end of what a program prints: as it is if `raw`, or else without anything secret.
+fn read_stream<R: Read>(mut reader: R, raw: bool) -> BoundedOutput {
     let mut redactor = BoundedRedactor::new();
     let mut buf = [0u8; READ_CHUNK];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
+            Ok(n) if raw => redactor.push_raw(&buf[..n]),
             Ok(n) => redactor.push_chunk(&buf[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
     redactor.finish()
-}
-
-fn read_stream<R: Read>(reader: R, raw: bool) -> BoundedOutput {
-    if raw {
-        read_stream_raw(reader)
-    } else {
-        read_stream_bounded(reader)
-    }
 }
 
 fn redact_tail(bytes: &[u8]) -> (String, bool) {
