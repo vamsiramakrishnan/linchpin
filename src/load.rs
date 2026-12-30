@@ -11,7 +11,7 @@ use crate::ingestion::{ingest, read_go_module_path, skips_folder};
 use crate::model::{digest, relative, sha256_hex, LinchpinError, Result};
 use crate::parallel::in_parallel;
 use crate::repos::{RepoName, LOCAL_HOST};
-use crate::scip::{go_module_versions, name_workspace_modules};
+use crate::scip::{correct_go_map, go_module_versions};
 use crate::store::Store;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -523,10 +523,12 @@ impl<'a> Workshop<'a> {
                 &*out,
             ];
             self.run(&argv, Some(&module_dir), &env)?;
-            if workspace.is_some() {
-                name_workspace_modules(&part, &commit[..12]).map_err(|e| e.to_string())?;
+            if !part.is_file() {
+                return Err("scip-go made no map".to_string());
             }
-            fs::rename(&part, &map).map_err(|e| format!("scip-go made no map: {e}"))?;
+            let version = workspace.as_ref().map(|_| &commit[..12]);
+            correct_go_map(&part, version).map_err(|e| e.to_string())?;
+            fs::rename(&part, &map).map_err(|e| e.to_string())?;
         }
         if let Some((file, _)) = overlay {
             fs::remove_file(file).map_err(|e| e.to_string())?;
