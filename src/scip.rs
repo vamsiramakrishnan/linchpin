@@ -149,14 +149,18 @@ pub struct Occurrence {
     pub multi_line_range: Option<MultiLineRange>,
 }
 
-fn load_index_bytes(bytes: &[u8], path: &Path) -> Result<Index> {
-    let index = Index::decode(bytes).map_err(|_| {
+fn decode_index(bytes: &[u8], path: &Path) -> Result<Index> {
+    Index::decode(bytes).map_err(|_| {
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("index.scip");
         LinchpinError::Usage(format!("Invalid SCIP protobuf: {name}"))
-    })?;
+    })
+}
+
+fn load_index_bytes(bytes: &[u8], path: &Path) -> Result<Index> {
+    let index = decode_index(bytes, path)?;
     for doc in &index.documents {
         // Never dereference metadata.project_root or file URIs from CI output.
         relative(&doc.relative_path)?;
@@ -602,10 +606,30 @@ pub(crate) fn go_module_versions(path: &Path) -> Result<BTreeMap<String, BTreeSe
     Ok(versions)
 }
 
-/// `scip-go` leaves out the version of the modules in a `go.work`. They are at the commit that was
-/// mapped, so write `version` in its place.
-pub(crate) fn name_workspace_modules(path: &Path, version: &str) -> Result<()> {
-    let mut index = load_index(path)?;
+/// Correct two things in a map that `scip-go` has just made.
+///
+/// Go turns code that calls C into other files, which it keeps in its build cache. The map has
+/// those, with paths that lead out of the repository, in place of the file that someone wrote.
+/// Without them that file counts as one that the map leaves out, which is what it is.
+///
+/// `scip-go` also leaves out the version of the modules in a `go.work`. They are at the commit
+/// that was mapped, so `workspace_version` goes in its place.
+pub(crate) fn correct_go_map(path: &Path, workspace_version: Option<&str>) -> Result<()> {
+    let mut index = decode_index(&fs::read(path)?, path)?;
+    let all = index.documents.len();
+    index
+        .documents
+        .retain(|doc| !doc.relative_path.starts_with("../"));
+    if let Some(version) = workspace_version {
+        name_workspace_modules(&mut index, version);
+    } else if index.documents.len() == all {
+        return Ok(());
+    }
+    fs::write(path, index.encode_to_vec())?;
+    Ok(())
+}
+
+fn name_workspace_modules(index: &mut Index, version: &str) {
     let name = |symbol: &mut String| {
         let mut parts: Vec<&str> = symbol.splitn(5, ' ').collect();
         if let ["scip-go", "gomod", _, unversioned @ ".", _] = parts.as_mut_slice() {
@@ -627,8 +651,6 @@ pub(crate) fn name_workspace_modules(path: &Path, version: &str) -> Result<()> {
         doc.symbols.iter_mut().for_each(name_all);
     }
     index.external_symbols.iter_mut().for_each(name_all);
-    fs::write(path, index.encode_to_vec())?;
-    Ok(())
 }
 
 /// Decode raw SCIP protobuf bytes once into both the evidence batch and sorted document list.

@@ -245,6 +245,14 @@ impl World {
         self.save(repo)
     }
 
+    /// Add an empty file to the ready-made map of a repository.
+    pub fn map_also(&self, repo: &str, file: &str) {
+        let map = self.path(repo).join("map.scip");
+        let mut scip = fs::read(&map).unwrap();
+        push_len(&mut scip, 2, &enc_doc(file, "go", &[], &[]));
+        fs::write(map, scip).unwrap();
+    }
+
     /// Write these modules without committing them.
     pub fn write(&self, repo: &str, modules: &[Module<'_>]) {
         let root = self.path(repo);

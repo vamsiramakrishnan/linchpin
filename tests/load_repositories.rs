@@ -407,6 +407,25 @@ fn a_problem_counts_even_if_its_message_looks_like_a_secret() {
 }
 
 #[test]
+fn code_that_calls_c_is_loaded_and_counts_as_unmapped() {
+    let world = World::new();
+    world.commit("a/lib", &[lib(&["Calc"])]);
+    world.git("a/lib", &["tag", "v1.0.0"]);
+    world.commit("a/app", &[app(&[("ex.org/lib", "v1.0.0", "Calc")])]);
+    // The map has what Go made of `c.go`, and not `c.go` itself.
+    world.map_also("a/app", "../../../cache/1f/1f2e3d-d");
+    let text = "package x\n\nimport \"C\"\nimport \"ex.org/lib\"\n\nfunc _() { lib.Calc() }\n";
+    write_file(&world.path("a/app"), "c.go", text);
+    world.save("a/app");
+    let report = world.load(&["./a/lib", "./a/app"]);
+    assert_eq!(report["loaded"].as_array().unwrap().len(), 2, "{report}");
+    let answer = world.refs("a/lib", "a.go", "3");
+    assert_eq!(users(&answer), ["a/app/a.go"], "{answer}");
+    assert_eq!(codes(&answer), BTreeSet::from(["SKIPPED_FILE_MATCH"]));
+    assert!(answer["gaps"].to_string().contains("c.go"), "{answer}");
+}
+
+#[test]
 fn a_problem_that_go_finds_is_reported_and_tried_again() {
     let world = World::new();
     world.commit("a/lib", &[lib(&["Calc"])]);
