@@ -7,6 +7,7 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 - Fixed a hidden gap in `load`. Linchpin leaves lines that look like secrets out of what it shows, but it also left them out of what it read from Go. If a package didn't compile and its folder or the error had a word like `token`, `secret` or `password` in it, Linchpin missed that and called the map complete. Run `load` again to find out if this affects you: it makes every map once more.
 - Fixed `load` and `breaks` for folders with such a word in their path. They failed with "cannot change to '[REDACTED]'".
+- `breaks` now compiles the projects it isn't sure about. Before, it listed them under `may_break` and left the compiling to you. A project that compiles with your edit moves to `no_break_found`, and one that doesn't moves to `breaks` with the compiler's messages. What can't be compiled on your computer stays in `may_break` with the reason. Use `--no-compile`, or `"compile": false` for the MCP tool, to skip this.
 
 ## [0.8.0] - 2026-12-29
 

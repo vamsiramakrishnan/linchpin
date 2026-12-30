@@ -90,6 +90,14 @@ struct BreaksArgs {
     #[serde(default = "def_n::<200>")]
     #[schemars(range(min = 1, max = 5000))]
     limit: usize,
+    /// Compile the few repositories where names and signatures leave a doubt. The first time can
+    /// take minutes.
+    #[serde(default = "yes")]
+    compile: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -229,7 +237,7 @@ pub fn tool_definitions() -> Value {
         ),
         tool_def::<BreaksArgs>(
             "breaks",
-            "Check code you have just edited, committed or not: which other repositories stop compiling because of it, and where. Use it after changing or removing anything exported from a Go library. Takes a few seconds, or longer for a large repository.",
+            "Check code you have just edited, committed or not: which other repositories stop compiling because of it, and where. Use it after changing or removing anything exported from a Go library. Takes a few seconds, or minutes the first time it has to compile a large repository.",
         ),
         tool_def::<SearchArgs>(
             "search",
@@ -406,6 +414,7 @@ async fn dispatch_tool(
                 limit: a.limit,
                 timeout_secs: BREAKS_TIMEOUT,
                 scip_go: None,
+                compile: a.compile,
             };
             breaks(store, &options, scope)
         }

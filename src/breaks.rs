@@ -33,6 +33,8 @@ const INTERFACE_METHOD: i32 = 67;
 const PLACES: usize = 5;
 /// An alias can point to an alias. A longer chain is not followed.
 const ALIAS_HOPS: usize = 8;
+/// Every file that uses a name, or null if that isn't known. No answer shows it.
+pub(crate) const ALL_FILES: &str = "all_files";
 /// Marks a file that was too large to read or was not text, so nothing is known about it.
 const UNREAD: &str = "oversized_or_binary";
 
@@ -1224,6 +1226,9 @@ fn name_json(difference: &Difference, certain: bool, edges: &[Edge]) -> Value {
     let symbol = edges.first().map_or("", |e| e.dst.as_str());
     let mut places: BTreeSet<(String, Option<i64>)> = BTreeSet::new();
     let mut types: BTreeSet<String> = BTreeSet::new();
+    // An `implements` link says which type, and not where, so then there is no list.
+    let files = edges.iter().map(|edge| Some(split_file_id(&edge.src)?.1));
+    let files: Option<BTreeSet<String>> = files.collect();
     for edge in edges {
         if edge.kind == "implements" {
             types.insert(readable(&edge.src));
@@ -1237,6 +1242,7 @@ fn name_json(difference: &Difference, certain: bool, edges: &[Edge]) -> Value {
         "change": difference.change.as_str(),
         "certain": certain,
         "uses": edges.len(),
+        ALL_FILES: files,
     });
     if types.is_empty() {
         let first = places.into_iter().take(PLACES);
@@ -1279,21 +1285,35 @@ struct Checked {
 }
 
 impl Checked {
-    fn to_json(&self) -> Value {
+    /// `compiled` projects were in doubt, and Go settled some of them.
+    fn to_json(&self, compiled: usize, settled: usize) -> Value {
         let may_use = self.outside.values().filter(|may| **may).count();
         let files = self.outside.len();
+        let compiler = match compiled {
+            0 => "No compiler was run.".to_string(),
+            n => format!("Compiled with Go because that left a doubt: {n}. Settled: {settled}."),
+        };
         let note = format!(
             "Projects compared with the new version, each from the version it uses now: {}. \
-             Names and signatures were compared. No compiler was run.{}",
+             Names and signatures were compared. {compiler}{}",
             self.compared,
             outside_note(files, may_use, "the changed names"),
         );
         json!({
             "compared": self.compared,
+            "compiled": compiled,
             "files_outside_maps": files,
             "may_use_a_changed_name": may_use,
             "note": note,
         })
+    }
+}
+
+/// Take out of an entry what only further checks need.
+pub(crate) fn hide_files(entry: &mut Value) {
+    let names = entry.get_mut("names").and_then(Value::as_array_mut);
+    for name in names.into_iter().flatten().filter_map(Value::as_object_mut) {
+        name.remove(ALL_FILES);
     }
 }
 
@@ -1322,8 +1342,8 @@ impl Assessment {
         self.unsure.contains(&project(entry))
     }
 
-    pub(crate) fn checked(&self) -> Value {
-        self.checked.to_json()
+    pub(crate) fn checked(&self, compiled: usize, settled: usize) -> Value {
+        self.checked.to_json(compiled, settled)
     }
 
     /// Keep the walk for immediate dependencies. For verified upgrades, a
@@ -1357,7 +1377,7 @@ impl Assessment {
 
     pub(crate) fn append_to(mut self, mut result: Value) -> Value {
         result["commit"] = self.commit;
-        result["checked"] = self.checked.to_json();
+        result["checked"] = self.checked.to_json(0, 0);
         for key in [
             "breaks",
             "may_break",
@@ -1366,7 +1386,9 @@ impl Assessment {
             "no_break_found",
             "up_to_date",
         ] {
-            result[key] = Value::Array(self.lists.remove(key).unwrap_or_default());
+            let mut rows = self.lists.remove(key).unwrap_or_default();
+            rows.iter_mut().for_each(hide_files);
+            result[key] = Value::Array(rows);
         }
         result
     }

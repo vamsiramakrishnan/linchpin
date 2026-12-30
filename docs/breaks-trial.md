@@ -2,6 +2,8 @@
 
 `linchpin breaks` says which repositories stop compiling because of an edit. The Go compiler can say so for certain, if you have every repository checked out and build them all. We checked how often the two agree.
 
+Since then `breaks` has learned to compile the projects it isn't sure about. The first part below is about names and signatures alone, which is what `--no-compile` gives you. [The second](#with-the-compiler) is about both together.
+
 ## What we did
 
 - **Libraries:** `prometheus/common` at v0.75.0 and `prometheus/client_golang` at v1.25.0.
@@ -30,9 +32,27 @@ Each edit gives one answer per project, 840 in all.
 
 Of the 30 answers that are still unsure, 18 are about a changed method and 7 about a method added to an interface. In both cases someone may need the type to fit an interface, and Linchpin doesn't work out where.
 
+## With the compiler
+
+For the fourth round we took edits that names and signatures can't settle. From the names that a project uses and no earlier round had drawn, we took every method, with two different edits, and every interface, with one. Another 12 names per library were drawn from the rest. Libraries, projects and rules are the same as above. That gave 34 edits to `common` and 19 to `client_golang`, and 564 answers. 20 edits were left out or replaced because the library itself no longer compiled.
+
+| Go's type checker | | `breaks` | `may_break` | `not_checked` | No new break |
+| --- | --- | --- | --- | --- | --- |
+| 57 stop compiling | `--no-compile` | 53 | 4 | 0 | 0 |
+| | with the compiler | 57 | 0 | 0 | 0 |
+| 507 still compile | `--no-compile` | 0 | 44 | 11 | 452 |
+| | with the compiler | 0 | 0 | 16 | 491 |
+
+- No break was missed, and nothing in `breaks` was wrong.
+- Of the 48 doubts, the compiler found 4 to be real breaks and cleared 39. The other 5 compile here, but have files for other computers that may use the changed name, so they are `not_checked`.
+- All 16 answers that are still unsure have that cause.
+- For 46 of the 53 edits there was nothing left to check in any project, up from 28.
+
+These edits were chosen to be hard, so they say nothing about how often everyday edits leave a doubt. In the third round, 12 of 80 did.
+
 ## What came before
 
-This was the third round. The first two are why the numbers are what they are.
+The table under "What we found" is from the third round. The first two are why the numbers are what they are.
 
 1. **32 edits to `common`.** 14 of 25 real breaks were certain. 40 of the 327 projects that still compiled were unsure. We used these edits to find out why, so they can't show whether the fixes work on other edits.
 2. **40 new edits to each library.** 92 of 110 real breaks were certain, up from 39 without the fixes. 26 of 730 projects that still compiled were unsure, down from 51. This round also showed a wrong claim: a project that compiles was listed in `already_breaks`, because Linchpin took `interface{}` and `any` for two types. That is fixed.
@@ -59,3 +79,5 @@ Five runs on a computer with 4 cores, each with a different edit, after one run 
 | `prometheus/prometheus` | 790 | 31.5 s | 29.9 to 33.1 s | 46.6 s |
 
 Most of the time goes to Go, which compiles the edited code again. If Go has never built the code on this computer, the first run also builds everything it uses, which can take several minutes for a repository as large as Prometheus.
+
+Compiling a project in doubt comes on top. Five more runs with an edit to `common` that leaves a doubt about Alertmanager took 2.7 s (2.6 to 2.7 s), against 1.6 s (1.5 to 1.7 s) with `--no-compile`. The first run took 18.9 s. In the fourth round, 24 edits needed the compiler, for one to five projects each. They took 17.6 s (4.6 to 105.7 s), with two edits running at once and only part of the code built before.

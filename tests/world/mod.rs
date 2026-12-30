@@ -109,9 +109,27 @@ case "$1" in
       GOFLAGS) echo "$GOFLAGS" ;;
       *) echo "$here/gopath" ;;
     esac ;;
+  mod)
+    for file; do :; done
+    for arg; do
+      case "$arg" in -replace=*) echo "replace ${arg#-replace=}" >> "$file" ;; esac
+    done ;;
   list)
     echo "$PWD GOWORK=$GOWORK" >> "$here/log"
     module=$(sed -n 's/^module //p' go.mod | tr / _)
+    # With a `go.mod` from elsewhere, a project is compiled with the library that it names.
+    for arg in "$@"; do
+      case "$arg" in
+        -modfile=*)
+          lib=$(sed -n 's/^replace ex.org\/lib=//p' "${arg#-modfile=}")
+          echo "$module $lib" >> "$here/compiled"
+          for file in $(find . -name '*.go' ! -name '*_windows.go' | cut -c3-); do
+            printf 'file\t%s\t%s\n' "$PWD" "$file"
+          done
+          problem() { printf 'problem\t%s\tm\t\t"%s"\n' "$1" "$2"; }
+          if [ -f "$here/compile_$module" ]; then . "$here/compile_$module"; fi ;;
+      esac
+    done
     if [ -f "$here/problem_$module" ]; then
       printf 'problem\t%s\tm\t\t"%s"\n' "$PWD" "$(cat "$here/problem_$module")"
     fi

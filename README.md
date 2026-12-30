@@ -119,7 +119,7 @@ Each question started a new Linchpin process on a 4-core cloud machine. Most of 
 
 ## Limits
 
-- `breaks` and `diff` warn which projects may stop compiling. Only a compiler can say for sure, and Linchpin doesn't run one on them.
+- `diff` warns which projects may stop compiling, and doesn't compile them. `breaks` does that where it isn't certain.
 - `breaks` handles Go only.
 - It reads issues, pull requests and build results from github.com only. It doesn't read other trackers or chat.
 - It doesn't watch your repositories. Run `load` again to pick up new commits.

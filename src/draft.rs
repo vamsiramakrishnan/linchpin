@@ -6,7 +6,7 @@
 //! Nothing is written to the database or to the folder.
 
 use crate::auth::AuthorizedScope;
-use crate::breaks::{assess, changed_names, project, Assessment};
+use crate::breaks::{assess, changed_names, hide_files, project, Assessment, ALL_FILES};
 use crate::engine::{check_bounds, is_evidence_row, scoped_view, Investigation};
 use crate::facts::{FactFile, FactSource};
 use crate::ingestion::build_target;
@@ -15,12 +15,14 @@ use crate::model::{
     sha256_hex, symbol_join_key, Batch, Gap, LinchpinError, PackageVersionsMap, Result,
 };
 use crate::repos::{RepoDirectory, RepoName};
+use crate::settle::{settle, Doubt, Library, Verdict};
 use crate::store::{PointerInfo, Store};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Stands for the view and the repository in places that no answer shows.
 const DRAFT: &str = "draft";
@@ -37,6 +39,8 @@ pub struct BreaksOptions {
     pub limit: usize,
     pub timeout_secs: u64,
     pub scip_go: Option<PathBuf>,
+    /// Compile the projects that the maps leave in doubt.
+    pub compile: bool,
 }
 
 fn usage(why: impl Into<String>) -> LinchpinError {
@@ -444,6 +448,42 @@ impl Answer {
         answer
     }
 
+    /// Projects in doubt, compiled with the change. Moves each to the list where it belongs, and
+    /// returns how many Go settled. `clears` says whether nothing else about a project is open.
+    fn settled(&mut self, verdicts: Vec<Verdict>, clears: impl Fn(&Value) -> bool) -> usize {
+        let mut settled = 0;
+        let doubts = self.lists.remove("may_break").unwrap_or_default();
+        for (mut entry, verdict) in doubts.into_iter().zip(verdicts) {
+            let list = match verdict {
+                Verdict::Compiles => {
+                    let cleared = clears(&entry);
+                    if let Some(fields) = entry.as_object_mut() {
+                        fields.remove("names");
+                    }
+                    entry["compiled"] = json!(true);
+                    settled += usize::from(cleared);
+                    if cleared {
+                        "no_break_found"
+                    } else {
+                        "not_checked"
+                    }
+                }
+                Verdict::Breaks { count, first } => {
+                    entry["errors"] = json!(first);
+                    entry["error_count"] = json!(count);
+                    settled += 1;
+                    "breaks"
+                }
+                Verdict::Open(why) => {
+                    entry["not_settled"] = json!(why);
+                    "may_break"
+                }
+            };
+            self.lists.entry(list).or_default().push(entry);
+        }
+        settled
+    }
+
     fn repos(&self, list: &str) -> BTreeSet<&str> {
         let rows = self.lists.get(list).into_iter().flatten();
         rows.filter_map(|row| row["repo"].as_str()).collect()
@@ -546,16 +586,46 @@ pub fn breaks(store: &dyn Store, opts: &BreaksOptions, scope: &AuthorizedScope) 
         .collect();
 
     let mut answer = Answer::new(&before, &after, &edited);
+    let (mut compiled, mut settled) = (0, 0);
+    // The compiler sees all of a project, so ask it only for a caller who may see all of it too.
+    if opts.compile && scope.is_unrestricted() && merged.denied_nodes.is_empty() {
+        let doubt = |entry: &Value| -> Doubt {
+            let rows = merged.kept_rows.iter();
+            let mut rows = rows.filter(|row| !is_evidence_row(row));
+            let row = rows.find(|row| project(row) == project(entry));
+            let names = entry["names"].as_array().into_iter().flatten();
+            let files: Option<Vec<Vec<String>>> = names
+                .map(|name| serde_json::from_value(name[ALL_FILES].clone()).ok())
+                .collect();
+            Doubt {
+                row: row.cloned().unwrap_or_default(),
+                files: files.map(|files| files.into_iter().flatten().collect()),
+            }
+        };
+        let doubts = answer.lists.get("may_break").into_iter().flatten();
+        let doubts: Vec<Doubt> = doubts.map(doubt).collect();
+        let library = Library {
+            repo: &repo,
+            loaded_commit: commit.as_deref(),
+            edited: shop.source_dir(&source, NO_COMMIT),
+        };
+        let time = Duration::from_secs(opts.timeout_secs);
+        let verdicts = settle(store, &shop, &work, &library, &doubts, time)?;
+        compiled = doubts.len();
+        settled = answer.settled(verdicts, |entry| !after.is_unsure(entry));
+    }
     let mut result = merged.summary();
     result["repo"] = json!(repo);
     result["view"] = json!(opts.view);
     result["compared_with_commit"] = json!(commit);
     result["changed_names"] = json!(edited.len());
     result["summary"] = json!(answer.summary());
-    result["checked"] = after.checked();
+    result["checked"] = after.checked(compiled, settled);
     result["does_not_compile"] = json!(problems);
     for list in LISTS {
-        result[list] = Value::Array(answer.lists.remove(list).unwrap_or_default());
+        let mut rows = answer.lists.remove(list).unwrap_or_default();
+        rows.iter_mut().for_each(hide_files);
+        result[list] = Value::Array(rows);
     }
     Ok(merged.names.render(result))
 }
