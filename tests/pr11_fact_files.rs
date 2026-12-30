@@ -95,6 +95,9 @@ fn round_trip(row: &Value, batch: &Batch) -> FactFile {
         FactFile::verify(&encoded.bytes, &encoded.sha256).unwrap(),
         built
     );
+    let (left_out, size) = FactFile::decode_skipped(&encoded.bytes, &encoded.sha256).unwrap();
+    assert_eq!(left_out, built.skipped_files());
+    assert!((8..encoded.bytes.len()).contains(&size), "{size}");
     decoded
 }
 
@@ -197,8 +200,7 @@ fn assert_answers_match_a_scan(store: &SQLiteStore, batches: &BTreeMap<String, B
         assert_eq!(store.batch_package_versions(id).unwrap(), want);
         let mut want: Vec<_> = batch.skipped_files.iter().collect();
         want.sort_by_key(|f| &f.path);
-        let rows = store.skipped_files_for_batches(std::slice::from_ref(id));
-        assert!(rows.unwrap().iter().map(|(_, f)| f).eq(want));
+        assert!(store.skipped_files(id).unwrap().iter().eq(want));
     }
     checked
 }

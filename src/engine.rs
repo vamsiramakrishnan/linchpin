@@ -14,6 +14,7 @@ use crate::syntax::indexed_language;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 fn open_store_mode(readonly: bool) -> Result<Box<dyn Store>> {
     if let Some(manifest) = env_get("MANIFEST") {
@@ -438,7 +439,7 @@ pub struct Investigation<'a> {
     embed_rev_cache: Option<BTreeMap<String, Vec<String>>>,
     embed_sym_cache: Option<BTreeMap<String, String>>,
     non_alias_type_cache: BTreeMap<String, Option<bool>>,
-    skipped_files_cache: Option<Vec<(String, crate::model::SkippedFileRecord)>>,
+    skipped_files_cache: Option<Vec<(String, Arc<Vec<crate::model::SkippedFileRecord>>)>>,
     /// Files outside the maps that were searched, and whether they may use a name asked about.
     outside: BTreeMap<String, bool>,
     pub owners: BTreeMap<String, Option<String>>,
@@ -2420,8 +2421,12 @@ impl<'a> Investigation<'a> {
             return Ok(());
         }
         if self.skipped_files_cache.is_none() {
-            let rows = self.store.skipped_files_for_batches(&self.scip_batches)?;
-            self.skipped_files_cache = Some(rows);
+            let batches: BTreeSet<&String> = self.scip_batches.iter().collect();
+            let lists = batches
+                .into_iter()
+                .map(|bid| Ok((bid.clone(), self.store.skipped_files(bid)?)))
+                .filter(|list| !matches!(list, Ok((_, files)) if files.is_empty()));
+            self.skipped_files_cache = Some(lists.collect::<Result<_>>()?);
         }
         let Some(skipped) = self.skipped_files_cache.as_ref() else {
             return Ok(());
@@ -2456,7 +2461,10 @@ impl<'a> Investigation<'a> {
 
         let sym_pkg = go_pkg_of(sym);
         let mut to_insert = Vec::new();
-        for (bid, sf) in skipped {
+        for (bid, sf) in skipped
+            .iter()
+            .flat_map(|(bid, files)| files.iter().map(move |f| (bid, f)))
+        {
             let Some(row) = self.rows.get(bid) else {
                 continue;
             };

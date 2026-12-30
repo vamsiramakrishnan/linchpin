@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionStats {
@@ -156,13 +156,9 @@ pub trait Store: Send + Sync {
         collect(self, &ids, |f| f.symbol_metas_by_file(&files))
     }
 
-    fn skipped_files_for_batches(
-        &self,
-        batch_ids: &[String],
-    ) -> Result<Vec<(String, SkippedFileRecord)>> {
-        collect(self, &distinct(batch_ids), |f| {
-            Ok(f.skipped_files().to_vec())
-        })
+    /// The files that a batch's map leaves out.
+    fn skipped_files(&self, batch_id: &str) -> Result<Arc<Vec<SkippedFileRecord>>> {
+        Ok(Arc::new(self.facts(batch_id)?.skipped_files().to_vec()))
     }
 
     /// Returns unique indexed target rows across immutable views matching `(repo, commit)`
@@ -242,6 +238,32 @@ fn validate_alias(alias: &str) -> Result<()> {
 pub struct SQLiteStore {
     pool: Pool<SqliteConnectionManager>,
     files: FactFiles,
+    /// The repos and commits that each view has a map of, by the view's name. A view never changes,
+    /// so each is read once.
+    mapped: Mutex<BTreeMap<String, MappedCommits>>,
+}
+
+type MappedCommits = Arc<BTreeSet<(String, String)>>;
+
+/// The repos and commits that a view has a map of. This skips the lists of files, which are nearly
+/// all of a view.
+fn mapped_commits(body: &str) -> Result<MappedCommits> {
+    #[derive(Deserialize)]
+    struct View {
+        #[serde(default)]
+        targets: Vec<Target>,
+    }
+    #[derive(Deserialize)]
+    struct Target {
+        repo: Option<String>,
+        commit: Option<String>,
+        status: Option<String>,
+    }
+    let view: View = serde_json::from_str(body)?;
+    let mapped = view.targets.into_iter();
+    let mapped = mapped.filter(|target| target.status.as_deref() == Some("indexed"));
+    let commits = mapped.filter_map(|target| Some((target.repo?, target.commit?)));
+    Ok(Arc::new(commits.collect()))
 }
 
 impl SQLiteStore {
@@ -291,7 +313,11 @@ impl SQLiteStore {
             .build(manager)
             .map_err(|e| LinchpinError::Storage(format!("sqlite pool error: {e}")))?;
         drop(first);
-        Ok(Self { pool, files })
+        Ok(Self {
+            pool,
+            files,
+            mapped: Mutex::default(),
+        })
     }
 
     pub fn open_memory() -> Result<Self> {
@@ -309,7 +335,28 @@ impl SQLiteStore {
         Ok(Self {
             pool,
             files: FactFiles::new(None),
+            mapped: Mutex::default(),
         })
+    }
+
+    fn mapped_in(&self, conn: &Connection, view: &str) -> Result<MappedCommits> {
+        let lock = || {
+            let poisoned = |_| LinchpinError::Storage("view lock poisoned".to_string());
+            self.mapped.lock().map_err(poisoned)
+        };
+        if let Some(commits) = lock()?.get(view) {
+            return Ok(commits.clone());
+        }
+        let commits = mapped_commits(&view_body(conn, view)?)?;
+        lock()?.insert(view.to_string(), commits.clone());
+        Ok(commits)
+    }
+
+    /// The name of the file that holds a batch's facts.
+    fn fact_file(&self, batch_id: &str) -> Result<String> {
+        let sql = "SELECT facts_sha256 FROM batches WHERE id = ?";
+        query_opt(&*self.conn()?, sql, batch_id)?
+            .ok_or_else(|| LinchpinError::Storage(format!("unknown batch {batch_id}")))
     }
 
     fn write_facts(&self, id: &str, manifest: &Value, batch: &Batch) -> Result<WrittenBatch> {
@@ -568,6 +615,11 @@ fn swap_pointer(
         view: view_name.to_string(),
         updated_at: ts,
     })
+}
+
+fn view_body(conn: &Connection, name: &str) -> Result<String> {
+    query_opt(conn, "SELECT body FROM views WHERE name = ?", name)?
+        .ok_or_else(|| LinchpinError::NotFound(name.to_string()))
 }
 
 /// Whether view `name` already holds exactly `body`. A name in use for anything else is an error.
@@ -854,10 +906,11 @@ impl Store for SQLiteStore {
     }
 
     fn facts(&self, batch_id: &str) -> Result<Arc<FactFile>> {
-        let sql = "SELECT facts_sha256 FROM batches WHERE id = ?";
-        let sha256: String = query_opt(&*self.conn()?, sql, batch_id)?
-            .ok_or_else(|| LinchpinError::Storage(format!("unknown batch {batch_id}")))?;
-        self.files.get(&sha256)
+        self.files.get(&self.fact_file(batch_id)?)
+    }
+
+    fn skipped_files(&self, batch_id: &str) -> Result<Arc<Vec<SkippedFileRecord>>> {
+        self.files.skipped(&self.fact_file(batch_id)?)
     }
 
     fn candidates(
@@ -882,16 +935,17 @@ impl Store for SQLiteStore {
 
     fn find_indexed_targets_for_commit(&self, repo: &str, commit: &str) -> Result<Vec<Value>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached("SELECT body FROM views ORDER BY name")?;
-        let bodies: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
+        let mut stmt = conn.prepare_cached("SELECT name FROM views ORDER BY name")?;
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        let wanted = (repo.to_string(), commit.to_string());
         let mut by_batch: BTreeMap<String, (String, Value)> = BTreeMap::new();
-        for body in bodies {
-            if !body.contains(commit) || !body.contains(repo) {
+        for name in names {
+            if !self.mapped_in(&conn, &name)?.contains(&wanted) {
                 continue;
             }
-            let view: Value = serde_json::from_str(&body)?;
+            let view: Value = serde_json::from_str(&view_body(&conn, &name)?)?;
             for target in view
                 .get("targets")
                 .and_then(Value::as_array)

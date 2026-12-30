@@ -767,3 +767,42 @@ fn a_symbol_the_pinned_commit_does_not_define_is_a_gap() {
     let gaps = answer["gaps"].to_string();
     assert!(gaps.contains("symbol absent at pinned commit"), "{answer}");
 }
+
+#[test]
+fn a_commit_is_found_as_soon_as_a_view_with_a_map_of_it_is_stored() {
+    let store = SQLiteStore::open_memory().unwrap();
+    ingest(&store, &root().join("examples/demo.json"), None).unwrap();
+    let key = store.repos().unwrap().key("demo/pricing");
+    let maps_of = |commit| {
+        let rows = store.find_indexed_targets_for_commit(&key, commit);
+        rows.unwrap().len()
+    };
+    assert_eq!(
+        (maps_of(BASE_PRICING_SHA), maps_of(HEAD_PRICING_SHA)),
+        (1, 0)
+    );
+
+    // Naming the commit isn't enough: a target may have no map.
+    let mut planned = store.view("demo").unwrap();
+    planned["view"] = json!("planned");
+    let targets = planned["targets"].as_array_mut().unwrap();
+    let pricing = targets
+        .iter_mut()
+        .find(|t| t["repo"] == json!(key))
+        .unwrap();
+    pricing["commit"] = json!(HEAD_PRICING_SHA);
+    pricing["status"] = json!("unindexed");
+    store
+        .publish("planned", &planned, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(
+        (maps_of(BASE_PRICING_SHA), maps_of(HEAD_PRICING_SHA)),
+        (1, 0)
+    );
+
+    ingest(&store, &root().join("examples/head.json"), Some("demo")).unwrap();
+    assert_eq!(
+        (maps_of(BASE_PRICING_SHA), maps_of(HEAD_PRICING_SHA)),
+        (1, 1)
+    );
+}

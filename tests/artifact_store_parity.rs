@@ -221,9 +221,13 @@ fn artifact_store_answers_every_query_like_sqlite() {
         assert!(!rows.is_empty(), "{file:?}");
         assert_eq!(art.symbol_meta_by_files(&batches, &file).unwrap(), rows);
     }
-    let rows = sql.skipped_files_for_batches(&batches).unwrap();
-    assert_eq!(rows.len(), 3);
-    assert_eq!(art.skipped_files_for_batches(&batches).unwrap(), rows);
+    let mut skipped = 0;
+    for batch in &batches {
+        let rows = sql.skipped_files(batch).unwrap();
+        assert_eq!(art.skipped_files(batch).unwrap(), rows);
+        skipped += rows.len();
+    }
+    assert_eq!(skipped, 3);
 
     let mut packages = 0;
     for batch in &batches {
