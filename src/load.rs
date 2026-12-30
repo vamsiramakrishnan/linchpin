@@ -5,7 +5,7 @@
 //! changed. Git, Go and `scip-go` do the work, each started without a shell.
 
 use crate::auth::AuthorizedScope;
-use crate::checks::run_isolated_command_with;
+use crate::checks::{redact_text, run_isolated_command_raw};
 use crate::engine::scoped_view;
 use crate::ingestion::{ingest, read_go_module_path, skips_folder};
 use crate::model::{digest, relative, sha256_hex, LinchpinError, Result};
@@ -63,7 +63,7 @@ static GO_COMMIT_VERSION: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Increase this when maps are made in another way, so that old ones are not used again.
-const MAP_FORMAT: u32 = 1;
+const MAP_FORMAT: u32 = 2;
 
 /// Makes `go list` print one line for each package that has a problem: its folder, its name, the
 /// package it was built to test, if any, then why. If the problem is with the package itself, a
@@ -293,7 +293,8 @@ impl<'a> Workshop<'a> {
         Err(missing("scip-go", why))
     }
 
-    /// Run a program. An error holds the end of what it printed, without anything secret.
+    /// Run a program. What it printed is returned as it is, and can hold something secret. An error
+    /// holds the end of it, without that.
     pub(crate) fn run(
         &self,
         argv: &[&str],
@@ -302,7 +303,7 @@ impl<'a> Workshop<'a> {
     ) -> std::result::Result<String, String> {
         let argv: Vec<String> = argv.iter().map(|a| (*a).to_string()).collect();
         let set: Vec<(&str, &str)> = NEVER_ASK.iter().chain(set).copied().collect();
-        let done = run_isolated_command_with(&argv, cwd, self.opts.timeout_secs, NETWORK_ENV, &set)
+        let done = run_isolated_command_raw(&argv, cwd, self.opts.timeout_secs, NETWORK_ENV, &set)
             .map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&done.output).into_owned();
         match (done.status.as_str(), done.truncated) {
@@ -600,6 +601,7 @@ fn reason(text: &str) -> String {
         return "it doesn't exist, or Git has no sign-in for this server. Try `git clone` by hand"
             .to_string();
     }
+    let text = redact_text(text.as_bytes());
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let last = lines.iter().rev().filter(|l| !l.is_empty()).take(3);
     let mut last: Vec<&str> = last.copied().collect();
@@ -638,6 +640,13 @@ fn partial_files(
         // Go quotes the reason, and JSON reads the same quotes.
         let why = serde_json::from_str(why).unwrap_or_else(|_| why.to_string());
         let why = why.replace(['\n', '\t'], " ").trim().to_string();
+        let why = if redact_text(why.as_bytes()) == why {
+            why
+        } else {
+            "Go reports a problem. The message may hold something secret, so it isn't shown here. \
+             `go vet ./...` prints it"
+                .to_string()
+        };
         let Ok(rel) = Path::new(folder).strip_prefix(dir) else {
             // The problem isn't with one package but with the module.
             return Err(why);

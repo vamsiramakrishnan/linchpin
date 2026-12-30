@@ -393,6 +393,20 @@ fn two_repositories_with_the_same_module_are_not_mixed_up() {
 }
 
 #[test]
+fn a_problem_counts_even_if_its_message_looks_like_a_secret() {
+    let world = World::new();
+    world.commit("a/app", &[app(&[])]);
+    let problem = world.path("bin/problem_ex.org_app");
+    fs::write(problem, "undefined: auth.Token is hunter2").unwrap();
+    let report = world.load(&["./a/app"]);
+    let partly = &report["partly_loaded"][0];
+    assert_eq!(partly["files"], 1, "{report}");
+    let reason = partly["reason"].as_str().unwrap();
+    assert!(reason.contains("go vet"), "{reason}");
+    assert!(!report.to_string().contains("hunter2"), "{report}");
+}
+
+#[test]
 fn a_problem_that_go_finds_is_reported_and_tried_again() {
     let world = World::new();
     world.commit("a/lib", &[lib(&["Calc"])]);

@@ -82,6 +82,19 @@ fn three_projects() -> World {
 }
 
 #[test]
+fn a_folder_can_have_a_name_that_looks_like_a_secret() {
+    let world = World::new();
+    world.commit("a/token-lib", &[lib(&["Calc"])]);
+    world.git("a/token-lib", &["tag", "v1.0.0"]);
+    let calls = [("ex.org/lib", "v1.0.0", "Calc")];
+    world.commit("a/app", &[user("ex.org/app", &calls)]);
+    world.load(&["./a/token-lib", "./a/app"]);
+    world.write("a/token-lib", &[lib(&["Other"])]);
+    let answer = breaks(&world, &["a/token-lib"]);
+    assert_eq!(repos(&answer, "breaks"), ["a/app"], "{answer}");
+}
+
+#[test]
 fn it_says_who_an_uncommitted_change_breaks_and_leaves_everything_as_it_was() {
     let world = three_projects();
     let same = breaks(&world, &["a/lib"]);
