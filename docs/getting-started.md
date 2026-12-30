@@ -1,11 +1,12 @@
 # Use Linchpin on your own code
 
-- **Go:** one command loads your repositories. Start with [Load Go repositories](#load-go-repositories).
+- **Any language:** one command loads your repositories, so that you can [search their text](reference.md#search-for-text).
+- **Go:** the same command also finds out who uses what. Start with [Load your repositories](#load-your-repositories).
 - **TypeScript:** you make the maps yourself for now. Start with [step 1](#1-make-a-map-of-each-repository).
 
-## Load Go repositories
+## Load your repositories
 
-You need Linchpin (see the [README](../README.md)), Git, Go, and the free tool [scip-go](https://github.com/scip-code/scip-go):
+You need Linchpin (see the [README](../README.md)) and Git. If any of your repositories has Go code, you also need Go and the free tool [scip-go](https://github.com/scip-code/scip-go):
 
 ```bash
 go install github.com/scip-code/scip-go/cmd/scip-go@v0.2.10
@@ -18,7 +19,9 @@ export LINCHPIN_DB=~/code/linchpin.sqlite
 linchpin load github.com/acme/pricing github.com/acme/shop
 ```
 
-Linchpin fetches them, makes a map of every Go module and works out which version of `pricing` the shop uses. If that is an older release, it loads that release too. You can now ask questions of the view `main`. Go to [step 3](#3-ask-who-uses-a-function), where `--file` is a Go file.
+Linchpin fetches them and keeps the text of every file, so you can search all of it with `linchpin search --view main "some text" --mode text`, whatever the language.
+
+For Go code it does more. It makes a map of every Go module and works out which version of `pricing` the shop uses. If that is an older release, it loads that release too. You can now ask questions of the view `main`. Go to [step 3](#3-ask-who-uses-a-function), where `--file` is a Go file.
 
 Good to know:
 
@@ -36,7 +39,7 @@ The output tells you what to look at:
 | `unknown_versions` | One repository uses another, but no tag or commit matches the version. Answers about that use are marked not complete. |
 | `partly_loaded` | Go found a problem in these files, such as a library it couldn't download. An answer mentions them if they contain the name you ask about. |
 | `unindexed` | These modules have no map. Every answer is marked not complete until they do. The command ends with exit code 3. |
-| `not_loaded` | These repositories have no Go code. |
+| `text_only` | These repositories have no Go code. You can search their text, but other questions don't cover them. |
 
 ## Load TypeScript repositories
 

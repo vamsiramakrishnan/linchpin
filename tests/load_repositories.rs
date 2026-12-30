@@ -31,7 +31,7 @@ fn it_loads_repositories_with_the_older_versions_they_use() {
     );
     write_file(&world.path("a/docs"), "readme.md", "No code here\n");
     world.git("a/docs", &["init", "-q", "-b", "main"]);
-    world.save("a/docs");
+    let docs = world.save("a/docs");
     write_file(
         &world.path(""),
         "repos.txt",
@@ -47,8 +47,8 @@ fn it_loads_repositories_with_the_older_versions_they_use() {
     );
     assert_eq!(report["loaded"].as_array().unwrap().len(), 3);
     assert_eq!(
-        report["not_loaded"],
-        json!([{"repo": "a/docs", "reason": "no Go code"}])
+        report["text_only"],
+        json!([{"repo": "a/docs", "commit": docs}])
     );
     let older =
         json!([{"repo": "a/lib", "version": "v1.0.0", "commit": old, "used_by": ["a/app"]}]);
@@ -63,6 +63,9 @@ fn it_loads_repositories_with_the_older_versions_they_use() {
     let answer = world.refs("a/lib", "a.go", "3");
     assert_eq!(users(&answer), ["a/app/a.go", "a/web/a.go"], "{answer}");
     assert_eq!(answer["coverage"], "indexed_scope", "{answer}");
+    assert_eq!(answer["checked"]["text_only"], 1);
+    let note = answer["checked"]["note"].as_str().unwrap();
+    assert!(note.contains("without Go code: 1."), "{note}");
 
     // Nothing new: the same view, and no work done again.
     let log = fs::read(world.path("bin/log")).unwrap();
@@ -71,6 +74,12 @@ fn it_loads_repositories_with_the_older_versions_they_use() {
     assert_eq!(again["view"], report["view"]);
     assert_eq!(fs::read(world.path("bin/log")).unwrap(), log);
     assert_eq!(world.checkouts().len(), 5);
+    let without_docs = world.load(&["./a/lib", "./a/app", "./a/web"]);
+    assert_eq!(without_docs["text_only"], json!([]));
+    let checked = &world.refs("a/lib", "a.go", "3")["checked"];
+    assert_eq!(checked["text_only"], 0);
+    assert!(!checked["note"].as_str().unwrap().contains("without Go"));
+    world.load(&args);
 
     // A new commit moves the name to a new view, and drops the files nothing uses now.
     let app2 = world.commit("a/app", &[app(&[("ex.org/lib", "v1.1.0", "New")])]);
@@ -107,6 +116,52 @@ fn the_text_of_what_it_loads_can_be_searched() {
     let views = store.list_views().unwrap();
     let older = views.iter().find(|v| v.starts_with("main-used-"));
     assert_eq!(find(older.unwrap()), "old notes");
+}
+
+#[test]
+fn repositories_in_any_language_can_be_searched_and_need_no_go() {
+    let world = World::new();
+    let does_not_start = "#!/bin/sh\necho no go here\nexit 1\n";
+    write_file(&world.path("bin"), "go", does_not_start);
+    let code = "def charge_card(x):\n    return x\n";
+    write_file(&world.path("a/pay"), "charge.py", code);
+    let code = "class Buy { int go() { return Pay.charge_card(5); } }\n";
+    write_file(&world.path("a/shop"), "src/Buy.java", code);
+    for repo in ["a/pay", "a/shop"] {
+        world.git(repo, &["init", "-q", "-b", "main"]);
+        world.save(repo);
+    }
+    let report = world.load(&["./a/pay", "./a/shop"]);
+    assert_eq!(report["loaded"], json!([]));
+    assert_eq!(report["text_only"].as_array().unwrap().len(), 2);
+    let search = |more: &[&str]| -> Value {
+        let ask = [&["search", "charge_card", "--view", "main"], more].concat();
+        serde_json::from_slice(&world.linchpin(&ask).stdout).unwrap()
+    };
+    let found = search(&["--mode", "text"]);
+    assert_eq!(users(&found), ["a/pay/charge.py", "a/shop/src/Buy.java"]);
+    assert_eq!(found["gaps"], json!([]));
+
+    // Without a map, "nothing found" would be a wrong answer.
+    let everywhere = search(&[]);
+    assert_eq!(everywhere["coverage"], "partial");
+    let gap = &everywhere["gaps"][0];
+    assert_eq!(gap["code"], "UNINDEXED");
+    let detail = gap["detail"].as_str().unwrap();
+    assert!(detail.contains("definitions: 2. Search"), "{detail}");
+    let one = search(&["--repo", "a/pay"]);
+    assert_eq!(one["gaps"][0]["target"], "a/pay");
+    let users_of = world.refs("a/pay", "charge.py", "1");
+    assert_eq!(users_of["coverage"], "partial");
+    let detail = users_of["gaps"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("no Go code"), "{detail}");
+
+    world.commit("a/lib", &[lib(&["Calc"])]);
+    let said = world.refuses(&["./a/pay", "./a/lib"]);
+    assert!(
+        said.contains("a/lib: cannot run go") && said.contains("no go here"),
+        "{said}"
+    );
 }
 
 #[test]

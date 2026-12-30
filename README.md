@@ -61,13 +61,13 @@ For Go, one command fetches your repositories, makes the maps and loads them, wi
 linchpin load github.com/acme/pricing github.com/acme/shop
 ```
 
-You need Go and `scip-go` for this. The [guide](docs/getting-started.md) shows this, and what to do for TypeScript.
+Repositories in any language can be searched. Go code also gets a map, so that you can ask who uses a function and what an edit breaks. For that you need Go and `scip-go`. The [guide](docs/getting-started.md) shows this, and what to do for TypeScript.
 
 ## What you can do with it
 
 | You want to | Command |
 | --- | --- |
-| Load your Go repositories | `load` |
+| Load your repositories | `load` |
 | Find a function by name | `search` |
 | Search the text of every file, in all repositories | `search --mode text` |
 | See who uses a function, type or field | `refs` |
@@ -123,7 +123,7 @@ Each question started a new Linchpin process on a 4-core cloud machine. Most of 
 - `breaks` handles Go only.
 - It reads issues, pull requests and build results from github.com only. It doesn't read other trackers or chat.
 - It doesn't watch your repositories. Run `load` again to pick up new commits.
-- `load` handles Go only. For TypeScript, you make the maps yourself.
+- `load` makes maps of Go code only. For TypeScript, you make the maps yourself. Code in other languages can be searched as text, but Linchpin can't tell who uses what in it.
 - Go and TypeScript are tested on large projects. The package, security and service answers are tested on small examples.
 - It keeps its data in one SQLite database on one machine.
 - It has no web page to search from, and no ready-made program to download.

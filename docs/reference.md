@@ -26,7 +26,7 @@ New here? Start with the [README](../README.md) and [Use Linchpin on your own co
 
 | Code | What it means | What to do |
 | --- | --- | --- |
-| `UNINDEXED` | A repository or file wasn't loaded. | Make its map again from the same commit, and load it. |
+| `UNINDEXED` | A repository or file wasn't loaded, or has no map. | Make its map again from the same commit, and load it. If the repository has no Go code, search its text instead. |
 | `INCOMPLETE_TEXT` | A text search didn't look everywhere: a repository's text wasn't loaded, a file is over 10 MiB, or the search ran out of time. | Load the repository with `linchpin load`, or name a repository or path to search. |
 | `PIN_MISMATCH` | A repository uses a version that isn't loaded. | Load that version, or correct `pins` in the manifest. |
 | `UNVERIFIED_BINDING` | The manifest doesn't say which version is used. | Add it to `pins`. |
@@ -270,9 +270,9 @@ linchpin search --view main "retry_limit" --mode text
 | `--path` | Looks only in files whose path contains this. |
 | `--repo` | Looks only in this repository. |
 
-Without `--mode`, `search` looks for functions, types and other definitions by name. The same options work over MCP and HTTP.
+Without `--mode`, `search` looks for functions, types and other definitions by name. That needs a map, so for repositories without one it reports a gap. The same options work over MCP and HTTP.
 
-Text comes from repositories loaded with `linchpin load`, at the commit that was loaded. Files that aren't text are passed over. A search stops after 10 seconds, and says so.
+Text comes from repositories loaded with `linchpin load`, at the commit that was loaded. The language makes no difference. Files that aren't text are passed over. A search stops after 10 seconds, and says so.
 
 ## See what happened around code
 

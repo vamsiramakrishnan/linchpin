@@ -159,6 +159,11 @@ pub(crate) fn scoped_rows(
     Ok((key, rows))
 }
 
+/// Whether this is a repository without Go code. It has no map, but its text can be searched.
+pub(crate) fn is_text_row(row: &Value) -> bool {
+    row["status"] == "text"
+}
+
 /// The commits in a view that the caller may see: each repo's name, its key and the commit.
 pub(crate) fn scoped_commits(
     store: &dyn Store,
@@ -1110,7 +1115,7 @@ impl<'a> Investigation<'a> {
                 if let Some(bid) = bid_opt {
                     scip_batches.push(bid.to_string());
                 }
-            } else if !row_had_gap {
+            } else if !row_had_gap && !is_text_row(r) {
                 let target_name = r.get("target").and_then(Value::as_str).unwrap_or("unknown");
                 let status_str = status.unwrap_or("missing");
                 gaps.insert(Gap::new(
@@ -2420,6 +2425,14 @@ impl<'a> Investigation<'a> {
         if !sym.starts_with("scip:") || self.scip_batches.is_empty() {
             return Ok(());
         }
+        // Without Go code, a repository can't use a name from Go. It may use any other.
+        if parse_scip_symbol(sym).is_some_and(|name| name.manager != "gomod") {
+            for row in self.kept_rows.iter().filter(|row| is_text_row(row)) {
+                let repo = row["repo"].as_str().unwrap_or_default();
+                let detail = "there is no map of this repository, only its text";
+                self.gaps.insert(Gap::new("UNINDEXED", repo, detail));
+            }
+        }
         if self.skipped_files_cache.is_none() {
             let batches: BTreeSet<&String> = self.scip_batches.iter().collect();
             let lists = batches
@@ -3016,13 +3029,22 @@ impl<'a> Investigation<'a> {
         let maps = rows.clone().count();
         let repos: BTreeSet<_> = rows.filter_map(|row| row["repo"].as_str()).collect();
         let may_use = self.outside.values().filter(|may| **may).count();
+        let text_only = self.kept_rows.iter().filter(|row| is_text_row(row)).count();
+        let not_searched = match text_only {
+            0 => String::new(),
+            _ => format!(
+                " Repositories without Go code: {text_only}. They have no map and were not \
+                 searched, but a text search covers them."
+            ),
+        };
         json!({
             "maps": maps,
             "repositories": repos.len(),
+            "text_only": text_only,
             "files_outside_maps": self.outside.len(),
             "may_use_it": may_use,
             "note": format!(
-                "Repositories whose compiler maps were searched: {}.{}",
+                "Repositories whose compiler maps were searched: {}.{}{not_searched}",
                 repos.len(),
                 outside_note(self.outside.len(), may_use, "this name"),
             ),

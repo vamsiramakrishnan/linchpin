@@ -236,9 +236,14 @@ pub(crate) struct Snapshot {
 pub(crate) struct Workshop<'a> {
     opts: &'a LoadOptions,
     work: PathBuf,
+    /// Or why they don't start. Only a repository with Go code needs them.
+    go: std::result::Result<GoTools, String>,
+}
+
+struct GoTools {
     scip_go: String,
     /// What `scip-go` and `go` say their versions are. A map made by another version is not reused.
-    tools: String,
+    versions: String,
 }
 
 impl<'a> Workshop<'a> {
@@ -250,23 +255,24 @@ impl<'a> Workshop<'a> {
         let mut shop = Self {
             opts,
             work,
-            scip_go: "scip-go".to_string(),
-            tools: String::new(),
+            go: Err(String::new()),
         };
-        shop.find_tools()?;
+        shop.run(&["git", "--version"], None, &[])
+            .map_err(|why| usage(format!("cannot run git: {why}")))?;
+        shop.go = shop.find_go_tools();
         Ok(shop)
     }
 
-    fn find_tools(&mut self) -> Result<()> {
+    fn find_go_tools(&self) -> std::result::Result<GoTools, String> {
         let missing = |tool: &str, why: String| {
-            usage(format!(
-                "cannot run {tool}: {why}. This command needs git, go and scip-go. \
+            format!(
+                "cannot run {tool}: {why}. Go code needs go and scip-go. \
                  To get scip-go: {INSTALL_SCIP_GO}"
-            ))
+            )
         };
-        let run = |tool: &str, arg: &str| self.run(&[tool, arg], None, &[]);
-        run("git", "--version").map_err(|why| missing("git", why))?;
-        let go = run("go", "version").map_err(|why| missing("go", why))?;
+        let go = self
+            .run(&["go", "version"], None, &[])
+            .map_err(|why| missing("go", why))?;
         let mut places = Vec::new();
         if let Some(chosen) = &self.opts.scip_go {
             places.push(chosen.to_string_lossy().into_owned());
@@ -282,9 +288,10 @@ impl<'a> Workshop<'a> {
         for place in places {
             match self.run(&[&place, "--version"], None, &[]) {
                 Ok(version) => {
-                    self.tools = format!("{}\n{}", version.trim(), go.trim());
-                    self.scip_go = place;
-                    return Ok(());
+                    return Ok(GoTools {
+                        versions: format!("{}\n{}", version.trim(), go.trim()),
+                        scip_go: place,
+                    });
                 }
                 Err(e) if why.is_empty() => why = e,
                 Err(_) => {}
@@ -443,7 +450,12 @@ impl<'a> Workshop<'a> {
         let mut modules = Vec::new();
         for (folder, path) in go_modules(&dir).map_err(|e| e.to_string())? {
             if wanted(&path) {
-                let map = self.make_map(source, commit, &dir, &folder);
+                let map = if dir.join(&folder).join("go.mod").is_file() {
+                    let tools = self.go.as_ref().map_err(String::clone)?;
+                    self.make_map(tools, source, commit, &dir, &folder)
+                } else {
+                    Err("this Go code has no go.mod".to_string())
+                };
                 modules.push(Module { folder, path, map });
             }
         }
@@ -458,6 +470,7 @@ impl<'a> Workshop<'a> {
     /// Go which packages have a problem.
     fn make_map(
         &self,
+        tools: &GoTools,
         source: &Source,
         commit: &str,
         dir: &Path,
@@ -468,7 +481,7 @@ impl<'a> Workshop<'a> {
             source.name,
             commit,
             folder,
-            self.tools
+            tools.versions
         ]));
         let whole = format!("maps/{key}.scip");
         if self.work.join(&whole).exists() {
@@ -478,9 +491,6 @@ impl<'a> Workshop<'a> {
             });
         }
         let module_dir = dir.join(folder);
-        if !module_dir.join("go.mod").is_file() {
-            return Err("this Go code has no go.mod".to_string());
-        }
         let check = [
             "go", "list", "-e", "-test", "-export", "-f", PROBLEMS, "./...",
         ];
@@ -512,7 +522,7 @@ impl<'a> Workshop<'a> {
             let part = map.with_extension("part");
             let out = part.to_string_lossy();
             let argv = [
-                &*self.scip_go,
+                &*tools.scip_go,
                 "index",
                 "--quiet",
                 "--module-version",
@@ -829,6 +839,17 @@ pub(crate) fn row(
     Ok(row)
 }
 
+/// A repository without Go code. There is no map of it, but its text can be searched.
+fn text_row(source: &Source, snapshot: &Snapshot) -> Value {
+    json!({
+        "host": source.repo.host(),
+        "repo": source.repo.path(),
+        "commit": snapshot.commit,
+        "target": "text",
+        "status": "text",
+    })
+}
+
 /// Publish `targets` under a name that their content decides, so that loading the same thing twice
 /// changes nothing. Returns the name, and what could not be loaded.
 fn publish(
@@ -1100,7 +1121,7 @@ fn load_older(
     Ok((report, snapshots, unindexed))
 }
 
-/// Keep the text of every commit that a view has, so that it can be searched.
+/// Keep the text of these commits, so that it can be searched. A view must have each of them.
 fn keep_texts<'a>(
     store: &dyn Store,
     shop: &Workshop<'_>,
@@ -1108,8 +1129,8 @@ fn keep_texts<'a>(
     snapshots: impl Iterator<Item = &'a Snapshot>,
 ) -> Result<()> {
     let repos = store.repos()?;
-    let in_a_view: Vec<&Snapshot> = snapshots.filter(|s| !s.modules.is_empty()).collect();
-    in_parallel(&in_a_view, shop.opts.jobs, |snapshot| {
+    let snapshots: Vec<&Snapshot> = snapshots.collect();
+    in_parallel(&snapshots, shop.opts.jobs, |snapshot| {
         let source = &sources[snapshot.source];
         let dir = shop.source_dir(source, &snapshot.commit);
         store.put_text(&repos.key(&source.name), &snapshot.commit, &dir)
@@ -1178,12 +1199,13 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
     let mut snapshots = map_all(&shop, &sources, commits)?;
     let mut links = Links::default();
     for snapshot in &snapshots {
+        if snapshot.modules.is_empty() {
+            let row = text_row(&sources[snapshot.source], snapshot);
+            links.targets.push(row);
+        }
         for module in &snapshot.modules {
             links.add(&shop, &sources, &snapshots, (snapshot, module))?;
         }
-    }
-    if links.targets.is_empty() {
-        return Err(usage("none of these repositories has Go code"));
     }
     let (older_versions, older, mut unindexed) = load_older(store, &shop, &sources, &links.older)?;
 
@@ -1191,7 +1213,8 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
     eprintln!("loading");
     let (view, missing) = publish(store, &shop.work, &opts.name, &links.targets)?;
     unindexed.extend(missing);
-    keep_texts(store, &shop, &sources, snapshots.iter().chain(&older))?;
+    let used = older.iter().filter(|s| !s.modules.is_empty());
+    keep_texts(store, &shop, &sources, snapshots.iter().chain(used))?;
     let before = match store.get_pointer(&opts.name) {
         Ok(info) => Some(info.view),
         Err(LinchpinError::NotFound(_)) => None,
@@ -1202,9 +1225,9 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
         store.set_pointer(&opts.name, &view, before.as_deref())?;
     }
 
-    let (with_go, without): (Vec<_>, Vec<_>) =
-        snapshots.iter().partition(|s| !s.modules.is_empty());
-    let loaded: Vec<Value> = with_go
+    let (text_only, mapped): (Vec<_>, Vec<_>) =
+        snapshots.iter().partition(|s| s.modules.is_empty());
+    let loaded: Vec<Value> = mapped
         .iter()
         .map(|s| {
             json!({
@@ -1214,9 +1237,9 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
             })
         })
         .collect();
-    let not_loaded: Vec<Value> = without
+    let text_only: Vec<Value> = text_only
         .iter()
-        .map(|s| json!({"repo": sources[s.source].name, "reason": "no Go code"}))
+        .map(|s| json!({"repo": sources[s.source].name, "commit": s.commit}))
         .collect();
     snapshots.extend(older);
     tidy(&shop, &sources, &snapshots)?;
@@ -1225,7 +1248,7 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
         "view": view,
         "changed": changed,
         "loaded": loaded,
-        "not_loaded": not_loaded,
+        "text_only": text_only,
         "older_versions": older_versions,
         "unknown_versions": links.unknown,
         "partly_loaded": partly_mapped(&sources, &snapshots),

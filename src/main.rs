@@ -38,7 +38,8 @@ Examples:
   linchpin load --from repos.txt
 
 Private repositories work if `git clone` and `go build` work for you. Run it again to pick up
-new commits. It loads committed code only, and only Go so far.";
+new commits. It loads committed code only. Go code gets a map, which `refs` and `breaks` need.
+Of all other code only the text is loaded, for `search --mode text`.";
 
 const BREAKS_HELP: &str = "\
 Example:
@@ -174,7 +175,7 @@ enum Commands {
         #[arg(long)]
         base: Option<String>,
     },
-    /// Fetch repositories, map their Go code and load them, with the older versions they use
+    /// Fetch repositories in any language, map their Go code and load them for questions and search
     #[command(after_help = LOAD_HELP)]
     Load {
         /// Such as github.com/acme/api, a Git address, or ./folder. Add #name for a branch or tag
