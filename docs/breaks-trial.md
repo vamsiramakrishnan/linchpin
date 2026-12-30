@@ -70,6 +70,7 @@ All answers are with `--no-compile`, before and after the fix:
 - 0.9.0 missed 31 breaks. 30 of those projects were in `no_break_found`, and one in `may_already_break`, which says that the edit adds nothing. Now none are missed, and nothing in `breaks` is wrong.
 - The 12 in `may_break` are all from the renamed field. The name `Buckets` in a library could belong to another type, so only a compile can tell.
 - The 9 new doubts about projects that still compile come from one file in `controller-runtime` that uses newer Go than Linchpin can read. It counts every name in such a file.
+- With the compiler, no doubt was left. We ran the two edits that leave doubts again without `--no-compile`. Of the 22 projects in `may_break`, 13 moved to `breaks` and really stop compiling. 8 were cleared, and one is `not_checked` because it has files for other computers. Each run took about 17 minutes, because we had emptied Go's cache and the computer was busy with other work.
 - We found the problem with these 4 edits and used them again to check the fix, so they don't show how it does on others.
 
 Reading the libraries makes `load` slower. For 7 of these repositories, with their maps already made, it took 24.0 s (22.9 to 25.4 s), against 21.5 s (20.0 to 23.3 s) without. `breaks` took 2.9 s (2.8 to 3.2 s) for the first edit, the same as before. That is five runs each on a computer with 4 cores, after one run that doesn't count. Go's own work takes most of the time.
