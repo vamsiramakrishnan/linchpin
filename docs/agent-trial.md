@@ -1,15 +1,79 @@
 # Does Linchpin help a coding agent?
 
-We asked an agent 20 questions, each once with Linchpin and once without, on 28 December 2026. Ten were about one repository. Ten were about a library and 11 projects that use it.
+We have tested this on two jobs, with real open source code and the compiler or the language's own editor tool deciding who was right.
 
-**For finding where something is used, Linchpin made no clear difference.** When the agent had all the code in front of it, it did well with ordinary text search.
+**Agents gave the same right answers with and without Linchpin.** Today's agents are good at finding their way through code they can copy and search. What changed was the time it took and what had to be on the machine.
 
-| | Every place found, without | Every place found, with |
-| --- | --- | --- |
-| One repository, 10 questions | 8 | 9 |
-| Twelve repositories, 10 questions | 10 | 10 |
+| Job | Right without Linchpin | Right with Linchpin | What else differed |
+| --- | --- | --- | --- |
+| [Change a shared library without breaking other repositories](#changing-a-shared-library), 18 tasks | 18 when compiling everything, 18 when only searching | 18 | With Linchpin, 3 to 5 times faster than compiling everything. Not faster than searching, and it cost more on the harder tasks. |
+| [Answer for eleven repositories that aren't on the machine](#third-trial-the-other-repositories-are-elsewhere), 11 questions | 11 when it could copy them, 1 when it couldn't | 11 | Faster than compiling, and about twice the cost |
+| Find every use of a name, one repository, 10 questions | 8 | 9 | No clear difference |
+| Find every use of a name, twelve repositories, 10 questions | 10 | 10 | No clear difference |
 
-We then tried a harder question: [which projects break if they move to the newest version of the library?](#a-harder-question-what-breaks) That trial exposed a gap in the original version of `diff`.
+## Changing a shared library
+
+This is the job that `linchpin breaks` is for. We ran it on 30 December 2026 with Linchpin 0.8.0.
+
+### The tasks
+
+The libraries are `prometheus/common` and `prometheus/client_golang`. Eleven public Prometheus repositories use the first, and ten use the second.
+
+- **Who breaks? 12 tasks.** The library has one edit that isn't committed. Which repositories stop compiling because of it?
+- **Clean up, 6 tasks.** Here are 5 to 9 exported functions. Delete each one that no other repository needs, and keep the rest.
+
+Each task was done three ways, in a new session each time:
+
+- **With Linchpin:** the agent had the library, Go and Linchpin. The other repositories weren't on its machine.
+- **Compiling:** the agent could copy every repository, search it and compile it.
+- **Searching:** the agent could copy and search every repository, but Go wasn't there.
+
+### Results
+
+All 54 sessions were right. No agent missed a repository, named a wrong one, deleted a function that was needed or kept one that wasn't.
+
+Median (range) for each session:
+
+| Who breaks? 12 tasks | With Linchpin | Compiling | Searching |
+| --- | --- | --- | --- |
+| Exactly right | 12 | 12 | 12 |
+| Time | 21 s (16 to 67) | 113 s (52 to 236) | 22 s (18 to 40) |
+| Cost | $0.20 (0.07 to 1.02) | $0.21 (0.17 to 0.39) | $0.15 (0.07 to 0.42) |
+| Tokens | 64k (43k to 306k) | 78k (62k to 163k) | 60k (31k to 169k) |
+
+| Clean up, 6 tasks | With Linchpin | Compiling | Searching |
+| --- | --- | --- | --- |
+| Exactly right | 6 | 6 | 6 |
+| Agent said it was sure | 6 | 4 | 4 |
+| Time | 177 s (82 to 358) | 531 s (318 to 922) | 99 s (73 to 123) |
+| Cost | $1.29 (0.64 to 2.63) | $0.90 (0.48 to 0.97) | $0.82 (0.68 to 1.24) |
+| Tokens | 783k (391k to 2,564k) | 490k (179k to 594k) | 377k (308k to 636k) |
+
+- **Compared with compiling,** Linchpin was faster in all 18 tasks. It cost less in 7 of the 12 first tasks and in none of the 6 clean-ups.
+- **Compared with searching,** Linchpin was faster in 6 of 18 tasks and cheaper in 7 of 18.
+
+### Where the extra cost came from
+
+Agents rarely stopped at the answer from `breaks`. They went on to search the code through Linchpin to check it. The two sessions with the most searching, 28 and 30 searches after `breaks`, were ones where `breaks` had said that a repository *may* break.
+
+`breaks` settled every repository in 10 of the 12 single edits, but in only 2 of the 6 clean-ups, where several functions go at once. So the most useful next step for agents is fewer unsure answers when several things change together.
+
+### What this doesn't show
+
+- **These tasks were too easy to tell the ways apart on being right.** When everybody gets everything right, the test can't show who would do better on harder ones.
+- **Copying was free.** The repositories were small, only 11, and copied from the same machine in seconds. We haven't tested an organization with hundreds of repositories, or one where the agent may not copy them.
+- **Loading isn't counted.** Linchpin had all the repositories loaded before the sessions began. The compiling agents had a warm build cache.
+- Each task ran once each way, with one model. Two sessions ran at a time on a 4-core machine, so times include some waiting.
+
+### How it was checked
+
+We drew the functions and edits at random and left out every name used in [our test of `breaks` itself](breaks-trial.md). The rules, tasks and right answers were fixed before the first session, and none was run twice.
+
+The right answers come from Go's type checker, run on every repository with its tests, before and after the change. For the clean-ups, it checked the library that each agent left behind. To make sure that this check notices a break, we then hid a needed function in 15 of those results: it caught all 15.
+
+Before any session ran, we took out of the clean-ups the functions with no clear right answer: methods that read or write JSON, YAML or text, whose loss a compiler doesn't notice, and two methods whose calls would quietly go to another method of the same name. Few needed functions of `client_golang` were left to draw, so its clean-ups hold fewer of them, and one holds none.
+
+The next sections describe our earlier trials, on finding where a name is used. An agent did 20 questions, each once with Linchpin and once without, on 28 December 2026.
 
 ## First trial: one repository
 
@@ -134,10 +198,29 @@ A scan for removed names also pointed to alertmanager. Its code still compiles b
 
 This was one library and one move for each project, so it shows a gap in Linchpin and not how often it happens. We couldn't fully compile one part of snmp_exporter, because it needs a C library that our machine didn't have.
 
-## Limits
+## Third trial: the other repositories are elsewhere
+
+Here the agent had only `prometheus/common` on its machine, and eleven other repositories use it. We ran it with Linchpin 0.7.0 on two kinds of question: list every use of a name (5), and say which projects stop compiling if they move to a given version of the library (6).
+
+| Median (range) | With Linchpin | Could copy and compile the others | Couldn't reach the others |
+| --- | --- | --- | --- |
+| Uses of a name: exactly right | 5 of 5 | 5 of 5 | 1 of 5 |
+| Agent said its answer was complete | 0 | 5 | 0 |
+| Time | 29 s (27 to 41) | 24 s (14 to 77) | 144 s (28 to 620) |
+| Cost | $0.48 (0.34 to 0.52) | $0.21 (0.09 to 0.29) | $0.35 (0.10 to 0.65) |
+| What stops compiling: exactly right | 6 of 6 | 6 of 6 | 0 of 6 |
+| Agent said its answer was complete | 2 | 6 | 0 |
+| Time | 64 s (33 to 100) | 259 s (187 to 431) | 128 s (72 to 157) |
+| Cost | $0.91 (0.40 to 1.82) | $0.43 (0.29 to 0.53) | $0.77 (0.25 to 0.97) |
+
+An agent needs some way to see the other repositories. Linchpin gave it one, and so did copying them, for less money. With Linchpin the agents were right but seldom said so with confidence.
+
+We had planned 17 questions. After the first session cost more than expected, we cut them to 11 before running any other.
+
+## Limits of the earlier trials
 
 - Ten questions in each trial, asked once each, can't show a small difference. Agents answer differently from run to run.
 - Linchpin is tested against the two projects in the first trial and the same editor tools, so that trial is home ground for it.
 - In the second trial, one agent with Linchpin looked in a neighbouring question's folder and found the project we had taken away. It said so, and still called its list not complete.
-- All the code was on the agent's machine. We haven't tested an agent that has only one repository and must ask Linchpin about the rest.
+- All the code was on the agent's machine. In [the later trial](#changing-a-shared-library), it wasn't.
 - The times include waiting for the model, with other work running on the same 4-core machine.
