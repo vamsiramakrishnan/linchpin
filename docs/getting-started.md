@@ -1,8 +1,8 @@
 # Use Linchpin on your own code
 
-- **Any language:** one command loads your repositories, so that you can [search their text](reference.md#search-for-text).
-- **Go:** the same command also finds out who uses what. Start with [Load your repositories](#load-your-repositories).
-- **TypeScript:** you make the maps yourself for now. Start with [step 1](#1-make-a-map-of-each-repository).
+- **Go and TypeScript:** one command loads your repositories, so that you can ask who uses what.
+- **Any language:** the same command loads their text, so that you can [search it](reference.md#search-for-text).
+- **You already have maps**, for example from a build server: see [Load maps you made yourself](#load-maps-you-made-yourself).
 
 ## Load your repositories
 
@@ -10,6 +10,12 @@ You need Linchpin (see the [README](../README.md)) and Git. If any of your repos
 
 ```bash
 go install github.com/scip-code/scip-go/cmd/scip-go@v0.2.10
+```
+
+For TypeScript code, you need Node.js, the program your repositories install packages with (npm, pnpm, Yarn or Bun), and the free tool [scip-typescript](https://github.com/sourcegraph/scip-typescript):
+
+```bash
+npm install -g @sourcegraph/scip-typescript@0.6.2
 ```
 
 Then name your repositories. A folder on your machine works too, if it starts with `./` or `/`:
@@ -21,33 +27,35 @@ linchpin load github.com/acme/pricing github.com/acme/shop
 
 Linchpin fetches them and keeps the text of every file, so you can search all of it with `linchpin search --view main "some text" --mode text`, whatever the language.
 
-For Go code it does more. It makes a map of every Go module and works out which version of `pricing` the shop uses. If that is an older release, it loads that release too. You can now ask questions of the view `main`. Go to [step 3](#3-ask-who-uses-a-function), where `--file` is a Go file.
+For Go and TypeScript code it does more. It makes a map of where every name is defined and used. It also works out which version of `pricing` the shop uses. If that is an older release, it loads that release too. You can now ask questions of the view `main`. Go on with [Ask who uses a function](#ask-who-uses-a-function).
 
 Good to know:
 
-- Private repositories work if `git clone` and `go build` work for you. Don't put a password or token in the address.
+- Private repositories work if `git clone`, `go build` and `npm install` work for you. Don't put a password or token in the address.
 - Run the same command again to pick up new commits. Only what changed is mapped again.
 - It loads committed code. Add `#` and a branch, tag or commit to choose one: `github.com/acme/shop#release-2`.
 - For a long list, put one repository on each line of a file and use `--from repos.txt`.
 - It runs `go list`, which compiles the code, so load only repositories you would build on that machine. A large project can take a minute or more the first time.
+- For TypeScript, it installs the packages in a temporary copy, without running their install scripts. Your project files can be anywhere, and files that no `tsconfig.json` lists, such as tests, are mapped too.
+- A TypeScript package is matched with its source by its name and version. The version needs a tag, such as `v1.2.0` or `@acme/pricing@1.2.0`, or a commit on the branch you load that set it in `package.json`. If several source files define the same name, Linchpin can't tell which one a use leads to, and answers about it are marked not complete. We [compared the answers with TypeScript's own](typescript-check.md).
 - Fetched code and maps are kept next to the database, in `linchpin.sqlite.work`. You can delete that folder. The next run makes it again.
 
 The output tells you what to look at:
 
 | Part | Meaning |
 | --- | --- |
-| `unknown_versions` | One repository uses another, but no tag or commit matches the version. Answers about that use are marked not complete. |
-| `partly_loaded` | Go found a problem in these files, such as a library it couldn't download. An answer mentions them if they contain the name you ask about. |
+| `unknown_versions` | One repository uses another, but it isn't clear which commit. `reason` says why, for example that no tag matches the version. Answers about that use are marked not complete. |
+| `partly_loaded` | These files use something that isn't there, such as a library that couldn't be downloaded. An answer mentions them if they contain the name you ask about. |
 | `unindexed` | These modules have no map. Every answer is marked not complete until they do. The command ends with exit code 3. |
-| `text_only` | These repositories have no Go code. You can search their text, but other questions don't cover them. |
+| `text_only` | These repositories have code without a map. You can search its text, but other questions don't cover it. If they have TypeScript code and scip-typescript didn't start, `reason` says why. |
 
-## Load TypeScript repositories
+## Load maps you made yourself
 
-This part uses two TypeScript repositories: `pricing`, which has a function called `quote()`, and `shop`, which uses it. Replace them with your own.
+Most people don't need this part, because `load` does it for them. It uses two TypeScript repositories: `pricing`, which has a function called `quote()`, and `shop`, which uses it. Replace them with your own.
 
 You need Linchpin (see the [README](../README.md)), Git, Node.js and Python 3.
 
-### 1. Make a map of each repository
+### Make a map of each repository
 
 A free tool called [scip-typescript](https://github.com/sourcegraph/scip-typescript) reads the code and writes down where every name is defined and used. Run it in each repository, after installing that repository's packages:
 
@@ -60,7 +68,7 @@ cd ~/code/shop && scip-typescript index
 
 Each repository now has a file called `index.scip`. Commit your changes first, so that the map and the commit match.
 
-### 2. Tell Linchpin what to load
+### Tell Linchpin what to load
 
 Linchpin reads a list of repositories, called a manifest. It records which commit each map was made from and which version of `pricing` the shop uses. This script writes one. Save it as `make_manifest.py` in `~/code`, and edit the top part:
 
@@ -117,7 +125,7 @@ linchpin ingest manifest.json
 
 Linchpin keeps its data in `linchpin.sqlite` and in a folder next to it, `linchpin.sqlite.blobs`. Move or copy the two together.
 
-## 3. Ask who uses a function
+## Ask who uses a function
 
 Find where `quote` is defined:
 

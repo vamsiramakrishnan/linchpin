@@ -65,7 +65,7 @@ fn it_loads_repositories_with_the_older_versions_they_use() {
     assert_eq!(answer["coverage"], "indexed_scope", "{answer}");
     assert_eq!(answer["checked"]["text_only"], 1);
     let note = answer["checked"]["note"].as_str().unwrap();
-    assert!(note.contains("without Go code: 1."), "{note}");
+    assert!(note.contains("that has no map: 1."), "{note}");
 
     // Nothing new: the same view, and no work done again.
     let log = fs::read(world.path("bin/log")).unwrap();
@@ -78,7 +78,7 @@ fn it_loads_repositories_with_the_older_versions_they_use() {
     assert_eq!(without_docs["text_only"], json!([]));
     let checked = &world.refs("a/lib", "a.go", "3")["checked"];
     assert_eq!(checked["text_only"], 0);
-    assert!(!checked["note"].as_str().unwrap().contains("without Go"));
+    assert!(!checked["note"].as_str().unwrap().contains("no map"));
     world.load(&args);
 
     // A new commit moves the name to a new view, and drops the files nothing uses now.
@@ -154,7 +154,7 @@ fn repositories_in_any_language_can_be_searched_and_need_no_go() {
     let users_of = world.refs("a/pay", "charge.py", "1");
     assert_eq!(users_of["coverage"], "partial");
     let detail = users_of["gaps"][0]["detail"].as_str().unwrap();
-    assert!(detail.contains("no Go code"), "{detail}");
+    assert!(detail.contains("code without a map"), "{detail}");
 
     world.commit("a/lib", &[lib(&["Calc"])]);
     let said = world.refuses(&["./a/pay", "./a/lib"]);
@@ -232,6 +232,25 @@ fn it_loads_the_branch_tag_or_commit_that_was_asked_for() {
     let third = world.commit("a/lib", &[lib(&["Calc", "New", "Third"])]);
     let report = world.load(&["./a/lib"]);
     assert_eq!(report["loaded"][0]["commit"], third);
+}
+
+#[test]
+fn a_copy_without_its_history_can_be_loaded() {
+    let world = World::new();
+    world.commit("a/full", &[lib(&["Calc"])]);
+    let first = world.commit("a/full", &[lib(&["Calc", "New"])]);
+    let from = format!("file://{}", world.path("a/full").display());
+    let copy = world.path("a/lib");
+    let copy = copy.to_str().unwrap();
+    world.git("a", &["clone", "-q", "--depth=1", &from, copy]);
+    let args = ["--timeout", "20", "./a/lib"];
+    assert_eq!(world.load(&args)["loaded"][0]["commit"], first);
+
+    world.commit("a/full", &[lib(&["New"])]);
+    let last = world.commit("a/full", &[lib(&["Newer"])]);
+    world.git("a/lib", &["fetch", "-q", "--depth=1", "origin", "main"]);
+    world.git("a/lib", &["reset", "-q", "--hard", "FETCH_HEAD"]);
+    assert_eq!(world.load(&args)["loaded"][0]["commit"], last);
 }
 
 #[test]

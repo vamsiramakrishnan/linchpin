@@ -174,6 +174,33 @@ echo "$PWD" >> "$(dirname "$0")/maps"
 LC_ALL=C sed "s/COMMITCOMMIT/$version/g" map.scip > "$output"
 "#;
 
+/// Stands for npm, pnpm, Yarn and Bun: it writes down what it was asked to do, and where.
+const INSTALL: &str = r#"#!/bin/sh
+in=$(echo "${PWD#*/build/}/" | cut -d/ -f2-)
+echo "${0##*/} $* [$in]" >> "$(dirname "$0")/installs"
+if [ -f "$(dirname "$0")/no_install" ]; then echo "no such package"; exit 1; fi
+"#;
+
+/// Stands for the script that plans a map. A repository can hold the plan ready-made.
+const NODE: &str = r#"#!/bin/sh
+if [ -f "$3/plan.json" ]; then cat "$3/plan.json"; exit; fi
+echo '{"projects":["tsconfig.json"],"partial":[],"problem":null}'
+"#;
+
+const SCIP_TYPESCRIPT: &str = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 1; exit; fi
+echo "$*" | sed 's/--output [^ ]* //' >> "$(dirname "$0")/ts_maps"
+if [ -f broken ]; then echo "cannot map this"; exit 1; fi
+while [ "$1" != --output ]; do shift; done
+cp map.scip "$2"
+"#;
+
+/// The name of a TypeScript function in a map.
+pub fn ts_symbol(package: &str, file: &str, function: &str) -> String {
+    let (folder, name) = file.rsplit_once('/').unwrap();
+    format!("scip-typescript npm {package} 1.0.0 {folder}/`{name}`/{function}().")
+}
+
 pub struct World {
     pub dir: TempDir,
 }
@@ -206,12 +233,75 @@ impl World {
         let world = Self {
             dir: TempDir::new().unwrap(),
         };
-        for (name, text) in [("go", GO), ("scip-go", SCIP_GO)] {
-            let path = world.path("bin").join(name);
-            write_file(&world.path("bin"), name, text);
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        world.program("go", GO);
+        world.program("scip-go", SCIP_GO);
         world
+    }
+
+    pub fn with_typescript() -> Self {
+        let world = Self::new();
+        for name in ["npm", "pnpm", "yarn", "bun"] {
+            world.program(name, INSTALL);
+        }
+        world.program("node", NODE);
+        world.program("scip-typescript", SCIP_TYPESCRIPT);
+        world
+    }
+
+    pub fn program(&self, name: &str, text: &str) {
+        write_file(&self.path("bin"), name, text);
+        let path = self.path("bin").join(name);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Commit TypeScript files. A line `function f() {}` defines `f`, and a line `f(` uses it.
+    /// `defined_in` says where the functions come from.
+    pub fn commit_ts(&self, repo: &str, files: &[(&str, &str)], defined_in: &str) -> String {
+        self.commit_ts_as(repo, files, |_, name| ts_symbol("ui", defined_in, name))
+    }
+
+    /// The same, but `symbol` gives the name in the map of a function, which a file has.
+    pub fn commit_ts_as(
+        &self,
+        repo: &str,
+        files: &[(&str, &str)],
+        symbol: impl Fn(&str, &str) -> String,
+    ) -> String {
+        let root = self.path(repo);
+        let mut docs = Vec::new();
+        for (file, text) in files {
+            write_file(&root, file, text);
+            if !file.ends_with(".ts") {
+                continue;
+            }
+            let mut uses = Vec::new();
+            for (line, text) in text.lines().enumerate() {
+                let line = i32::try_from(line).unwrap();
+                let Some((name, _)) = text.trim_start_matches("function ").split_once('(') else {
+                    continue;
+                };
+                let role = i32::from(text.starts_with("function "));
+                let from = 9 * role;
+                let range = [line, from, from + i32::try_from(name.len()).unwrap()];
+                uses.push(enc_occ(&range, &symbol(file, name), role));
+            }
+            docs.push(enc_doc(file, "typescript", &uses, &[]));
+        }
+        fs::write(
+            root.join("map.scip"),
+            enc_index("scip-typescript", "1", &docs),
+        )
+        .unwrap();
+        if !root.join(".git").exists() {
+            self.git(repo, &["init", "-q", "-b", "main"]);
+        }
+        self.save(repo)
+    }
+
+    /// What a stand-in wrote down.
+    pub fn said(&self, file: &str) -> Vec<String> {
+        let text = fs::read_to_string(self.path("bin").join(file)).unwrap_or_default();
+        text.lines().map(String::from).collect()
     }
 
     pub fn path(&self, name: &str) -> PathBuf {

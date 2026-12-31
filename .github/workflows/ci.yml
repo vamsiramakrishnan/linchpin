@@ -52,6 +52,11 @@ jobs:
       - name: Verify end-to-end rebuild from git bundles
         run: bash ci/rebuild.sh
 
+      - name: Load a TypeScript workspace with the real tools
+        run: |
+          npm ci --prefix ci/typescript --ignore-scripts
+          PATH="$PWD/ci/typescript/node_modules/.bin:$PATH" node ci/typescript.mjs
+
       - name: Ensure fixtures remain untouched
         run: git diff --exit-code -- examples
 
@@ -111,7 +116,7 @@ jobs:
   pr-mutants-shard:
     needs: pr-mutants-plan
     if: needs.pr-mutants-plan.outputs.shards != '[]'
-    timeout-minutes: 9
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -144,7 +149,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           git diff "${BASE_SHA}...HEAD" -- src/ > pr.diff
-          cargo mutants --in-diff pr.diff --shard "${SHARD}" --test-tool nextest --baseline skip --timeout 60 -C --locked
+          cargo mutants --in-diff pr.diff --shard "${SHARD}" --test-tool nextest --baseline skip --timeout 150 -C --locked
 
   # Required check. Fails unless the plan ran and every shard it asked for passed.
   pr-mutants:
@@ -197,7 +202,7 @@ jobs:
   pr-fuzz-target:
     needs: pr-fuzz-plan
     if: needs.pr-fuzz-plan.outputs.targets != '[]'
-    timeout-minutes: 9
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -214,8 +219,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: "fuzz -> fuzz/target"
-          key: "fuzz-nightly"
+          # The second path counts from the first one.
+          workspaces: "fuzz -> target"
+          # Pull requests can use what the nightly job on main has saved.
+          shared-key: "fuzz-nightly"
 
       - name: Install cargo-fuzz
         run: cargo install --locked cargo-fuzz --version 0.13.2
