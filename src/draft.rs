@@ -10,7 +10,7 @@ use crate::breaks::{assess, changed_names, hide_files, project, Assessment, ALL_
 use crate::engine::{check_bounds, is_evidence_row, scoped_view, Investigation};
 use crate::facts::{FactFile, FactSource};
 use crate::ingestion::build_target;
-use crate::load::{row, LoadOptions, Snapshot, Source, Workshop};
+use crate::load::{row, Language, LoadOptions, Snapshot, Source, Workshop};
 use crate::model::{
     sha256_hex, symbol_join_key, Batch, Gap, LinchpinError, PackageVersionsMap, Result,
     SkippedFileRecord,
@@ -549,6 +549,7 @@ pub fn breaks(store: &dyn Store, opts: &BreaksOptions, scope: &AuthorizedScope) 
         jobs: 1,
         timeout_secs: opts.timeout_secs,
         scip_go: opts.scip_go.clone(),
+        scip_typescript: None,
     };
     let shop = Workshop::open(&tools, work.clone())?;
     let source = Source {
@@ -560,7 +561,9 @@ pub fn breaks(store: &dyn Store, opts: &BreaksOptions, scope: &AuthorizedScope) 
     copy_files(&shop, &folder, &work, &shop.source_dir(&source, NO_COMMIT))
         .map_err(|why| usage(format!("cannot read {} with Git: {why}", folder.display())))?;
     let snapshot = shop
-        .snapshot(0, &source, NO_COMMIT, |_| true)
+        .snapshot(0, &source, NO_COMMIT, |language, _| {
+            language == Language::Go
+        })
         .map_err(LinchpinError::Io)?;
     if snapshot.modules.is_empty() {
         return Err(usage("this folder has no Go code"));

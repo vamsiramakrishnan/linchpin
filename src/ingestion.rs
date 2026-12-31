@@ -184,7 +184,7 @@ pub(crate) fn build_target(raw: &Value, root: &Path, preview: bool) -> Result<(V
     row_map.insert("files".to_string(), json!({}));
     let mut row = Value::Object(row_map);
     if raw["status"] == "text" {
-        // Without Go code there is nothing to map, so a missing map is no gap.
+        // No tool here maps this code, so a missing map is no gap.
         row["status"] = json!("text");
         let mut batch = Batch::default();
         freeze_target(&mut row, &mut batch)?;

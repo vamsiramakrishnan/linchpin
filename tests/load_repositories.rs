@@ -65,7 +65,7 @@ fn it_loads_repositories_with_the_older_versions_they_use() {
     assert_eq!(answer["coverage"], "indexed_scope", "{answer}");
     assert_eq!(answer["checked"]["text_only"], 1);
     let note = answer["checked"]["note"].as_str().unwrap();
-    assert!(note.contains("without Go code: 1."), "{note}");
+    assert!(note.contains("that has no map: 1."), "{note}");
 
     // Nothing new: the same view, and no work done again.
     let log = fs::read(world.path("bin/log")).unwrap();
@@ -78,7 +78,7 @@ fn it_loads_repositories_with_the_older_versions_they_use() {
     assert_eq!(without_docs["text_only"], json!([]));
     let checked = &world.refs("a/lib", "a.go", "3")["checked"];
     assert_eq!(checked["text_only"], 0);
-    assert!(!checked["note"].as_str().unwrap().contains("without Go"));
+    assert!(!checked["note"].as_str().unwrap().contains("no map"));
     world.load(&args);
 
     // A new commit moves the name to a new view, and drops the files nothing uses now.
@@ -154,7 +154,7 @@ fn repositories_in_any_language_can_be_searched_and_need_no_go() {
     let users_of = world.refs("a/pay", "charge.py", "1");
     assert_eq!(users_of["coverage"], "partial");
     let detail = users_of["gaps"][0]["detail"].as_str().unwrap();
-    assert!(detail.contains("no Go code"), "{detail}");
+    assert!(detail.contains("code without a map"), "{detail}");
 
     world.commit("a/lib", &[lib(&["Calc"])]);
     let said = world.refuses(&["./a/pay", "./a/lib"]);
