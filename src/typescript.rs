@@ -204,7 +204,12 @@ fn is_source(name: &str) -> bool {
 }
 
 /// The files and folders in a folder that are worth reading, by name.
-fn entries(dir: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+struct Entries {
+    files: Vec<String>,
+    folders: Vec<String>,
+}
+
+fn entries(dir: &Path) -> Result<Entries, String> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -218,7 +223,7 @@ fn entries(dir: &Path) -> Result<(Vec<String>, Vec<String>), String> {
     }
     files.sort();
     folders.sort();
-    Ok((files, folders))
+    Ok(Entries { files, folders })
 }
 
 /// If there is TypeScript code under `dir`, the name of the package at the top, or nothing if that
@@ -226,7 +231,7 @@ fn entries(dir: &Path) -> Result<(Vec<String>, Vec<String>), String> {
 pub(crate) fn code_in(dir: &Path) -> Result<Option<String>, String> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(here) = stack.pop() {
-        let (files, folders) = entries(&here)?;
+        let Entries { files, folders } = entries(&here)?;
         if files.iter().any(|name| is_source(name)) {
             let package = fs::read(dir.join("package.json")).unwrap_or_default();
             let package: Value = serde_json::from_slice(&package).unwrap_or_default();
@@ -254,7 +259,7 @@ fn look_for_installs(
     found: &mut Vec<(String, &'static [&'static str])>,
 ) -> Result<bool, String> {
     let here = dir.join(folder);
-    let (files, folders) = entries(&here)?;
+    let Entries { files, folders } = entries(&here)?;
     let has = |name: &str| files.iter().any(|file| file == name);
     let argv = match LOCK_FILES.iter().find(|(name, _)| has(name)) {
         _ if !has("package.json") => None,
