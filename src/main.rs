@@ -1,4 +1,4 @@
-//! Linchpin 0.10.0 CLI: single JSON document on stdout.
+//! Linchpin 0.11.0 CLI: single JSON document on stdout.
 //! Exit 0 success, 1 failure/I/O, 2 usage, 3 incomplete evidence (unindexed target/pinned commit, unpinned range, missing impl link, skipped file match) or presubmit fallback.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
