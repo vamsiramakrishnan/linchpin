@@ -10,7 +10,8 @@ if [[ $# -ne 1 ]]; then
   exit 2
 fi
 
-# A shard has 9 minutes, less about 2 for setup and the first build.
+# A shard has 20 minutes, less about 2 for setup and the first build. Even if every mutant runs
+# into the limit of 150 seconds, that is enough for 6.
 per_shard=6
 # GitHub allows 256 jobs in one matrix.
 max_shards=256
