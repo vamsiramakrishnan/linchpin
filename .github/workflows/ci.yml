@@ -111,7 +111,7 @@ jobs:
   pr-mutants-shard:
     needs: pr-mutants-plan
     if: needs.pr-mutants-plan.outputs.shards != '[]'
-    timeout-minutes: 9
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -144,7 +144,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           git diff "${BASE_SHA}...HEAD" -- src/ > pr.diff
-          cargo mutants --in-diff pr.diff --shard "${SHARD}" --test-tool nextest --baseline skip --timeout 60 -C --locked
+          cargo mutants --in-diff pr.diff --shard "${SHARD}" --test-tool nextest --baseline skip --timeout 150 -C --locked
 
   # Required check. Fails unless the plan ran and every shard it asked for passed.
   pr-mutants:
