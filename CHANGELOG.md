@@ -5,6 +5,8 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 ## [Unreleased]
 
+- Fixed `load` for a folder that is a shallow clone, such as one made with `git clone --depth 1` or by a build server. Git started thousands of copies of itself and never finished. It also stayed at the old commit after such a clone moved on. 0.10.0 and earlier have this bug.
+
 ## [0.10.0] - 2026-12-31
 
 - **Breaking:** databases from 0.9.0 and earlier are refused. Move yours away and load your repositories again.

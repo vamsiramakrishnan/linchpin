@@ -235,6 +235,25 @@ fn it_loads_the_branch_tag_or_commit_that_was_asked_for() {
 }
 
 #[test]
+fn a_copy_without_its_history_can_be_loaded() {
+    let world = World::new();
+    world.commit("a/full", &[lib(&["Calc"])]);
+    let first = world.commit("a/full", &[lib(&["Calc", "New"])]);
+    let from = format!("file://{}", world.path("a/full").display());
+    let copy = world.path("a/lib");
+    let copy = copy.to_str().unwrap();
+    world.git("a", &["clone", "-q", "--depth=1", &from, copy]);
+    let args = ["--timeout", "20", "./a/lib"];
+    assert_eq!(world.load(&args)["loaded"][0]["commit"], first);
+
+    world.commit("a/full", &[lib(&["New"])]);
+    let last = world.commit("a/full", &[lib(&["Newer"])]);
+    world.git("a/lib", &["fetch", "-q", "--depth=1", "origin", "main"]);
+    world.git("a/lib", &["reset", "-q", "--hard", "FETCH_HEAD"]);
+    assert_eq!(world.load(&args)["loaded"][0]["commit"], last);
+}
+
+#[test]
 fn nothing_changes_when_a_repository_cannot_be_fetched() {
     let world = World::new();
     world.commit("a/lib", &[lib(&["Calc"])]);

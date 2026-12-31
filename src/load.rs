@@ -349,7 +349,14 @@ impl<'a> Workshop<'a> {
             self.git(
                 &mirror,
                 &[
-                    "fetch", "--quiet", "--prune", "--force", "origin", refs[0], refs[1],
+                    "fetch",
+                    "--quiet",
+                    "--prune",
+                    "--force",
+                    "--update-shallow",
+                    "origin",
+                    refs[0],
+                    refs[1],
                 ],
             )?;
             // The default branch may have another name by now.
@@ -367,10 +374,14 @@ impl<'a> Workshop<'a> {
             clear(&part)?;
             let to = part.to_string_lossy();
             let hooks = "core.hooksPath=/dev/null";
-            let clone = ["git", "-c", hooks, "clone", "--quiet", "--bare"];
-            // Old file contents are fetched only when needed.
-            let lazy = ["--filter=blob:none", "--", source.url.as_str(), &to];
-            self.run(&[&clone[..], &lazy[..]].concat(), None, &[])?;
+            let mut clone = vec!["git", "-c", hooks, "clone", "--quiet", "--bare"];
+            // Old file contents are fetched only when needed. Not from a folder: there Git ignores
+            // this, and if history is missing too, it calls itself without end to find it.
+            if !source.url.starts_with('/') {
+                clone.push("--filter=blob:none");
+            }
+            clone.extend(["--", source.url.as_str(), &to]);
+            self.run(&clone, None, &[])?;
             fs::rename(&part, &mirror).map_err(|e| e.to_string())?;
         }
         let found = match &source.reference {
