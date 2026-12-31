@@ -8,6 +8,7 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 - `load` now makes the maps of TypeScript code itself, as it does for Go. You can ask who uses a function in a repository or workspace without preparing anything. It installs the packages, finds the project files, and also maps files that no project lists, such as tests. You need Node.js and `scip-typescript`. Without them, the code is loaded as text, as before, and `text_only` says why.
 - `load` now links TypeScript repositories that use each other's packages, so "who uses this function?" covers all of them. It finds the commit that a package version was released from, loads older releases that are still in use, and leads from the compiled files of a package to its source. Such uses were gaps before.
 - A TypeScript file that misses an import used to put every name in its imports in doubt. Now it only does that for names it contains.
+- Fixed `load` for a folder that is a shallow clone, such as one made with `git clone --depth 1` or by a build server. Git started thousands of copies of itself and never finished. It also stayed at the old commit after such a clone moved on. 0.10.0 and earlier have this bug.
 
 ## [0.10.0] - 2026-12-31
 
