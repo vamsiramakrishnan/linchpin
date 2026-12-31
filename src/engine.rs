@@ -9,6 +9,7 @@ use crate::model::{
     LinchpinError, NodeId, Operation, PackageVersionsMap, Result,
 };
 use crate::repos::RepoDirectory;
+use crate::scip::is_ts_code;
 use crate::store::{SQLiteStore, Store};
 use crate::syntax::indexed_language;
 use serde_json::{json, Value};
@@ -595,15 +596,6 @@ fn without_count(name: &str) -> &str {
         Some((start, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => start,
         _ => name,
     }
-}
-
-/// Whether `file`, as [`ts_name_path`] gives it, can come out of a TypeScript compiler. It can't be
-/// an imported `.json` file.
-fn is_ts_code(file: &str) -> bool {
-    let name = file.trim_end_matches("`/");
-    [".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"]
-        .iter()
-        .any(|ext| name.ends_with(ext))
 }
 
 /// Whether `used`, a name from a package's compiled files, may be `source`, one from its source.

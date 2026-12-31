@@ -257,6 +257,16 @@ impl World {
     /// Commit TypeScript files. A line `function f() {}` defines `f`, and a line `f(` uses it.
     /// `defined_in` says where the functions come from.
     pub fn commit_ts(&self, repo: &str, files: &[(&str, &str)], defined_in: &str) -> String {
+        self.commit_ts_as(repo, files, |_, name| ts_symbol("ui", defined_in, name))
+    }
+
+    /// The same, but `symbol` gives the name in the map of a function, which a file has.
+    pub fn commit_ts_as(
+        &self,
+        repo: &str,
+        files: &[(&str, &str)],
+        symbol: impl Fn(&str, &str) -> String,
+    ) -> String {
         let root = self.path(repo);
         let mut docs = Vec::new();
         for (file, text) in files {
@@ -273,7 +283,7 @@ impl World {
                 let role = i32::from(text.starts_with("function "));
                 let from = 9 * role;
                 let range = [line, from, from + i32::try_from(name.len()).unwrap()];
-                uses.push(enc_occ(&range, &ts_symbol("ui", defined_in, name), role));
+                uses.push(enc_occ(&range, &symbol(file, name), role));
             }
             docs.push(enc_doc(file, "typescript", &uses, &[]));
         }

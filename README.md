@@ -123,8 +123,7 @@ Each question started a new Linchpin process on a 4-core cloud machine. Most of 
 - `breaks` handles Go only.
 - It reads issues, pull requests and build results from github.com only. It doesn't read other trackers or chat.
 - It doesn't watch your repositories. Run `load` again to pick up new commits.
-- Between TypeScript repositories, answers are marked not complete for now.
-- A TypeScript name that is used as text, such as `Options['size']`, isn't counted as a use.
+- Some uses in TypeScript code aren't found: a name used as text, such as `Options['size']`, and a property that a class provides with a getter or in its constructor's parameters, when it is used through an interface.
 - Code in other languages can be searched as text, but Linchpin can't tell who uses what in it.
 - Go and TypeScript are tested on large projects. The package, security and service answers are tested on small examples.
 - It keeps its data in one SQLite database on one machine.

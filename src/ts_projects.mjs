@@ -2,7 +2,7 @@
 // `scip-typescript`, which skips what it can't work out and doesn't say so.
 //
 // It prints JSON: the project files to map, in order, the source files that miss something they
-// import, directly or through other files, and one example. Where the repository's own settings
+// import, directly or through other files, one example, and the packages with their folders. Where the repository's own settings
 // don't do, it writes a project file of its own, and it names packages that have no name.
 import fs from 'node:fs'
 import { createRequire, isBuiltin } from 'node:module'
@@ -21,7 +21,7 @@ const isSource = name => /\.[mc]?tsx?$/.test(name) && !/\.d\.([^/]+\.)?[mc]?ts$/
 
 const sources = []
 const configs = []
-const packages = new Map() // name -> { dir, json }
+const packages = new Map() // name -> { dir, json }, or null if two folders have it
 const homes = new Set() // the folders of these packages
 const walk = dir => {
   const entries = fs.readdirSync(dir, { withFileTypes: true })
@@ -35,7 +35,7 @@ const walk = dir => {
     } else if (entry.name === 'package.json') {
       const json = named(file, dir === root ? repo : undefined)
       if (json) homes.add(dir)
-      if (json && !packages.has(json.name)) packages.set(json.name, { dir, json })
+      if (json) addPackage(dir, json)
     } else if (isConfig(entry.name)) {
       configs.push(file)
     } else if (isSource(entry.name)) {
@@ -60,12 +60,21 @@ const named = (file, name) => {
   }
   return json
 }
+// A copy of a package, for example in test data, is usually deeper down.
+const addPackage = (dir, json) => {
+  const other = packages.get(json.name)
+  if (other === undefined || (other && depth(dir) < depth(other.dir))) {
+    packages.set(json.name, { dir, json })
+  } else if (other && depth(dir) === depth(other.dir)) {
+    packages.set(json.name, null)
+  }
+}
+const depth = file => file.split(path.sep).length
 const top = path.join(root, 'package.json')
 if (!fs.existsSync(top)) fs.writeFileSync(top, '{}')
 walk(root)
 
 // The nearest settings count, as in an editor, and `tsconfig.json` before others next to it.
-const depth = file => file.split(path.sep).length
 const plain = file => (path.basename(file) === 'tsconfig.json' ? 0 : 1)
 configs.sort((a, b) => depth(b) - depth(a) || plain(a) - plain(b) || (a < b ? -1 : 1))
 
@@ -281,5 +290,10 @@ console.log(
     partial: [...all].map(relative).sort(),
     missing: partial.size,
     problem: example_text ?? null,
+    packages: Object.fromEntries(
+      [...packages]
+        .filter(([, own]) => own)
+        .map(([name, { dir, json }]) => [name, { folder: relative(dir), version: json.version }]),
+    ),
   }),
 )
