@@ -19,6 +19,7 @@ use crate::repos::{RepoDirectory, RepoName};
 use crate::settle::{settle, Doubt, Library, Verdict};
 use crate::store::{PointerInfo, Store};
 use serde_json::{json, Map, Value};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -330,9 +331,12 @@ fn lay_over<'a>(
         if let Some(pins) = loaded.and_then(|row| row.get("pins")) {
             raw["pins"] = pins.clone();
         }
-        let (mut row, batch) = build_target(&raw, work, false)?;
+        let (mut row, mut batch) = build_target(&raw, work, false)?;
         if row["status"] == "indexed" {
             let id = row["batch"].as_str().unwrap_or("").to_string();
+            if let Some(id) = loaded.and_then(|row| row["batch"].as_str()) {
+                batch.between = store.facts(id)?.between()?;
+            }
             let built = FactFile::build(&FactSource::from_row(&row, &batch)?)?;
             let before = match loaded.and_then(|row| row["batch"].as_str()) {
                 Some(id) => store.facts(id)?.package_versions().clone(),
@@ -509,6 +513,7 @@ impl Answer {
         let breaks = say("breaks", "Stops compiling because of this change");
         let nothing = || "Nothing is certain to stop compiling because of this change.".to_string();
         let mut parts = vec![breaks.unwrap_or_else(nothing)];
+        parts.extend(self.lists.get("breaks").and_then(|rows| first_to_fix(rows)));
         parts.extend(say("may_break", "May stop compiling"));
         parts.extend(say("not_checked", "Could not be checked"));
         parts.extend(say(
@@ -637,9 +642,93 @@ pub fn breaks(store: &dyn Store, opts: &BreaksOptions, scope: &AuthorizedScope) 
     Ok(merged.names.render(result))
 }
 
+/// What to say about projects that stop compiling only because a library they use does. The library
+/// needs a new version before they can move.
+fn first_to_fix(breaks: &[Value]) -> Option<String> {
+    let list = |entry: &Value, key: &str| entry[key].as_array().cloned().unwrap_or_default();
+    let mut waiting = BTreeSet::new();
+    let mut libraries: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for entry in breaks {
+        // Each reason is a library, or null for the project's own code.
+        let mut reasons: Vec<Value> = Vec::new();
+        for name in list(entry, "names") {
+            if name["through"].is_null() {
+                reasons.extend((name["certain"] == true).then_some(Value::Null));
+            }
+            let through = list(&name, "through").into_iter();
+            let certain = through.filter(|library| library["certain"] == true);
+            reasons.extend(certain.map(|library| library["library"].clone()));
+        }
+        reasons.extend(list(entry, "errors").iter().map(|e| e["library"].clone()));
+        let names: Option<Vec<&str>> = reasons.iter().map(Value::as_str).collect();
+        let repo = entry["repo"].as_str().unwrap_or_default();
+        for name in names.into_iter().flatten() {
+            waiting.insert(repo);
+            libraries.entry(name.to_string()).or_default().insert(repo);
+        }
+    }
+    let mut libraries: Vec<_> = libraries.into_iter().collect();
+    libraries.sort_by_key(|(name, repos)| (Reverse(repos.len()), name.clone()));
+    let more = match libraries.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let named = libraries.iter().take(NAMED);
+    let named: Vec<String> = named
+        .map(|(name, repos)| format!("{name} ({})", repos.len()))
+        .collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "Of these, {} only because of a library in between. Libraries that need a change \
+             first, with how many projects wait for each: {}{more}.",
+            waiting.len(),
+            named.join(", ")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_libraries_to_change_first_are_those_that_alone_break_a_project() {
+        let own = |certain: bool| json!({"certain": certain});
+        let through = |library: &str, certain: bool| json!({"certain": certain, "through": [{"library": library, "certain": certain}]});
+        let names = |repo: &str, names: &[Value]| json!({"repo": repo, "names": names});
+        let errors = |repo: &str, library: Value| {
+            json!({
+                "repo": repo, "names": [through("ex/doubt", false)],
+                "errors": [{"file": "a.go", "library": library}],
+            })
+        };
+        assert_eq!(first_to_fix(&[]), None);
+        // Its own code needs a change in any case.
+        for entry in [
+            names("a", &[own(true), through("ex/a", true)]),
+            errors("b", Value::Null),
+        ] {
+            assert_eq!(first_to_fix(&[entry]), None);
+        }
+        let all = [
+            names("a", &[own(true)]),
+            names(
+                "b",
+                &[own(false), through("ex/z", true), through("ex/a", true)],
+            ),
+            names("c", &[through("ex/z", true), through("ex/doubt", false)]),
+            errors("d", json!("ex/b")),
+        ];
+        let said = "Of these, 3 only because of a library in between. Libraries that need a \
+                    change first, with how many projects wait for each: ex/z (2), ex/a (1), \
+                    ex/b (1).";
+        assert_eq!(first_to_fix(&all).as_deref(), Some(said));
+        let many: Vec<Value> = (0..NAMED + 2)
+            .map(|n| through(&format!("ex/{n}"), true))
+            .collect();
+        let said = first_to_fix(&[names("a", &many)]).unwrap();
+        assert!(said.ends_with(" (1) and 2 more."), "{said}");
+    }
     use crate::artifact_store::ArtifactStore;
     use crate::store::SQLiteStore;
 

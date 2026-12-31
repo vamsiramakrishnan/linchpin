@@ -115,8 +115,14 @@ case "$1" in
       case "$arg" in -replace=*) echo "replace ${arg#-replace=}" >> "$file" ;; esac
     done ;;
   list)
-    echo "$PWD GOWORK=$GOWORK" >> "$here/log"
     module=$(sed -n 's/^module //p' go.mod | tr / _)
+    # What a project is built from.
+    case "$*" in
+      *.Imports*)
+        if [ -f "$here/packages_$module" ]; then . "$here/packages_$module"; fi
+        exit ;;
+    esac
+    echo "$PWD GOWORK=$GOWORK" >> "$here/log"
     # With a `go.mod` from elsewhere, a project is compiled with the library that it names.
     for arg in "$@"; do
       case "$arg" in
@@ -293,6 +299,27 @@ impl World {
             );
             fs::write(dir.join("map.scip"), scip).unwrap();
         }
+    }
+
+    /// `a/app` uses another library, `ex.org/wrap`, which has this code and uses `ex.org/lib`.
+    pub fn wrap(&self, code: &str) {
+        let library = |name: &str, code: &str| {
+            let dir = self.path(&format!("bin/gopath/ex.org/{name}@v1.0.0"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("a.go"), code).unwrap();
+        };
+        library("lib", "package x\n\nfunc Calc(a int) {}\n");
+        library("wrap", code);
+        let packages = r#"
+          package() {
+            printf 'package\t%s\tx\t%s\t%s\t%s\t%s\nfile\ta.go\n' "$1" "$1" "$2" "$3" "$4"
+          }
+          package ex.org/app "" true "$PWD"
+          printf 'import\tex.org/wrap\nimport\tex.org/lib\n'
+          package ex.org/wrap v1.0.0 false "$here/gopath/ex.org/wrap@v1.0.0"
+          printf 'import\tex.org/lib\n'
+          package ex.org/lib v1.0.0 false "$here/gopath/ex.org/lib@v1.0.0""#;
+        fs::write(self.path("bin/packages_ex.org_app"), packages).unwrap();
     }
 
     pub fn save(&self, repo: &str) -> String {

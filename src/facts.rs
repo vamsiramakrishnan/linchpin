@@ -9,8 +9,8 @@
 
 use crate::model::{
     canonical, directory_key, file_id, parse_scip_symbol, repo_id, sha256_hex, symbol_join_key,
-    symbol_package_key, write_join_key, Batch, Edge, LinchpinError, PackageVersionsMap, Result,
-    SkippedFileRecord, SymbolMeta,
+    symbol_package_key, write_join_key, Batch, Between, Edge, LinchpinError, PackageVersionsMap,
+    Result, SkippedFileRecord, SymbolMeta,
 };
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
@@ -21,11 +21,11 @@ use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"LPFACT\x00\x01";
 const END_MAGIC: &[u8; 8] = b"LPFEND\x01\x00";
-const FORMAT_VERSION: u16 = 2;
+const FORMAT_VERSION: u16 = 3;
 const HEADER_LEN: usize = 64;
 const ENTRY_LEN: usize = 64;
 const TRAILER_LEN: usize = 56;
-const SECTION_COUNT: usize = 7;
+const SECTION_COUNT: usize = 8;
 const MAX_COMPRESSED: u64 = 64 << 20;
 const MAX_UNCOMPRESSED: u64 = 256 << 20;
 const CODEC_ZSTD: u32 = 1;
@@ -50,6 +50,7 @@ pub enum Section {
     Occurrences = 5,
     MethodIndex = 6,
     PackagesAndSkipped = 7,
+    Between = 8,
 }
 
 const SECTIONS: [Section; SECTION_COUNT] = [
@@ -60,6 +61,7 @@ const SECTIONS: [Section; SECTION_COUNT] = [
     Section::Occurrences,
     Section::MethodIndex,
     Section::PackagesAndSkipped,
+    Section::Between,
 ];
 
 fn corrupt(why: impl std::fmt::Display) -> LinchpinError {
@@ -752,6 +754,8 @@ pub struct FactFile {
     methods: Column,
     packages: PackageVersionsMap,
     skipped: Vec<SkippedFileRecord>,
+    /// As JSON, because few questions need it.
+    between: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -982,6 +986,7 @@ impl FactFile {
         }
         let mut skipped = src.batch.skipped_files.clone();
         skipped.sort_by(|a, b| a.path.cmp(&b.path));
+        let between = src.batch.between.as_ref();
 
         Ok(Self {
             methods: method_index(&metas),
@@ -996,6 +1001,7 @@ impl FactFile {
             occurrences: Occurrences::new(&occurrences),
             packages,
             skipped,
+            between: between.map(serde_json::to_string).transpose()?,
         })
     }
 }
@@ -1037,6 +1043,12 @@ impl FactFile {
 
     pub fn skipped_files(&self) -> &[SkippedFileRecord] {
         &self.skipped
+    }
+
+    /// The libraries between this code and the loaded repositories. None if nobody looked.
+    pub fn between(&self) -> Result<Option<Vec<Between>>> {
+        let read = |json: &String| serde_json::from_str(json).map_err(corrupt);
+        self.between.as_ref().map(read).transpose()
     }
 
     /// Every raw symbol in the file, in join-key order.
@@ -1429,6 +1441,7 @@ impl FactFile {
                     }
                 }
             }
+            Section::Between => w.opt_str(self.between.as_deref())?,
         }
         Ok(w.0)
     }
@@ -1686,6 +1699,9 @@ impl FactFile {
         }
 
         let (packages, skipped) = read_packages_and_skipped(open(Section::PackagesAndSkipped)?)?;
+        let mut r = read(Section::Between)?;
+        let between = r.opt_str()?;
+        r.end()?;
 
         Ok(Self {
             metadata,
@@ -1700,6 +1716,7 @@ impl FactFile {
             methods,
             packages,
             skipped,
+            between,
         })
     }
 }

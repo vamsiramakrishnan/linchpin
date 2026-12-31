@@ -201,7 +201,7 @@ fn a_program_that_prints_too_much_or_never_ends_is_stopped() {
         let report = world.load(&["./a/lib", "--timeout", seconds]);
         report["unindexed"][0]["reason"].to_string()
     };
-    let said = with("yes 'a line of ordinary length' | head -c 3000000", "60");
+    let said = with("yes 'a line of ordinary length' | head -c 17000000", "60");
     assert!(said.contains("printed too much"), "{said}");
     let said = with("sleep 60", "2");
     assert!(said.contains("stopped after 2 seconds"), "{said}");

@@ -255,3 +255,136 @@ fn nothing_is_compiled_if_you_say_so_or_may_not_read_all_of_it() {
     only(&answer, "may_break");
     assert_eq!(compiled(&world), Vec::<String>::new());
 }
+
+/// `a/app` uses only `Keep`, and a library that it uses calls `Calc` like this.
+fn through(code: &str, compiler: &str) -> World {
+    let world = World::new();
+    world.commit("a/lib", &[lib(&["Calc(a int)", "Keep"])]);
+    world.git("a/lib", &["tag", "v1.0.0"]);
+    world.commit("a/app", &[app(&[("ex.org/lib", "v1.0.0", "Keep")])]);
+    world.wrap(&format!("package x\n\nimport \"ex.org/lib\"\n\n{code}\n"));
+    world.load(&["./a/lib", "./a/app"]);
+    world.write("a/lib", &[lib(&["Calc(a int, b int)", "Keep"])]);
+    fs::write(world.path("bin/compile_ex.org_app"), compiler).unwrap();
+    world
+}
+
+#[test]
+fn a_library_in_between_can_break_a_project_that_never_uses_the_changed_name() {
+    let world = through("func w() { x.Calc(1) }", ":");
+    let answer = breaks(&world, &["--no-compile"]);
+    let entry = only(&answer, "breaks");
+    assert_eq!(entry["names"].as_array().unwrap().len(), 1, "{answer}");
+    let name = &entry["names"][0];
+    assert_eq!(name["name"], "ex.org/lib.Calc");
+    assert_eq!(name["certain"], true);
+    assert_eq!(
+        name["through"],
+        json!([{
+            "library": "ex.org/wrap", "version": "v1.0.0", "certain": true,
+            "used_at": {"file": "a.go", "line": 5},
+        }])
+    );
+    assert_eq!((name.get("uses"), name.get("used_at")), (None, None));
+    let summary = answer["summary"].as_str().unwrap();
+    let first = "Libraries that need a change first, with how many projects wait for each: \
+                 ex.org/wrap (1).";
+    assert!(summary.contains(first), "{summary}");
+
+    // An edit that this library doesn't notice is fine.
+    world.write("a/lib", &[lib(&["Calc(a int)", "Keep", "More"])]);
+    only(&breaks(&world, &["--no-compile"]), "no_break_found");
+}
+
+#[test]
+fn a_doubt_about_a_library_in_between_is_compiled() {
+    let code = "var W = x.Calc";
+    let world = through(code, ":");
+    let answer = breaks(&world, &["--no-compile"]);
+    let name = &only(&answer, "may_break")["names"][0];
+    assert_eq!(name["through"][0]["certain"], false);
+    let summary = answer["summary"].as_str().unwrap();
+    assert!(!summary.contains("need a change first"), "{summary}");
+    let answer = breaks(&world, &[]);
+    assert_eq!(only(&answer, "no_break_found")["compiled"], true);
+
+    let wrong = r##"if grep -q 'b int' "$lib/a.go"; then
+        wrap="$here/gopath/ex.org/!wrap@v1.0.0/deep"
+        problem "$PWD" "# ex.org/Wrap/deep\n$wrap/b.go:5:9: not enough arguments"
+      fi"##;
+    let world = through(code, wrong);
+    let answer = breaks(&world, &[]);
+    let entry = only(&answer, "breaks");
+    assert_eq!(
+        entry["errors"],
+        json!([{
+            "library": "ex.org/Wrap", "version": "v1.0.0", "file": "deep/b.go", "line": 5,
+            "message": "not enough arguments",
+        }]),
+        "{answer}"
+    );
+    let summary = answer["summary"].as_str().unwrap();
+    assert!(summary.contains("ex.org/Wrap (1)."), "{summary}");
+
+    // It never compiled here, so this says nothing about the change.
+    let always = wrong.replace("grep -q 'b int' \"$lib/a.go\"", "true");
+    let world = through(code, &always);
+    only(&breaks(&world, &[]), "may_break");
+}
+
+#[test]
+fn a_project_whose_libraries_were_not_looked_at_is_never_called_fine() {
+    let world = through("func w() { x.Calc(1) }", ":");
+    fs::write(world.path("bin/packages_ex.org_app"), "exit 1").unwrap();
+    // The first list is kept, because the map is.
+    fs::remove_dir_all(world.path("db.sqlite.work")).unwrap();
+    world.git("a/lib", &["checkout", "-q", "."]);
+    world.load(&["./a/lib", "./a/app"]);
+    world.write("a/lib", &[lib(&["Calc(a int, b int)", "Keep"])]);
+    let answer = breaks(&world, &["--no-compile"]);
+    only(&answer, "not_checked");
+    let detail = answer["gaps"][0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("other libraries it uses were not looked at"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn a_project_that_never_uses_the_library_itself_is_compared_too() {
+    let world = World::new();
+    world.commit("a/lib", &[lib(&["Calc(a int)", "Keep"])]);
+    world.git("a/lib", &["tag", "v1.0.0"]);
+    world.commit("a/app", &[app(&[])]);
+    world.wrap("package x\n\nimport \"ex.org/lib\"\n\nfunc w() { x.Calc(1) }\n");
+    world.load(&["./a/lib", "./a/app"]);
+    world.write("a/lib", &[lib(&["Calc(a int, b int)", "Keep"])]);
+    let answer = breaks(&world, &["--no-compile"]);
+    let through = &only(&answer, "breaks")["names"][0]["through"];
+    assert_eq!(through[0]["library"], "ex.org/wrap");
+    world.write("a/lib", &[lib(&["Calc(a int)"])]);
+    only(&breaks(&world, &["--no-compile"]), "no_break_found");
+}
+
+#[test]
+fn what_a_project_uses_itself_decides_which_version_it_is_compared_with() {
+    let world = World::new();
+    let one = |defines| Module {
+        name: "ex.org/one",
+        folder: "one",
+        defines,
+        ..EMPTY
+    };
+    world.commit("a/lib", &[lib(&["Calc(a int)"]), one(&["One"])]);
+    let first = world.git("a/lib", &["rev-parse", "HEAD"]);
+    world.git("a/lib", &["tag", "v1.0.0"]);
+    world.commit("a/lib", &[lib(&["Calc(a int)"]), one(&["One", "Two"])]);
+    world.git("a/lib", &["tag", "one/v1.1.0"]);
+    // `ex.org/lib`, from the older commit, comes only through `ex.org/wrap`.
+    world.commit("a/app", &[app(&[("ex.org/one", "v1.1.0", "One")])]);
+    world.wrap("package x\n\nimport \"ex.org/lib\"\n\nfunc w() { x.Calc(1) }\n");
+    let report = world.load(&["./a/lib", "./a/app"]);
+    assert_eq!(report["unknown_versions"], json!([]), "{report}");
+    let pins = world.pins("a/app", "go");
+    assert!(!pins.to_string().contains(&first), "{pins}");
+}

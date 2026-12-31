@@ -5,11 +5,12 @@
 //! changed. Git, Go and `scip-go` do the work, each started without a shell.
 
 use crate::auth::AuthorizedScope;
+use crate::between::{versions, Libraries, PACKAGES};
 use crate::checks::{redact_text, run_isolated_command_raw};
 use crate::engine::scoped_view;
 use crate::ingestion::{ingest, read_go_module_path, skips_folder};
 use crate::model::{digest, relative, sha256_hex, LinchpinError, Result};
-use crate::parallel::in_parallel;
+use crate::parallel::{cores, in_parallel};
 use crate::repos::{RepoName, LOCAL_HOST};
 use crate::scip::{correct_go_map, go_module_versions};
 use crate::store::Store;
@@ -209,6 +210,9 @@ pub(crate) struct Module {
 pub(crate) struct Map {
     /// The file, relative to the work folder.
     pub(crate) file: String,
+    /// A file that says what the module is built from, relative to the work folder. None if Go
+    /// couldn't tell.
+    packages: Option<String>,
     /// Files that the map covers only in part, from the top of the repository.
     partial_files: Vec<String>,
     /// The first reason for that.
@@ -483,14 +487,15 @@ impl<'a> Workshop<'a> {
             folder,
             tools.versions
         ]));
+        let module_dir = dir.join(folder);
         let whole = format!("maps/{key}.scip");
         if self.work.join(&whole).exists() {
             return Ok(Map {
+                packages: self.list_packages(&whole, dir, folder),
                 file: whole,
                 ..Map::default()
             });
         }
-        let module_dir = dir.join(folder);
         let check = [
             "go", "list", "-e", "-test", "-export", "-f", PROBLEMS, "./...",
         ];
@@ -544,10 +549,30 @@ impl<'a> Workshop<'a> {
             fs::remove_file(file).map_err(|e| e.to_string())?;
         }
         Ok(Map {
+            packages: self.list_packages(&file, dir, folder),
             file,
             partial_files,
             problem,
         })
+    }
+
+    /// Write down which packages a module is built from, next to its map.
+    fn list_packages(&self, map: &str, dir: &Path, folder: &str) -> Option<String> {
+        let file = format!("{map}.packages");
+        let path = self.work.join(&file);
+        if !path.exists() {
+            let list = [
+                "go", "list", "-e", "-deps", "-test", "-f", PACKAGES, "./...",
+            ];
+            let workspace = workspace(dir, folder);
+            let go_work = workspace.as_ref().map(|file| file.to_string_lossy());
+            let env = [("GOWORK", go_work.as_deref().unwrap_or("off"))];
+            let report = self.run(&list, Some(&dir.join(folder)), &env).ok()?;
+            let part = path.with_extension("part");
+            fs::write(&part, report).ok()?;
+            fs::rename(&part, &path).ok()?;
+        }
+        Some(file)
     }
 
     /// Makes Go act as if there were an empty file at each of these paths. Returns the list that
@@ -880,9 +905,27 @@ fn publish(
     Ok((view, unindexed))
 }
 
+/// The modules of loaded repositories that `source` uses only through other libraries, with their
+/// versions. A repository that it also uses itself is left out: a pin holds one commit.
+fn only_through_others(
+    report: &str,
+    snapshots: &[Snapshot],
+    source: usize,
+    used: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let providers = providers(snapshots);
+    let from = |module: &String| Some(providers.get(module)?.as_ref()?.0);
+    let mut known: BTreeSet<usize> = used.keys().filter_map(from).collect();
+    known.insert(source);
+    let all = versions(report).into_iter();
+    all.filter(|(module, _)| from(module).is_some_and(|at| !known.contains(&at)))
+        .map(|(module, version)| (module, BTreeSet::from([version])))
+        .collect()
+}
+
 /// How the loaded repositories use each other.
-#[derive(Default)]
 struct Links {
+    libraries: Libraries,
     /// The targets of the manifest, with their pins.
     targets: Vec<Value>,
     older: BTreeMap<(usize, String), Older>,
@@ -906,6 +949,15 @@ struct Uses {
 }
 
 impl Links {
+    fn new(snapshots: &[Snapshot]) -> Self {
+        Self {
+            libraries: Libraries::new(providers(snapshots).into_keys().collect()),
+            targets: Vec::new(),
+            older: BTreeMap::new(),
+            unknown: Vec::new(),
+        }
+    }
+
     fn add(
         &mut self,
         shop: &Workshop<'_>,
@@ -916,10 +968,28 @@ impl Links {
         let source = &sources[snapshot.source];
         let mut row = row(&shop.work, source, snapshot, module)?;
         if let Ok(map) = &module.map {
-            let used = go_module_versions(&shop.work.join(&map.file))?;
+            let mut used = go_module_versions(&shop.work.join(&map.file))?;
+            let packages = map.packages.as_ref();
+            let report = packages.map(|file| fs::read_to_string(shop.work.join(file)));
+            let report = report.transpose()?;
+            if let Some(report) = &report {
+                used.extend(only_through_others(
+                    report,
+                    snapshots,
+                    snapshot.source,
+                    &used,
+                ));
+            }
             let pins = self.pins(shop, sources, snapshots, (snapshot, module), used)?;
             if !pins.is_empty() {
                 row["pins"] = json!(pins);
+            }
+            if let Some(report) = &report {
+                let between = self.libraries.between(report, cores());
+                let json = serde_json::to_vec(&between)?;
+                let file = format!("maps/{}.between.json", sha256_hex(&json));
+                fs::write(shop.work.join(&file), json)?;
+                row["between"] = json!(file);
             }
         }
         self.targets.push(row);
@@ -1197,7 +1267,7 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
 
     let commits = fetch_all(&shop, &sources)?;
     let mut snapshots = map_all(&shop, &sources, commits)?;
-    let mut links = Links::default();
+    let mut links = Links::new(&snapshots);
     for snapshot in &snapshots {
         if snapshot.modules.is_empty() {
             let row = text_row(&sources[snapshot.source], snapshot);

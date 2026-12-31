@@ -145,6 +145,43 @@ impl Build {
         })
         .collect()
     }
+
+    /// The compile errors in other libraries, which Go keeps under `cache`, that `before` doesn't
+    /// have. Again, a folder with an error before says nothing new.
+    fn new_library_errors(&self, before: &Self, cache: &Path) -> Vec<Value> {
+        let folder = |file: &Path| file.parent().map(Path::to_path_buf);
+        let known: BTreeSet<_> = before.errors.keys().map(|(f, _, _)| folder(f)).collect();
+        let new = self
+            .errors
+            .iter()
+            .filter(|((file, _, _), _)| !known.contains(&folder(file)));
+        new.filter_map(|((file, line, _), message)| {
+            let (library, version, file) = in_library(file.strip_prefix(cache).ok()?)?;
+            Some(json!({
+                "library": library, "version": version,
+                "file": file, "line": line, "message": message,
+            }))
+        })
+        .collect()
+    }
+}
+
+/// The Go module, version and file of `example.org/lib@v1.2.0/a/b.go`. Go writes a capital letter in
+/// the path of a module as `!` and the small one.
+fn in_library(path: &Path) -> Option<(String, String, String)> {
+    let path = path.to_str()?;
+    let (library, rest) = path.split_once('@')?;
+    let (version, file) = rest.split_once('/')?;
+    let mut name = String::new();
+    let mut capital = false;
+    for c in library.chars() {
+        match c {
+            '!' => {}
+            c => name.push(if capital { c.to_ascii_uppercase() } else { c }),
+        }
+        capital = c == '!';
+    }
+    Some((name, version.to_string(), file.to_string()))
 }
 
 struct Bench<'a> {
@@ -244,6 +281,10 @@ impl Bench<'_> {
         });
         let before = self.build(&root, &module, loaded.as_ref()?, &format!("{n}-loaded"))?;
         let mut new = after.new_errors(&before, &root);
+        if new.is_empty() {
+            let cache = self.shop.run(&["go", "env", "GOMODCACHE"], None, &[])?;
+            new = after.new_library_errors(&before, Path::new(cache.trim()));
+        }
         if !new.is_empty() {
             let count = new.len();
             new.truncate(ERRORS);

@@ -4,6 +4,8 @@
 
 Since then `breaks` has learned to compile the projects it isn't sure about. The first part below is about names and signatures alone, which is what `--no-compile` gives you. [The second](#with-the-compiler) is about both together.
 
+Both parts count only errors in a project's own code. A project can also stop compiling because of a library it uses, and until 0.9.0 `breaks` missed that. [The third part](#through-other-libraries) shows how often it happened and what changed.
+
 ## What we did
 
 - **Libraries:** `prometheus/common` at v0.75.0 and `prometheus/client_golang` at v1.25.0.
@@ -24,7 +26,7 @@ Each edit gives one answer per project, 840 in all.
 | `client_golang` | 59 stop compiling | 58 | 1 | 0 | 0 |
 | | 341 still compile | 0 | 8 | 2 | 331 |
 
-- No break was missed, and nothing in `breaks` was wrong.
+- No break in a project's own code was missed, and nothing in `breaks` was wrong.
 - 90 of the 92 projects that stop compiling were named for certain. The other two are in `may_break`.
 - 28 of the 748 that still compile, about 1 in 27, got an answer that you would have to check yourself.
 - For 68 of the 80 edits, there was nothing left to check in any project.
@@ -43,12 +45,35 @@ For the fourth round we took edits that names and signatures can't settle. From 
 | 507 still compile | `--no-compile` | 0 | 44 | 11 | 452 |
 | | with the compiler | 0 | 0 | 16 | 491 |
 
-- No break was missed, and nothing in `breaks` was wrong.
+- No break in a project's own code was missed, and nothing in `breaks` was wrong.
 - Of the 48 doubts, the compiler found 4 to be real breaks and cleared 39. The other 5 compile here, but have files for other computers that may use the changed name, so they are `not_checked`.
 - All 16 answers that are still unsure have that cause.
 - For 46 of the 53 edits there was nothing left to check in any project, up from 28.
 
 These edits were chosen to be hard, so they say nothing about how often everyday edits leave a doubt. In the third round, 12 of 80 did.
+
+## Through other libraries
+
+For this part we took 57 public Go projects that use `prometheus/client_golang`, from many different owners, and made 4 edits to it: rename `NewCounterVec`, add an argument to `NewDesc`, rename the field `HistogramOpts.Buckets`, and add an optional argument to `NewRegistry`. This time an error in any library that the project uses counts too. For 12 of the 228 answers, the project or the edit couldn't be compiled here, so they are left out. An error about a missing C header doesn't count, because the edit has nothing to do with it.
+
+All answers are with `--no-compile`, before and after the fix:
+
+| Go's type checker | | `breaks` | `may_break` | `not_checked` | No new break |
+| --- | --- | --- | --- | --- | --- |
+| 77 stop compiling in their own code | 0.9.0 | 76 | 1 | 0 | 0 |
+| | now | 76 | 1 | 0 | 0 |
+| 37 stop compiling only because of a library in between | 0.9.0 | 0 | 0 | 6 | 31 |
+| | now | 25 | 12 | 0 | 0 |
+| 102 still compile | 0.9.0 | 0 | 0 | 20 | 82 |
+| | now | 0 | 9 | 19 | 74 |
+
+- 0.9.0 missed 31 breaks. 30 of those projects were in `no_break_found`, and one in `may_already_break`, which says that the edit adds nothing. Now none are missed, and nothing in `breaks` is wrong.
+- The 12 in `may_break` are all from the renamed field. The name `Buckets` in a library could belong to another type, so only a compile can tell.
+- The 9 new doubts about projects that still compile come from one file in `controller-runtime` that uses newer Go than Linchpin can read. It counts every name in such a file.
+- With the compiler, no doubt was left. We ran the two edits that leave doubts again without `--no-compile`. Of the 22 projects in `may_break`, 13 moved to `breaks` and really stop compiling. 8 were cleared, and one is `not_checked` because it has files for other computers. Each run took about 17 minutes, because we had emptied Go's cache and the computer was busy with other work.
+- We found the problem with these 4 edits and used them again to check the fix, so they don't show how it does on others.
+
+Reading the libraries makes `load` slower. For 7 of these repositories, with their maps already made, it took 24.0 s (22.9 to 25.4 s), against 21.5 s (20.0 to 23.3 s) without. `breaks` took 2.9 s (2.8 to 3.2 s) for the first edit, the same as before. That is five runs each on a computer with 4 cores, after one run that doesn't count. Go's own work takes most of the time.
 
 ## What came before
 
@@ -58,7 +83,7 @@ The table under "What we found" is from the third round. The first two are why t
 2. **40 new edits to each library.** 92 of 110 real breaks were certain, up from 39 without the fixes. 26 of 730 projects that still compiled were unsure, down from 51. This round also showed a wrong claim: a project that compiles was listed in `already_breaks`, because Linchpin took `interface{}` and `any` for two types. That is fixed.
 3. **The round above,** on names that no earlier round had drawn. Without the fixes, the same 80 edits give 52 of 92 certain and 56 of 748 unsure.
 
-No round had a missed break or a wrong entry in `breaks`.
+No round had a missed break in a project's own code, or a wrong entry in `breaks`.
 
 Two things went wrong on the way. In the second round, the tool that renames things changed a file that all projects share, so we threw away the answers for `client_golang` and ran the same edits again. That time we also loaded the older releases that some projects use, as `linchpin load` does. Our test copies had been missing them. In the third, the disk was nearly full after 37 of the 40 edits to `client_golang`. We ran the last 3, already drawn, after making room.
 

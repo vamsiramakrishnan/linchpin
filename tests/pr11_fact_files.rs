@@ -498,11 +498,11 @@ fn layout_matches_the_documented_offsets() {
         .unwrap();
     let b = &e.bytes;
     assert_eq!(&b[..8], b"LPFACT\x00\x01");
-    assert_eq!(b[8..12], [2, 0, 0, 0], "format version 2, no flags");
+    assert_eq!(b[8..12], [3, 0, 0, 0], "format version 3, no flags");
     assert_eq!(b[12..16], [2, 0, 0, 0], "UTF-16 positions");
-    assert_eq!(b[16..20], [7, 0, 0, 0], "seven sections");
+    assert_eq!(b[16..20], [8, 0, 0, 0], "eight sections");
     assert!(b[20..64].iter().all(|x| *x == 0));
-    assert_eq!(FOOTER_LEN, 504);
+    assert_eq!(FOOTER_LEN, 568);
     assert_eq!(hex::encode(&b[b.len() - 40..b.len() - 8]), e.footer_sha256);
     assert_eq!(&b[b.len() - 8..], b"LPFEND\x01\x00");
 }
@@ -561,7 +561,7 @@ fn a_directory_claiming_an_oversized_section_is_rejected_before_allocation() {
     // `uncompressed_len` of the first entry, then both digests made valid again.
     let mut bad = e.bytes.clone();
     bad[start + 24..start + 32].copy_from_slice(&u64::MAX.to_le_bytes());
-    let footer = sha256_hex(&bad[start..start + 448]);
+    let footer = sha256_hex(&bad[start..start + 512]);
     let at = bad.len() - 40;
     bad[at..at + 32].copy_from_slice(&hex::decode(footer).unwrap());
     let err = FactFile::decode(&bad, &sha256_hex(&bad)).unwrap_err();

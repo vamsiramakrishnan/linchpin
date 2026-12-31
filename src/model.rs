@@ -2,6 +2,7 @@
 //! capability-based directory confinement (`cap-std`), exhaustive `NodeId`,
 //! and epistemic coverage model (Invariants B1, B2).
 
+use crate::go_use::Call;
 use cap_std::fs::Dir as CapDir;
 use percent_encoding::{
     percent_decode_str, utf8_percent_encode, AsciiSet, PercentEncode, NON_ALPHANUMERIC,
@@ -290,6 +291,42 @@ pub struct SkippedFileRecord {
     pub defines: Option<Vec<String>>,
 }
 
+/// A place in a file, with the line counted from 1.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Place {
+    pub file: String,
+    pub line: usize,
+}
+
+/// A use of `package.name` in Go code, as in `prometheus.NewDesc(...)`. Without a name, the import.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NamedUse {
+    pub package: String,
+    pub name: String,
+    /// False if something else in the code has the package's name too.
+    pub sure: bool,
+    pub call: Option<Call>,
+    pub at: Place,
+}
+
+/// A package of a library that a project uses, which itself uses a loaded repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Between {
+    /// Its Go module, and the version that the project uses.
+    pub library: String,
+    pub version: String,
+    pub package: String,
+    /// The packages of loaded repositories that it uses, itself or through others.
+    pub reaches: Vec<String>,
+    pub named: Vec<NamedUse>,
+    /// Names that may be a field or method from a loaded repository, and where one of each is.
+    pub members: BTreeMap<String, Place>,
+    /// Names in files where there is no telling what they mean, and where one of each is.
+    pub loose: BTreeMap<String, Place>,
+    /// Files that could not be read. They may use anything.
+    pub unread: Vec<String>,
+}
+
 /// `(scheme, manager, package name)`.
 pub type PackageKey = (String, String, String);
 pub type PackageVersionsMap = BTreeMap<PackageKey, BTreeSet<String>>;
@@ -302,6 +339,9 @@ pub struct Batch {
     pub symbol_meta: Vec<SymbolMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_files: Vec<SkippedFileRecord>,
+    /// The libraries between this code and the loaded repositories. None if nobody looked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub between: Option<Vec<Between>>,
 }
 
 /// Read `LINCHPIN_<suffix>`, falling back to legacy `DEPWALK_<suffix>` when unset.
