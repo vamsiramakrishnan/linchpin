@@ -845,3 +845,78 @@ pub fn utf16_to_utf8_offset(line_bytes: &[u8], utf16_col: usize) -> Result<usize
         "UTF-16 offset {utf16_col} exceeds line length ({seen_u16} UTF-16 units)"
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A map with these symbols in one file, each with its roles: 1 for a definition.
+    fn map(symbols: &[(&str, i32)]) -> tempfile::NamedTempFile {
+        let occurrence = |(symbol, symbol_roles): &(&str, i32)| Occurrence {
+            symbol: symbol.to_string(),
+            symbol_roles: *symbol_roles,
+            ..Occurrence::default()
+        };
+        let index = Index {
+            documents: vec![Document {
+                relative_path: "a.ts".to_string(),
+                occurrences: symbols.iter().map(occurrence).collect(),
+                ..Document::default()
+            }],
+            ..Index::default()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), index.encode_to_vec()).unwrap();
+        file
+    }
+
+    #[test]
+    fn a_published_version_can_have_the_names_of_the_source() {
+        let own = ("scip-typescript npm lib 2.0.0 src/`a.ts`/f().", 1);
+        let uses = |symbol, roles| {
+            let map = map(&[own, (symbol, roles)]);
+            names_its_own_source(map.path(), "lib", "2.0.0").unwrap()
+        };
+        assert!(uses("scip-typescript npm lib 1.0.0 src/`a.ts`/f().", 0));
+        assert!(!uses("scip-typescript npm lib 1.0.0 dist/`a.d.ts`/f().", 0));
+        assert!(!uses("scip-typescript npm other 1.0.0 src/`a.ts`/f().", 0));
+        assert!(!uses("scip-go gomod lib 1.0.0 src/`a.ts`/f().", 0));
+        // A name that is only used here isn't in the source.
+        let old = ("scip-typescript npm lib 1.0.0 src/`a.ts`/g().", 0);
+        let map = map(&[
+            own,
+            old,
+            ("scip-typescript npm lib 2.0.0 src/`a.ts`/g().", 0),
+        ]);
+        assert!(!names_its_own_source(map.path(), "lib", "2.0.0").unwrap());
+    }
+
+    #[test]
+    fn a_name_leads_to_the_one_file_that_defines_it() {
+        let file = |file: &str, name: &str| format!("scip-typescript npm lib 1.0.0 {file}{name}");
+        let symbols = [
+            (file("src/`a.ts`/", "one()."), 1),
+            (file("src/`a.ts`/", "one()."), 1),
+            (file("dist/`a.d.ts`/", "one()."), 0),
+            (file("src/`a.ts`/", "two()."), 1),
+            (file("src/`b.ts`/", "two()."), 1),
+            (file("src/`a.ts`/", ""), 1),
+            (file("src/`a.ts`/", "typeLiteral0:x."), 1),
+            (file("src/`c.json`/", "data."), 1),
+            (file("src/`c.test.ts`/", "one()."), 1),
+            (file("src/`c.spec.ts`/", "one()."), 1),
+            (file("test/`c.ts`/", "one()."), 1),
+            (file("src/`a.ts`/", "`x.js`/y."), 1),
+            ("scip-go gomod lib 1.0.0 src/`b.ts`/one().".to_string(), 1),
+        ];
+        let symbols: Vec<(&str, i32)> = symbols.iter().map(|(s, r)| (s.as_str(), *r)).collect();
+        let packages = SourceNames::read(map(&symbols).path()).unwrap();
+        assert_eq!(packages.keys().collect::<Vec<_>>(), ["lib"]);
+        let file_of = |name| packages["lib"].file_of(name);
+        assert_eq!(file_of("one()."), Some("src/`a.ts`/"));
+        assert_eq!(file_of("`x.js`/y."), Some("src/`a.ts`/"));
+        for unclear in ["two().", "", "typeLiteral0:x.", "data.", "three()."] {
+            assert_eq!(file_of(unclear), None, "{unclear}");
+        }
+    }
+}

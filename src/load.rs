@@ -249,16 +249,6 @@ impl Module {
         }
     }
 
-    /// Whether it is the Go module, or holds the npm package, with this name.
-    fn has(&self, language: Language, name: &str) -> bool {
-        self.language == language
-            && match (language, &self.map) {
-                (Language::TypeScript, Ok(map)) => map.npm.contains_key(name),
-                (Language::TypeScript, Err(_)) => true,
-                (Language::Go, _) => self.path == name,
-            }
-    }
-
     fn indexer(&self) -> &'static str {
         match self.language {
             Language::Go => "scip-go",
@@ -1364,6 +1354,12 @@ fn map_all(shop: &Workshop<'_>, sources: &[Source], commits: Vec<String>) -> Res
     items.iter().zip(mapped).map(named).collect()
 }
 
+/// Whether the map of a module is the one for a library in use. A commit has one map for all its
+/// TypeScript code.
+fn covers(language: Language, path: &str, used: &(Language, String)) -> bool {
+    used.0 == language && (language == Language::TypeScript || used.1 == path)
+}
+
 /// Map the older commits in use and publish them. A view holds one commit of each repository, so
 /// they need views of their own. Returns a report, the commits, and
 /// what could not be loaded.
@@ -1377,9 +1373,10 @@ fn load_older(
     let mapped = in_parallel(&wanted, shop.opts.jobs, |((at, commit), older)| {
         eprintln!("mapping {} {}", sources[*at].name, older.version);
         shop.snapshot(*at, &sources[*at], commit, |language, path| {
-            let mut modules = older.modules.iter();
-            // There is one map of all TypeScript code.
-            modules.any(|(l, name)| *l == language && (*l != Language::Go || name == path))
+            older
+                .modules
+                .iter()
+                .any(|used| covers(language, path, used))
         })
     });
     let mut views: Vec<Vec<Value>> = Vec::new();
@@ -1399,9 +1396,10 @@ fn load_older(
                     views[*view].push(row(&shop.work, &sources[*at], &old, module)?);
                     problems.extend(module.map.as_ref().err().cloned());
                 }
-                for (language, name) in &older.modules {
-                    if !old.modules.iter().any(|m| m.has(*language, name)) {
-                        problems.push(format!("{name} isn't in that commit"));
+                for used in &older.modules {
+                    let mut modules = old.modules.iter();
+                    if !modules.any(|m| covers(m.language, &m.path, used)) {
+                        problems.push(format!("{} isn't in that commit", used.1));
                     }
                 }
                 *view += 1;
@@ -1583,6 +1581,17 @@ mod tests {
     fn read(spec: &str) -> (String, String, Option<String>) {
         let source = Source::parse(spec).unwrap();
         (source.name, source.url, source.reference)
+    }
+
+    #[test]
+    fn a_library_in_use_has_the_map_of_its_module_or_of_all_typescript_code() {
+        let go = |name: &str| (Language::Go, name.to_string());
+        let ts = |name: &str| (Language::TypeScript, name.to_string());
+        assert!(covers(Language::Go, "ex.org/lib", &go("ex.org/lib")));
+        assert!(!covers(Language::Go, "ex.org/other", &go("ex.org/lib")));
+        assert!(!covers(Language::Go, "lib", &ts("lib")));
+        assert!(!covers(Language::TypeScript, "lib", &go("lib")));
+        assert!(covers(Language::TypeScript, "a/web", &ts("@x/lib")));
     }
 
     #[test]

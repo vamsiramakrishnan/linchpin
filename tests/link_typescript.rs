@@ -36,7 +36,10 @@ fn commit_lib(world: &World, version: &str, files: &[(&str, &str)]) -> String {
         ("plan.json", plan.as_str()),
     ];
     world.commit_ts_as("a/lib", &[&own, files].concat(), |file, name| {
-        symbol(LIB, version, file, name)
+        let defines = |text: &str| text.contains(&format!("function {name}("));
+        let here = files.iter().find(|(at, text)| *at == file && defines(text));
+        let defined = here.or(files.iter().find(|(_, text)| defines(text)));
+        symbol(LIB, version, defined.unwrap().0, name)
     })
 }
 
@@ -71,7 +74,8 @@ const CALC: (&str, &str) = ("src/calc.ts", "function calc() {}\nfunction other()
 #[test]
 fn a_use_of_compiled_code_leads_to_its_source() {
     let world = World::with_typescript();
-    let commit = commit_lib(&world, "1.0.0", &[CALC]);
+    let own = ("src/own.ts", "calc()\n");
+    let commit = commit_lib(&world, "1.0.0", &[CALC, own]);
     world.git("a/lib", &["tag", "v1.0.0"]);
     commit_app(&world, "a/app", &[("calc", LIB, "1.0.0")]);
     let report = world.load(&["./a/lib", "./a/app"]);
@@ -80,7 +84,7 @@ fn a_use_of_compiled_code_leads_to_its_source() {
     }
     assert_eq!(world.pins("a/app", "ts"), json!({"a/lib": commit}));
     let answer = refs(&world, "a/lib", CALC.0, "1");
-    assert_eq!(users(&answer), ["a/app/src/app.ts"], "{answer}");
+    assert_eq!(users(&answer), ["a/app/src/app.ts", "a/lib/src/own.ts"]);
     assert_eq!(answer["coverage"], "indexed_scope", "{answer}");
     // Nobody uses the other one, and that is certain too.
     let answer = refs(&world, "a/lib", CALC.0, "2");
@@ -137,6 +141,32 @@ fn an_older_release_is_loaded_too() {
 }
 
 #[test]
+fn a_release_can_have_its_version_only_in_the_tag() {
+    let world = World::with_typescript();
+    let commit = commit_lib(&world, "0.0.0", &[CALC]);
+    world.git("a/lib", &["tag", "@x/lib@1.0.0"]);
+    commit_app(&world, "a/app", &[("calc", LIB, "1.0.0")]);
+    world.load(&["./a/lib", "./a/app"]);
+    assert_eq!(world.pins("a/app", "ts"), json!({"a/lib": commit}));
+}
+
+#[test]
+fn a_use_leads_to_the_source_of_its_own_release() {
+    let world = World::with_typescript();
+    commit_lib(&world, "1.0.0", &[("src/old.ts", "function calc() {}\n")]);
+    world.git("a/lib", &["rm", "-q", "src/old.ts"]);
+    commit_lib(&world, "2.0.0", &[CALC]);
+    commit_app(&world, "a/app", &[("calc", LIB, "1.0.0")]);
+    world.load(&["./a/lib", "./a/app"]);
+    let answer = refs(&world, "a/lib", CALC.0, "1");
+    // The function has moved since, so nobody can tell if this is still the same one.
+    assert_eq!(answer["results"], json!([]), "{answer}");
+    assert_eq!(codes(&answer), ["UNMATCHED_PACKAGE_REFERENCE"].into());
+    let detail = answer["gaps"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("src/old.ts/calc()"), "{answer}");
+}
+
+#[test]
 fn a_name_with_several_sources_stays_in_doubt() {
     let world = World::with_typescript();
     let twice = ("src/twice.ts", "function calc() {}\n");
@@ -179,6 +209,8 @@ fn packages_of_one_repository_lead_to_one_commit() {
     let world = World::with_typescript();
     commit_both(&world, "1.0.0", "1.0.0");
     world.git("a/both", &["tag", "@x/one@1.0.0"]);
+    // A tag for something else. The second package gets this version later.
+    world.git("a/both", &["tag", "v1.2.0"]);
     // `v1.1.0` is a version of the second package here, and the first is still at 1.0.0.
     let fits = commit_both(&world, "1.0.0", "1.1.0");
     world.git("a/both", &["tag", "v1.1.0"]);
@@ -212,6 +244,19 @@ fn packages_of_one_repository_lead_to_one_commit() {
         gaps.contains("a/apart/") && gaps.contains("a/half/"),
         "{answer}"
     );
+}
+
+#[test]
+fn several_versions_of_one_package_lead_nowhere() {
+    let world = World::with_typescript();
+    commit_lib(&world, "1.0.0", &[CALC]);
+    let uses = [("calc", LIB, "1.0.0"), ("other", LIB, "0.9.0")];
+    commit_app(&world, "a/app", &uses);
+    let report = world.load(&["./a/lib", "./a/app"]);
+    let expected = json!([{"repo": "a/app", "uses": LIB, "version": "0.9.0, 1.0.0",
+                           "reason": "it uses several versions of this package"}]);
+    assert_eq!(report["unknown_versions"], expected);
+    assert_eq!(world.pins("a/app", "ts"), Value::Null);
 }
 
 #[test]
