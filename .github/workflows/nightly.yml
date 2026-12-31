@@ -8,8 +8,8 @@ on:
 permissions: {}
 
 jobs:
-  # About 3,100 mutants at about 67s each is 57 machine-hours, so one night cannot cover them.
-  # Split into 48 shards of about 72 minutes and run 8 a night: every mutant runs every 6 nights.
+  # About 5,100 mutants at about a minute each is too much for one night. Split into 84 shards
+  # of about an hour and run 14 a night: every mutant runs every 6 nights.
   mutant-shards:
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -20,12 +20,12 @@ jobs:
       - name: Pick tonight's shards
         id: pick
         env:
-          TOTAL: "48"
-          PER_NIGHT: "8"
+          TOTAL: "84"
+          PER_NIGHT: "14"
         run: |
           nights=$(( TOTAL / PER_NIGHT ))
           first=$(( ($(date -u +%s) / 86400 % nights) * PER_NIGHT ))
-          # Shard indexes are 0-based: valid values are 0/48 to 47/48.
+          # Shard indexes are 0-based: valid values are 0/84 to 83/84.
           shards=$(seq "$first" "$(( first + PER_NIGHT - 1 ))" | jq -Rnc --arg n "$TOTAL" '[inputs + "/" + $n]')
           echo "shards=${shards}" | tee -a "$GITHUB_OUTPUT"
 
@@ -52,10 +52,12 @@ jobs:
         with:
           tool: cargo-nextest,cargo-mutants
 
+      # The whole suite takes 50 to 60 seconds here, also before anything is changed. With a limit
+      # near that, a shard stops at the first run or calls a missed mutant a timeout.
       - name: Run full mutation suite shard
         env:
           SHARD: ${{ matrix.shard }}
-        run: cargo mutants --test-tool nextest --shard "${SHARD}" --timeout 60 -C --locked
+        run: cargo mutants --test-tool nextest --shard "${SHARD}" --timeout 150 -C --locked
 
   long-fuzz:
     timeout-minutes: 25
@@ -93,13 +95,15 @@ jobs:
       - name: Verify fuzz lockfile
         run: cargo +nightly check --manifest-path fuzz/Cargo.toml --locked
 
+      # Over 10 minutes the fuzzer's own bookkeeping grows past 512 MB, so the limit for the whole
+      # process is higher. One allocation over 512 MB still fails.
       - name: Fuzz target (10m)
         env:
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p "/tmp/fuzz-corpus/${TARGET}"
           cargo +nightly fuzz run --fuzz-dir fuzz "${TARGET}" "/tmp/fuzz-corpus/${TARGET}" "fuzz/seeds/${TARGET}" -- \
-            -max_total_time=600 -timeout=5 -rss_limit_mb=512 -max_len=65536
+            -max_total_time=600 -timeout=5 -rss_limit_mb=1024 -malloc_limit_mb=512 -max_len=65536
 
   system-tests:
     timeout-minutes: 20

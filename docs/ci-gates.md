@@ -28,8 +28,8 @@ Static workflow audit: `zizmor .github/workflows` reported `0` findings across `
 
 Triggered daily (`cron: "0 3 * * *"`) and on `workflow_dispatch`:
 
-- `mutant-shards` + `full-mutants`: `cargo mutants --test-tool nextest --shard "${SHARD}" --timeout 60 -C --locked` over 48 shards, numbered `0/48` to `47/48`. Eight run each night (`timeout-minutes: 110`), rotating by date, so every mutant runs every 6 nights. The full set is about 3,100 mutants at about 67s each, or 57 machine-hours.
-- `long-fuzz`: 9-target matrix (`read_scip`, `utf16_to_utf8_offset`, `read_supply`, `read_runtime`, `manifest_ingest`, `verify_cursor`, `receipt_envelopes`, `mcp_jsonrpc`, `extract_exports`), 600s each (`timeout-minutes: 25`).
+- `mutant-shards` + `full-mutants`: `cargo mutants --test-tool nextest --shard "${SHARD}" --timeout 150 -C --locked` over 84 shards, numbered `0/84` to `83/84`. Fourteen run each night (`timeout-minutes: 110`), rotating by date, so every mutant runs every 6 nights. The full set is about 5,100 mutants at about a minute each. The whole test suite takes 50 to 60 seconds there, so the limit for one run has to stay well above that.
+- `long-fuzz`: 9-target matrix (`read_scip`, `utf16_to_utf8_offset`, `read_supply`, `read_runtime`, `manifest_ingest`, `verify_cursor`, `receipt_envelopes`, `mcp_jsonrpc`, `extract_exports`), 600s each (`timeout-minutes: 25`). The process may use 1024 MB, because the fuzzer's own bookkeeping grows past 512 MB in that time. One allocation over 512 MB still fails.
 - `system-tests`: `cargo build --locked --release && cargo test --locked --release --test system_tests -- --nocapture` (`timeout-minutes: 20`).
 - `coverage`: `cargo llvm-cov nextest --locked --all-targets --summary-only` (`timeout-minutes: 20`).
 
