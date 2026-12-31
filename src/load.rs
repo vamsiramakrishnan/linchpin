@@ -1248,6 +1248,8 @@ impl Links {
         let replaced = replaced_in(&shop.source_dir(source, &snapshot.commit), module)?;
         let mut pins = BTreeMap::new();
         let mut uses: BTreeMap<usize, Uses> = BTreeMap::new();
+        // A pin covers all modules of a repository, so one that leads nowhere rules it out.
+        let mut without_pin = BTreeSet::new();
         for (name, versions) in used {
             let Some(found) = providers.get(&name).filter(|_| name != module.path) else {
                 continue;
@@ -1277,6 +1279,7 @@ impl Links {
                     uses.modules.insert(name);
                 }
                 Err(why) => {
+                    without_pin.extend(found.as_ref().map(|(at, _)| *at));
                     if own {
                         // Without a pin, this would count as a use of the current code.
                         pins.insert(source.repo.with_host(), format!("range:{version}"));
@@ -1287,6 +1290,7 @@ impl Links {
                 }
             }
         }
+        uses.retain(|at, _| !without_pin.contains(at));
         for (at, uses) in uses {
             let provider = sources[at].repo.with_host();
             let mut versions = uses.versions.into_iter();
