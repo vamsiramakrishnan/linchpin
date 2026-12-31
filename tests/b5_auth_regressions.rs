@@ -1,8 +1,9 @@
 use linchpin::auth::AuthorizedScope;
 use linchpin::engine::{filter_view_for_scope, query, Investigation, QueryRequest};
+use linchpin::ingestion::ingest;
 use linchpin::model::{Batch, Edge, Gap, Operation, SkippedFileRecord};
 use linchpin::primitives::{capsule, CapsuleOptions};
-use linchpin::search::run_search;
+use linchpin::search::{run_refs, run_search, RefsRequest};
 use linchpin::store::{SQLiteStore, Store};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1034,5 +1035,55 @@ fn a_gap_in_a_visible_repo_survives_without_the_hidden_name() {
             "2 no occurrences",
         ];
         assert_eq!(details, kept, "{hidden_in}: {answer}");
+    }
+}
+
+#[test]
+fn a_repository_with_only_text_is_a_gap_for_typescript_and_stays_hidden() {
+    let store = SQLiteStore::open_memory().unwrap();
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    ingest(&store, &examples.join("demo.json"), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("more.json");
+    let row = json!({
+        "repo": "demo/docs", "target": "text", "commit": "a".repeat(40), "status": "text",
+    });
+    let doc = json!({"view": "more", "targets": [row]});
+    std::fs::write(&manifest, doc.to_string()).unwrap();
+    ingest(&store, &manifest, Some("demo")).unwrap();
+    let ask = |scope: &AuthorizedScope| {
+        let request = RefsRequest {
+            view: "more",
+            repo: "demo/pricing",
+            file: "index.ts",
+            line: 2,
+            column: 17,
+            encoding: None,
+            limit: 50,
+            cursor: None,
+        };
+        let refs = run_refs(&store, &request, scope).unwrap();
+        let search = run_search(&store, "more", "quote", None, 50, scope).unwrap();
+        (refs, search)
+    };
+    let (refs, search) = ask(&AuthorizedScope::unrestricted_local());
+    assert!(!refs["results"].as_array().unwrap().is_empty(), "{refs}");
+    assert_eq!(refs["checked"]["text_only"], 1);
+    let gap = json!({
+        "code": "UNINDEXED",
+        "target": "demo/docs",
+        "detail": "there is no map of this repository, only its text",
+    });
+    assert!(refs["gaps"].as_array().unwrap().contains(&gap), "{refs}");
+    assert!(search["gaps"].to_string().contains("definitions: 1."));
+
+    let known = ["demo/pricing", "demo/shop"].map(String::from);
+    let (refs, search) = ask(&AuthorizedScope::from_repos(BTreeSet::from(known)));
+    assert!(!refs["results"].as_array().unwrap().is_empty(), "{refs}");
+    assert_eq!(refs["checked"]["text_only"], 0);
+    for answer in [refs, search] {
+        let said = answer.to_string();
+        assert!(!said.contains("docs") && !said.contains("only its text"));
+        assert!(!said.contains("definitions: 1."), "{said}");
     }
 }

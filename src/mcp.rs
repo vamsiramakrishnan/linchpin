@@ -241,7 +241,7 @@ pub fn tool_definitions() -> Value {
         ),
         tool_def::<SearchArgs>(
             "search",
-            "Find code in every loaded repository: definitions by name, or lines of any file by text or regular expression.",
+            "Find code in every loaded repository: definitions by name in Go and other mapped code, or lines of any file in any language by text or regular expression.",
         ),
         tool_def::<RefsArgs>(
             "refs",

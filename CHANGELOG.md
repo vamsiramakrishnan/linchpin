@@ -5,6 +5,7 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 ## [Unreleased]
 
+- `load` now takes repositories in any language. Before, it turned away those without Go code, so you couldn't even search them. Now you can search their text, and answers that don't cover them say so. If none of your repositories has Go code, you don't need Go or `scip-go`. In the output of `load`, `text_only` replaces `not_loaded`.
 - Questions over many repositories are faster. With 61 public Go repositories loaded, "who uses this function?" took 1.1 to 1.4 seconds each time an agent asked. Now the first answer takes about 0.6 seconds, and the next ones about 0.1. Linchpin used to unpack every map several times for each question.
 
 ## [0.9.0] - 2026-12-30

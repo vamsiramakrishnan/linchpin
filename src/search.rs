@@ -1,7 +1,7 @@
 //! Search discovery for definitions and exact cursor reference resolution.
 
 use crate::auth::AuthorizedScope;
-use crate::engine::Investigation;
+use crate::engine::{is_text_row, Investigation};
 use crate::model::{canonical, file_id, repo_id, Edge, Gap, LinchpinError, Result};
 use crate::store::Store;
 use crate::text::run_text_search;
@@ -287,11 +287,13 @@ pub fn resolve_refs_paged(
             .is_some_and(|m| m.contains_key(&node))
     });
     if !present {
-        work.gaps.insert(Gap::new(
-            "UNINDEXED",
-            node,
-            "file absent from indexed targets",
-        ));
+        let rows = work.repos.get(&repo_id(repo)?);
+        let detail = if rows.is_some_and(|rows| rows.iter().any(is_text_row)) {
+            "this repository has no Go code, so there is no map of it. Search its text instead"
+        } else {
+            "file absent from indexed targets"
+        };
+        work.gaps.insert(Gap::new("UNINDEXED", node, detail));
         return Ok(None);
     }
     let mut facts = work.take(
@@ -645,6 +647,15 @@ pub fn run_search(
     } else {
         search_definitions(&mut work, &indexed_bids(&targets), text)?
     };
+    let text_only = targets.iter().filter(|row| is_text_row(row)).count();
+    if text_only > 0 {
+        let detail = format!(
+            "repositories without a map of their definitions: {text_only}. \
+             Search with the mode `text` to cover them"
+        );
+        let target = repo.as_deref().unwrap_or(view);
+        work.gaps.insert(Gap::new("UNINDEXED", target, detail));
+    }
     let mut reached_repos: BTreeSet<String> = BTreeSet::new();
     if let Some(r) = repo {
         if work.repos.contains_key(&repo_id(&r)?) {
