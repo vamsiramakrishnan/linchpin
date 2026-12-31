@@ -33,3 +33,4 @@ pub mod store;
 pub mod supply;
 pub mod syntax;
 pub mod text;
+mod typescript;

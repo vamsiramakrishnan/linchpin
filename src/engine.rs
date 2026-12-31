@@ -159,7 +159,7 @@ pub(crate) fn scoped_rows(
     Ok((key, rows))
 }
 
-/// Whether this is a repository without Go code. It has no map, but its text can be searched.
+/// Whether this stands for code that has no map. Its text can be searched.
 pub(crate) fn is_text_row(row: &Value) -> bool {
     row["status"] == "text"
 }
@@ -2429,7 +2429,7 @@ impl<'a> Investigation<'a> {
         if parse_scip_symbol(sym).is_some_and(|name| name.manager != "gomod") {
             for row in self.kept_rows.iter().filter(|row| is_text_row(row)) {
                 let repo = row["repo"].as_str().unwrap_or_default();
-                let detail = "there is no map of this repository, only its text";
+                let detail = "it has code without a map, so only a text search covers that";
                 self.gaps.insert(Gap::new("UNINDEXED", repo, detail));
             }
         }
@@ -2568,10 +2568,13 @@ impl<'a> Investigation<'a> {
                                 .iter()
                                 .any(|imp| ts_import_matches_file(&sf.path, imp, rel))
                     });
-                if has_flag("oversized_or_binary")
-                    || has_flag("parse_error")
-                    || has_flag("dynamic_import")
-                {
+                let whole = !has_flag("oversized_or_binary") && !has_flag("parse_error");
+                if whole && sf.reason == "partial_map" {
+                    // The map has what the file imports. What it lacks are uses of values whose
+                    // type isn't known, and those still spell the name.
+                    ((same_repo || pkg_match) && has_ident(&sym_name))
+                        .then_some("partly mapped TS file mentions symbol name")
+                } else if !whole || has_flag("dynamic_import") {
                     Some("unparseable, oversized, or dynamic-import skipped TS file")
                 } else if pkg_match || rel_match {
                     Some("skipped TS file imports symbol module")
@@ -3033,8 +3036,8 @@ impl<'a> Investigation<'a> {
         let not_searched = match text_only {
             0 => String::new(),
             _ => format!(
-                " Repositories without Go code: {text_only}. They have no map and were not \
-                 searched, but a text search covers them."
+                " Repositories with code that has no map: {text_only}. That code was not \
+                 searched, but a text search covers it."
             ),
         };
         json!({

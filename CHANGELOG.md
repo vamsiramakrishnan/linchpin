@@ -5,6 +5,9 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 ## [Unreleased]
 
+- `load` now makes the maps of TypeScript code itself, as it does for Go. You can ask who uses a function in a repository or workspace without preparing anything. It installs the packages, finds the project files, and also maps files that no project lists, such as tests. You need Node.js and `scip-typescript`. Without them, the code is loaded as text, as before, and `text_only` says why.
+- A TypeScript file that misses an import used to put every name in its imports in doubt. Now it only does that for names it contains.
+
 ## [0.10.0] - 2026-12-31
 
 - **Breaking:** databases from 0.9.0 and earlier are refused. Move yours away and load your repositories again.

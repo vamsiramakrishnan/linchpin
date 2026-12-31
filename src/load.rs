@@ -2,7 +2,8 @@
 //! they use, and publish it all as one view.
 //!
 //! Everything it fetches and makes stays in one work folder, so a second run only does what
-//! changed. Git, Go and `scip-go` do the work, each started without a shell.
+//! changed. Git, Go and `scip-go` do the work, each started without a shell. TypeScript code is
+//! mapped in [`crate::typescript`].
 
 use crate::auth::AuthorizedScope;
 use crate::between::{versions, Libraries, PACKAGES};
@@ -14,16 +15,17 @@ use crate::parallel::{cores, in_parallel};
 use crate::repos::{RepoName, LOCAL_HOST};
 use crate::scip::{correct_go_map, go_module_versions};
 use crate::store::Store;
+use crate::typescript::{self, TypeScriptTools};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 const INSTALL_SCIP_GO: &str = "go install github.com/scip-code/scip-go/cmd/scip-go@v0.2.10";
 
-/// Settings that Git and Go need to reach private servers. None of them is printed or stored.
+/// Settings that Git, Go and Node.js need to reach private servers. None of them is printed or stored.
 const NETWORK_ENV: &[&str] = &[
     "HTTPS_PROXY",
     "HTTP_PROXY",
@@ -46,6 +48,11 @@ const NETWORK_ENV: &[&str] = &[
     "GOSUMDB",
     "GOAUTH",
     "GOINSECURE",
+    "NODE_EXTRA_CA_CERTS",
+    "NPM_CONFIG_REGISTRY",
+    "NPM_CONFIG_USERCONFIG",
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
 ];
 
 /// Git must fail rather than wait for someone to type a password.
@@ -89,6 +96,8 @@ pub struct LoadOptions {
     pub timeout_secs: u64,
     /// Where `scip-go` is. Without it, look where the shell and `go install` would put it.
     pub scip_go: Option<PathBuf>,
+    /// Where `scip-typescript` is. Without it, look where the shell would.
+    pub scip_typescript: Option<PathBuf>,
 }
 
 fn usage(why: impl Into<String>) -> LinchpinError {
@@ -195,12 +204,19 @@ fn address(place: &str) -> Result<(RepoName, String)> {
     ))
 }
 
-/// One Go module at one commit of a repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Language {
+    Go,
+    TypeScript,
+}
+
+/// What one map covers at one commit of a repository: a Go module, or all of its TypeScript code.
 #[derive(Debug, Clone)]
 pub(crate) struct Module {
+    pub(crate) language: Language,
     /// The folder in the repository. Empty at the top.
     pub(crate) folder: String,
-    /// The name in its `go.mod`.
+    /// The name in its `go.mod` or `package.json`.
     pub(crate) path: String,
     /// The map, relative to the work folder, or why there is none.
     pub(crate) map: std::result::Result<Map, String>,
@@ -212,18 +228,26 @@ pub(crate) struct Map {
     pub(crate) file: String,
     /// A file that says what the module is built from, relative to the work folder. None if Go
     /// couldn't tell.
-    packages: Option<String>,
+    pub(crate) packages: Option<String>,
     /// Files that the map covers only in part, from the top of the repository.
-    partial_files: Vec<String>,
+    pub(crate) partial_files: Vec<String>,
     /// The first reason for that.
     pub(crate) problem: Option<String>,
 }
 
 impl Module {
     fn target(&self) -> String {
-        match self.folder.as_str() {
-            "" => "go".to_string(),
-            folder => format!("go/{folder}"),
+        match (self.language, self.folder.as_str()) {
+            (Language::TypeScript, _) => "ts".to_string(),
+            (Language::Go, "") => "go".to_string(),
+            (Language::Go, folder) => format!("go/{folder}"),
+        }
+    }
+
+    fn indexer(&self) -> &'static str {
+        match self.language {
+            Language::Go => "scip-go",
+            Language::TypeScript => "scip-typescript",
         }
     }
 }
@@ -234,14 +258,25 @@ pub(crate) struct Snapshot {
     pub(crate) source: usize,
     pub(crate) commit: String,
     pub(crate) modules: Vec<Module>,
+    /// Why its TypeScript code has no map. None if it has one, or if there is no such code.
+    pub(crate) no_typescript: Option<String>,
+}
+
+impl Snapshot {
+    /// Whether some of it can only be searched as text.
+    fn text_only(&self) -> bool {
+        self.modules.is_empty() || self.no_typescript.is_some()
+    }
 }
 
 /// Runs the tools, all inside the work folder.
 pub(crate) struct Workshop<'a> {
-    opts: &'a LoadOptions,
-    work: PathBuf,
+    pub(crate) opts: &'a LoadOptions,
+    pub(crate) work: PathBuf,
     /// Or why they don't start. Only a repository with Go code needs them.
     go: std::result::Result<GoTools, String>,
+    /// The same for TypeScript code. Nobody looks for them until there is some.
+    typescript: OnceLock<std::result::Result<TypeScriptTools, String>>,
 }
 
 struct GoTools {
@@ -260,6 +295,7 @@ impl<'a> Workshop<'a> {
             opts,
             work,
             go: Err(String::new()),
+            typescript: OnceLock::new(),
         };
         shop.run(&["git", "--version"], None, &[])
             .map_err(|why| usage(format!("cannot run git: {why}")))?;
@@ -420,9 +456,19 @@ impl<'a> Workshop<'a> {
     /// Write out the files of one commit, and return the folder.
     fn check_out(&self, source: &Source, commit: &str) -> std::result::Result<PathBuf, String> {
         let dir = self.source_dir(source, commit);
-        if dir.exists() {
-            return Ok(dir);
+        if !dir.exists() {
+            self.write_out(source, commit, &dir)?;
         }
+        Ok(dir)
+    }
+
+    /// Write out the files of one commit to a folder that isn't there yet.
+    pub(crate) fn write_out(
+        &self,
+        source: &Source,
+        commit: &str,
+        dir: &Path,
+    ) -> std::result::Result<(), String> {
         let part = dir.with_extension("part");
         clear(&part)?;
         fs::create_dir_all(&part).map_err(|e| e.to_string())?;
@@ -438,35 +484,57 @@ impl<'a> Workshop<'a> {
         self.run(&[&git[..], &read_tree[..]].concat(), None, &own_index)?;
         // Now the folder holds plain files, and Go does not look for Git.
         fs::remove_file(&index).map_err(|e| e.to_string())?;
-        fs::rename(&part, &dir).map_err(|e| e.to_string())?;
-        Ok(dir)
+        fs::rename(&part, dir).map_err(|e| e.to_string())
     }
 
-    /// Check out one commit and map its Go modules, or only those that `wanted` accepts.
+    /// Check out one commit and map its code, or only the modules that `wanted` accepts.
     pub(crate) fn snapshot(
         &self,
         index: usize,
         source: &Source,
         commit: &str,
-        wanted: impl Fn(&str) -> bool,
+        wanted: impl Fn(Language, &str) -> bool,
     ) -> std::result::Result<Snapshot, String> {
         let dir = self.check_out(source, commit)?;
         let mut modules = Vec::new();
         for (folder, path) in go_modules(&dir).map_err(|e| e.to_string())? {
-            if wanted(&path) {
+            if wanted(Language::Go, &path) {
                 let map = if dir.join(&folder).join("go.mod").is_file() {
                     let tools = self.go.as_ref().map_err(String::clone)?;
                     self.make_map(tools, source, commit, &dir, &folder)
                 } else {
                     Err("this Go code has no go.mod".to_string())
                 };
-                modules.push(Module { folder, path, map });
+                modules.push(Module {
+                    language: Language::Go,
+                    folder,
+                    path,
+                    map,
+                });
+            }
+        }
+        let mut no_typescript = None;
+        if let Some(path) = typescript::code_in(&dir)?.filter(|p| wanted(Language::TypeScript, p)) {
+            let tools = self.typescript.get_or_init(|| TypeScriptTools::find(self));
+            match tools {
+                Ok(tools) => modules.push(Module {
+                    language: Language::TypeScript,
+                    folder: String::new(),
+                    path: if path.is_empty() {
+                        source.name.clone()
+                    } else {
+                        path
+                    },
+                    map: tools.make_map(self, source, commit),
+                }),
+                Err(why) => no_typescript = Some(why.clone()),
             }
         }
         Ok(Snapshot {
             source: index,
             commit: commit.to_string(),
             modules,
+            no_typescript,
         })
     }
 
@@ -646,7 +714,7 @@ fn reason(text: &str) -> String {
     last.join(" / ").chars().take(600).collect()
 }
 
-fn clear(dir: &Path) -> std::result::Result<(), String> {
+pub(crate) fn clear(dir: &Path) -> std::result::Result<(), String> {
     if dir.exists() {
         fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -815,11 +883,15 @@ fn parse_sources(specs: &[String]) -> Result<Vec<Source>> {
     Ok(sources)
 }
 
-/// Which module of which repository has each name. A name that two of them claim leads nowhere.
+/// Which Go module of which repository has each name. A name that two of them claim leads nowhere.
 fn providers(snapshots: &[Snapshot]) -> BTreeMap<String, Option<(usize, Module)>> {
     let mut found: BTreeMap<String, Option<(usize, Module)>> = BTreeMap::new();
     for snapshot in snapshots {
-        for module in snapshot.modules.iter().filter(|m| !m.path.is_empty()) {
+        let go = snapshot
+            .modules
+            .iter()
+            .filter(|m| m.language == Language::Go);
+        for module in go.filter(|m| !m.path.is_empty()) {
             found
                 .entry(module.path.clone())
                 .and_modify(|other| *other = None)
@@ -848,7 +920,7 @@ pub(crate) fn row(
         Ok(map) => {
             row["status"] = json!("indexed");
             row["verified"] = json!(true);
-            row["indexer"] = json!("scip-go");
+            row["indexer"] = json!(module.indexer());
             row["scip"] = json!(map.file);
             row["sha256"] = json!(sha256_hex(&fs::read(work.join(&map.file))?));
             if !map.partial_files.is_empty() {
@@ -864,7 +936,7 @@ pub(crate) fn row(
     Ok(row)
 }
 
-/// A repository without Go code. There is no map of it, but its text can be searched.
+/// Code that has no map. Its text can be searched.
 fn text_row(source: &Source, snapshot: &Snapshot) -> Value {
     json!({
         "host": source.repo.host(),
@@ -967,7 +1039,7 @@ impl Links {
     ) -> Result<()> {
         let source = &sources[snapshot.source];
         let mut row = row(&shop.work, source, snapshot, module)?;
-        if let Ok(map) = &module.map {
+        if let (Language::Go, Ok(map)) = (module.language, &module.map) {
             let mut used = go_module_versions(&shop.work.join(&map.file))?;
             let packages = map.packages.as_ref();
             let report = packages.map(|file| fs::read_to_string(shop.work.join(file)));
@@ -1117,7 +1189,7 @@ fn map_all(shop: &Workshop<'_>, sources: &[Source], commits: Vec<String>) -> Res
     let items: Vec<(usize, String)> = commits.into_iter().enumerate().collect();
     let mapped = in_parallel(&items, shop.opts.jobs, |(at, commit)| {
         eprintln!("mapping {} at {}", sources[*at].name, &commit[..12]);
-        shop.snapshot(*at, &sources[*at], commit, |_| true)
+        shop.snapshot(*at, &sources[*at], commit, |_, _| true)
     });
     let named = |((at, _), result): (&(usize, String), std::result::Result<_, String>)| {
         result.map_err(|why| LinchpinError::Io(format!("{}: {why}", sources[*at].name)))
@@ -1137,8 +1209,8 @@ fn load_older(
     let wanted: Vec<_> = older.iter().collect();
     let mapped = in_parallel(&wanted, shop.opts.jobs, |((at, commit), older)| {
         eprintln!("mapping {} {}", sources[*at].name, older.version);
-        shop.snapshot(*at, &sources[*at], commit, |path| {
-            older.modules.contains(path)
+        shop.snapshot(*at, &sources[*at], commit, |language, path| {
+            language == Language::Go && older.modules.contains(path)
         })
     });
     let mut views: Vec<Vec<Value>> = Vec::new();
@@ -1263,13 +1335,15 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
     let lock = fs::File::create(work.join("lock"))?;
     lock.try_lock()
         .map_err(|_| usage("another `linchpin load` is using this work folder"))?;
+    // A run that was stopped may have left copies here.
+    clear(&work.join("build")).map_err(LinchpinError::Io)?;
     let shop = Workshop::open(opts, work)?;
 
     let commits = fetch_all(&shop, &sources)?;
     let mut snapshots = map_all(&shop, &sources, commits)?;
     let mut links = Links::new(&snapshots);
     for snapshot in &snapshots {
-        if snapshot.modules.is_empty() {
+        if snapshot.text_only() {
             let row = text_row(&sources[snapshot.source], snapshot);
             links.targets.push(row);
         }
@@ -1295,10 +1369,9 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
         store.set_pointer(&opts.name, &view, before.as_deref())?;
     }
 
-    let (text_only, mapped): (Vec<_>, Vec<_>) =
-        snapshots.iter().partition(|s| s.modules.is_empty());
-    let loaded: Vec<Value> = mapped
+    let loaded: Vec<Value> = snapshots
         .iter()
+        .filter(|s| !s.modules.is_empty())
         .map(|s| {
             json!({
                 "repo": sources[s.source].name,
@@ -1307,9 +1380,16 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
             })
         })
         .collect();
-    let text_only: Vec<Value> = text_only
+    let text_only: Vec<Value> = snapshots
         .iter()
-        .map(|s| json!({"repo": sources[s.source].name, "commit": s.commit}))
+        .filter(|s| s.text_only())
+        .map(|s| {
+            let mut entry = json!({"repo": sources[s.source].name, "commit": s.commit});
+            if let Some(why) = &s.no_typescript {
+                entry["reason"] = json!(why);
+            }
+            entry
+        })
         .collect();
     snapshots.extend(older);
     tidy(&shop, &sources, &snapshots)?;
@@ -1461,6 +1541,7 @@ mod tests {
             ("subv2", "ex.org/a/v2", "subv2/v2.0.0"),
         ] {
             let module = Module {
+                language: Language::Go,
                 folder: folder.into(),
                 path: path.into(),
                 map: Err(String::new()),

@@ -1072,7 +1072,7 @@ fn a_repository_with_only_text_is_a_gap_for_typescript_and_stays_hidden() {
     let gap = json!({
         "code": "UNINDEXED",
         "target": "demo/docs",
-        "detail": "there is no map of this repository, only its text",
+        "detail": "it has code without a map, so only a text search covers that",
     });
     assert!(refs["gaps"].as_array().unwrap().contains(&gap), "{refs}");
     assert!(search["gaps"].to_string().contains("definitions: 1."));
@@ -1083,7 +1083,7 @@ fn a_repository_with_only_text_is_a_gap_for_typescript_and_stays_hidden() {
     assert_eq!(refs["checked"]["text_only"], 0);
     for answer in [refs, search] {
         let said = answer.to_string();
-        assert!(!said.contains("docs") && !said.contains("only its text"));
+        assert!(!said.contains("docs") && !said.contains("code without a map"));
         assert!(!said.contains("definitions: 1."), "{said}");
     }
 }

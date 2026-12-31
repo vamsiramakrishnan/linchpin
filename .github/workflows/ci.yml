@@ -52,6 +52,11 @@ jobs:
       - name: Verify end-to-end rebuild from git bundles
         run: bash ci/rebuild.sh
 
+      - name: Load a TypeScript workspace with the real tools
+        run: |
+          npm install --global --ignore-scripts @sourcegraph/scip-typescript@0.6.2
+          node ci/typescript.mjs
+
       - name: Ensure fixtures remain untouched
         run: git diff --exit-code -- examples
 
