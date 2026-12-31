@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "The tools that ci/typescript.mjs uses",
+  "dependencies": {
+    "@sourcegraph/scip-typescript": "0.6.2"
+  }
+}

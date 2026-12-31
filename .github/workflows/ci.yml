@@ -54,8 +54,8 @@ jobs:
 
       - name: Load a TypeScript workspace with the real tools
         run: |
-          npm install --global --ignore-scripts @sourcegraph/scip-typescript@0.6.2
-          node ci/typescript.mjs
+          npm ci --prefix ci/typescript --ignore-scripts
+          PATH="$PWD/ci/typescript/node_modules/.bin:$PATH" node ci/typescript.mjs
 
       - name: Ensure fixtures remain untouched
         run: git diff --exit-code -- examples
