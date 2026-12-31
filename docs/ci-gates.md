@@ -10,8 +10,13 @@ Triggered on `push` to `main` and `pull_request`. Top-level `permissions: {}`; e
 |---|---|---|---|
 | `verify` | `push`, `pull_request` | 9 min | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo nextest run --locked --all-targets --no-fail-fast`, `cargo build --locked --release`, `bash ci/rebuild.sh`, `git diff --exit-code -- examples` |
 | `security-static` | `push`, `pull_request` | 5 min | `cargo deny check`, `cargo machete .`, `cargo machete fuzz`, `zizmor .github/workflows` |
+<<<<<<< Updated upstream
 | `pr-mutants` | `pull_request` | 20 min per shard | `pr-mutants-plan` runs `ci/pr-mutant-shards.sh` to split the mutants in the `src/` diff into shards of about 6. `pr-mutants-shard` runs `cargo mutants --in-diff pr.diff --shard "${SHARD}" --test-tool nextest --baseline skip --timeout 150 -C --locked` on each. The whole test suite takes 50 to 60 seconds there, so the limit for one run has to stay well above that. `pr-mutants` fails unless the plan and every shard passed. |
 | `pr-fuzz` | `pull_request` | 9 min per target | `pr-fuzz-plan` runs `ci/affected-fuzz-targets.sh "${BASE_SHA}...HEAD"` and checks `fuzz/Cargo.lock`. `pr-fuzz-target` installs nightly + `cargo-fuzz 0.13.2` and runs each affected target in its own job for 60s (`-max_total_time=60 -timeout=5 -rss_limit_mb=512 -max_len=65536`). `pr-fuzz` fails unless the plan and every target passed. |
+=======
+| `pr-mutants` | `pull_request` | 9 min per shard | `pr-mutants-plan` runs `ci/pr-mutant-shards.sh` to split the mutants in the `src/` diff into shards of about 6. `pr-mutants-shard` runs `cargo mutants --in-diff pr.diff --shard "${SHARD}" --test-tool nextest --baseline skip --timeout 60 -C --locked` on each. `pr-mutants` fails unless the plan and every shard passed. |
+| `pr-fuzz` | `pull_request` | 15 min per target | `pr-fuzz-plan` runs `ci/affected-fuzz-targets.sh "${BASE_SHA}...HEAD"` and checks `fuzz/Cargo.lock`. `pr-fuzz-target` installs nightly + `cargo-fuzz 0.13.2` and runs each affected target in its own job for 60s (`-max_total_time=60 -timeout=5 -rss_limit_mb=512 -max_len=65536`). `pr-fuzz` fails unless the plan and every target passed. Without a saved build, building takes 5 to 8 minutes. |
+>>>>>>> Stashed changes
 
 ### Pinned GitHub Action SHAs
 
