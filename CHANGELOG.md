@@ -5,8 +5,11 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-31
+
 - **Breaking:** databases from 0.9.0 and earlier are refused. Move yours away and load your repositories again.
 - Fixed wrong "no break found" answers from `breaks` and `diff`. A project can stop compiling because a library it uses, such as `controller-runtime`, uses the name you changed. Linchpin only looked at the project's own code, so it missed that. In a test with 57 public Go projects and 4 edits, 30 answers were wrong for this reason, and now none are. `load` now also reads the libraries between your repositories. `breaks` shows them under `through`, and its summary says which of them need a change first.
+- If you made a Go project's map yourself instead of with `load`, `breaks` and `diff` now list it under `not_checked` where they used to say "no break found". Nobody has looked at the libraries in between. Breaks in the project's own code are still named.
 - `load` and `breaks` can now read longer answers from Go. For large projects they gave up with "it printed too much to read".
 - `load` now takes repositories in any language. Before, it turned away those without Go code, so you couldn't even search them. Now you can search their text, and answers that don't cover them say so. If none of your repositories has Go code, you don't need Go or `scip-go`. In the output of `load`, `text_only` replaces `not_loaded`.
 - Questions over many repositories are faster. With 61 public Go repositories loaded, "who uses this function?" took 1.1 to 1.4 seconds each time an agent asked. Now the first answer takes about 0.6 seconds, and the next ones about 0.1. Linchpin used to unpack every map several times for each question.
