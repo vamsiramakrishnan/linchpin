@@ -37,9 +37,9 @@ Examples:
   linchpin load ./pricing ./shop#release-2
   linchpin load --from repos.txt
 
-Private repositories work if `git clone` and `go build` work for you. Run it again to pick up
-new commits. It loads committed code only. Go code gets a map, which `refs` and `breaks` need.
-Of all other code only the text is loaded, for `search --mode text`.";
+Private repositories work if `git clone`, `go build` and `npm install` work for you. Run it again to
+pick up new commits. It loads committed code only. Go and TypeScript code gets a map, so that `refs`
+can tell who uses what. Of all other code only the text is loaded, for `search --mode text`.";
 
 const BREAKS_HELP: &str = "\
 Example:
@@ -175,7 +175,7 @@ enum Commands {
         #[arg(long)]
         base: Option<String>,
     },
-    /// Fetch repositories in any language, map their Go code and load them for questions and search
+    /// Fetch repositories, map their Go and TypeScript code, and load them for questions and search
     #[command(after_help = LOAD_HELP)]
     Load {
         /// Such as github.com/acme/api, a Git address, or ./folder. Add #name for a branch or tag
@@ -198,6 +198,9 @@ enum Commands {
         /// Where scip-go is, if it isn't in the usual places
         #[arg(long)]
         scip_go: Option<PathBuf>,
+        /// Where scip-typescript is, if the shell doesn't find it
+        #[arg(long)]
+        scip_typescript: Option<PathBuf>,
     },
     /// See which other repositories stop compiling because of a change you haven't merged yet
     #[command(after_help = BREAKS_HELP)]
@@ -633,6 +636,7 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
             jobs,
             timeout,
             scip_go,
+            scip_typescript,
         } => {
             require_unrestricted(scope)?;
             if let Some(list) = from {
@@ -648,6 +652,7 @@ async fn run_query_cmd(cmd: Commands, scope: &AuthorizedScope) -> Result<(Value,
                 jobs,
                 timeout_secs: timeout,
                 scip_go,
+                scip_typescript,
             };
             load(open_store()?.as_ref(), &options)?
         }

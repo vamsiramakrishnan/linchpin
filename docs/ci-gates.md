@@ -8,10 +8,10 @@ Triggered on `push` to `main` and `pull_request`. Top-level `permissions: {}`; e
 
 | Job | Trigger | Timeout | Checks |
 |---|---|---|---|
-| `verify` | `push`, `pull_request` | 9 min | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo nextest run --locked --all-targets --no-fail-fast`, `cargo build --locked --release`, `bash ci/rebuild.sh`, `git diff --exit-code -- examples` |
+| `verify` | `push`, `pull_request` | 9 min | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo nextest run --locked --all-targets --no-fail-fast`, `cargo build --locked --release`, `bash ci/rebuild.sh`, `node ci/typescript.mjs`, `git diff --exit-code -- examples` |
 | `security-static` | `push`, `pull_request` | 5 min | `cargo deny check`, `cargo machete .`, `cargo machete fuzz`, `zizmor .github/workflows` |
-| `pr-mutants` | `pull_request` | 9 min per shard | `pr-mutants-plan` runs `ci/pr-mutant-shards.sh` to split the mutants in the `src/` diff into shards of about 6. `pr-mutants-shard` runs `cargo mutants --in-diff pr.diff --shard "${SHARD}" --test-tool nextest --baseline skip --timeout 60 -C --locked` on each. `pr-mutants` fails unless the plan and every shard passed. |
-| `pr-fuzz` | `pull_request` | 9 min per target | `pr-fuzz-plan` runs `ci/affected-fuzz-targets.sh "${BASE_SHA}...HEAD"` and checks `fuzz/Cargo.lock`. `pr-fuzz-target` installs nightly + `cargo-fuzz 0.13.2` and runs each affected target in its own job for 60s (`-max_total_time=60 -timeout=5 -rss_limit_mb=512 -max_len=65536`). `pr-fuzz` fails unless the plan and every target passed. |
+| `pr-mutants` | `pull_request` | 20 min per shard | `pr-mutants-plan` runs `ci/pr-mutant-shards.sh` to split the mutants in the `src/` diff into shards of about 6. `pr-mutants-shard` runs `cargo mutants --in-diff pr.diff --shard "${SHARD}" --test-tool nextest --baseline skip --timeout 150 -C --locked` on each. The whole test suite takes 50 to 60 seconds there, so the limit for one run has to stay well above that. `pr-mutants` fails unless the plan and every shard passed. |
+| `pr-fuzz` | `pull_request` | 15 min per target | `pr-fuzz-plan` runs `ci/affected-fuzz-targets.sh "${BASE_SHA}...HEAD"` and checks `fuzz/Cargo.lock`. `pr-fuzz-target` installs nightly + `cargo-fuzz 0.13.2` and runs each affected target in its own job for 60s (`-max_total_time=60 -timeout=5 -rss_limit_mb=512 -max_len=65536`). `pr-fuzz` fails unless the plan and every target passed. Without a saved build, building takes 5 to 8 minutes. |
 
 ### Pinned GitHub Action SHAs
 
@@ -28,8 +28,8 @@ Static workflow audit: `zizmor .github/workflows` reported `0` findings across `
 
 Triggered daily (`cron: "0 3 * * *"`) and on `workflow_dispatch`:
 
-- `mutant-shards` + `full-mutants`: `cargo mutants --test-tool nextest --shard "${SHARD}" --timeout 60 -C --locked` over 48 shards, numbered `0/48` to `47/48`. Eight run each night (`timeout-minutes: 110`), rotating by date, so every mutant runs every 6 nights. The full set is about 3,100 mutants at about 67s each, or 57 machine-hours.
-- `long-fuzz`: 9-target matrix (`read_scip`, `utf16_to_utf8_offset`, `read_supply`, `read_runtime`, `manifest_ingest`, `verify_cursor`, `receipt_envelopes`, `mcp_jsonrpc`, `extract_exports`), 600s each (`timeout-minutes: 25`).
+- `mutant-shards` + `full-mutants`: `cargo mutants --test-tool nextest --shard "${SHARD}" --timeout 150 -C --locked` over 84 shards, numbered `0/84` to `83/84`. Fourteen run each night (`timeout-minutes: 110`), rotating by date, so every mutant runs every 6 nights. The full set is about 5,100 mutants at about a minute each. The whole test suite takes 50 to 60 seconds there, so the limit for one run has to stay well above that.
+- `long-fuzz`: 9-target matrix (`read_scip`, `utf16_to_utf8_offset`, `read_supply`, `read_runtime`, `manifest_ingest`, `verify_cursor`, `receipt_envelopes`, `mcp_jsonrpc`, `extract_exports`), 600s each (`timeout-minutes: 25`). The process may use 1024 MB, because the fuzzer's own bookkeeping grows past 512 MB in that time. One allocation over 512 MB still fails.
 - `system-tests`: `cargo build --locked --release && cargo test --locked --release --test system_tests -- --nocapture` (`timeout-minutes: 20`).
 - `coverage`: `cargo llvm-cov nextest --locked --all-targets --summary-only` (`timeout-minutes: 20`).
 

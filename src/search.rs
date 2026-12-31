@@ -289,7 +289,7 @@ pub fn resolve_refs_paged(
     if !present {
         let rows = work.repos.get(&repo_id(repo)?);
         let detail = if rows.is_some_and(|rows| rows.iter().any(is_text_row)) {
-            "this repository has no Go code, so there is no map of it. Search its text instead"
+            "this repository has code without a map. Search its text instead"
         } else {
             "file absent from indexed targets"
         };
