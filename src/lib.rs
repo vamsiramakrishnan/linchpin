@@ -18,6 +18,7 @@ pub mod ingestion;
 pub mod load;
 pub mod mcp;
 pub mod model;
+mod npm_links;
 pub mod oracle;
 mod parallel;
 pub mod presubmit;

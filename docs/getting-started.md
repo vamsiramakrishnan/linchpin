@@ -27,7 +27,7 @@ linchpin load github.com/acme/pricing github.com/acme/shop
 
 Linchpin fetches them and keeps the text of every file, so you can search all of it with `linchpin search --view main "some text" --mode text`, whatever the language.
 
-For Go and TypeScript code it does more. It makes a map of where every name is defined and used. For Go, it also works out which version of `pricing` the shop uses. If that is an older release, it loads that release too. You can now ask questions of the view `main`. Go on with [Ask who uses a function](#ask-who-uses-a-function).
+For Go and TypeScript code it does more. It makes a map of where every name is defined and used. It also works out which version of `pricing` the shop uses. If that is an older release, it loads that release too. You can now ask questions of the view `main`. Go on with [Ask who uses a function](#ask-who-uses-a-function).
 
 Good to know:
 
@@ -37,14 +37,14 @@ Good to know:
 - For a long list, put one repository on each line of a file and use `--from repos.txt`.
 - It runs `go list`, which compiles the code, so load only repositories you would build on that machine. A large project can take a minute or more the first time.
 - For TypeScript, it installs the packages in a temporary copy, without running their install scripts. Your project files can be anywhere, and files that no `tsconfig.json` lists, such as tests, are mapped too.
-- Between TypeScript repositories, answers are marked not complete for now. One repository uses the compiled files of another's package, and Linchpin can't yet tell which source they came from. Inside one repository, that works, also between the packages of a workspace.
+- A TypeScript package is matched with its source by its name and version. The version needs a tag, such as `v1.2.0` or `@acme/pricing@1.2.0`, or a commit on the branch you load that set it in `package.json`. If several source files define the same name, Linchpin can't tell which one a use leads to, and answers about it are marked not complete. We [compared the answers with TypeScript's own](typescript-check.md).
 - Fetched code and maps are kept next to the database, in `linchpin.sqlite.work`. You can delete that folder. The next run makes it again.
 
 The output tells you what to look at:
 
 | Part | Meaning |
 | --- | --- |
-| `unknown_versions` | One repository uses another, but no tag or commit matches the version. Answers about that use are marked not complete. |
+| `unknown_versions` | One repository uses another, but it isn't clear which commit. `reason` says why, for example that no tag matches the version. Answers about that use are marked not complete. |
 | `partly_loaded` | These files use something that isn't there, such as a library that couldn't be downloaded. An answer mentions them if they contain the name you ask about. |
 | `unindexed` | These modules have no map. Every answer is marked not complete until they do. The command ends with exit code 3. |
 | `text_only` | These repositories have code without a map. You can search its text, but other questions don't cover it. If they have TypeScript code and scip-typescript didn't start, `reason` says why. |

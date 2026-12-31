@@ -589,8 +589,11 @@ fn push_implements_edges(
     Ok(())
 }
 
-/// The version of each Go module that an index names.
-pub(crate) fn go_module_versions(path: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
+/// The versions of each package that an index names. Go modules have the manager `gomod`.
+pub(crate) fn package_versions(
+    path: &Path,
+    manager: &str,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let index = load_index(path)?;
     let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let names = index.documents.iter().flat_map(|d| &d.occurrences);
@@ -598,7 +601,7 @@ pub(crate) fn go_module_versions(path: &Path) -> Result<BTreeMap<String, BTreeSe
         let Some(symbol) = crate::model::parse_scip_symbol(name) else {
             continue;
         };
-        if symbol.manager == "gomod" {
+        if symbol.manager == manager {
             let known = versions.entry(symbol.package_name.to_string()).or_default();
             known.insert(symbol.version.to_string());
         }
@@ -630,13 +633,17 @@ pub(crate) fn correct_go_map(path: &Path, workspace_version: Option<&str>) -> Re
 }
 
 fn name_workspace_modules(index: &mut Index, version: &str) {
-    let name = |symbol: &mut String| {
+    rename_symbols(index, |symbol| {
         let mut parts: Vec<&str> = symbol.splitn(5, ' ').collect();
         if let ["scip-go", "gomod", _, unversioned @ ".", _] = parts.as_mut_slice() {
             *unversioned = version;
             *symbol = parts.join(" ");
         }
-    };
+    });
+}
+
+/// Call `name` for every place where a map holds a symbol.
+fn rename_symbols(index: &mut Index, name: impl Fn(&mut String)) {
     let name_all = |info: &mut SymbolInformation| {
         name(&mut info.symbol);
         name(&mut info.enclosing_symbol);
@@ -651,6 +658,123 @@ fn name_workspace_modules(index: &mut Index, version: &str) {
         doc.symbols.iter_mut().for_each(name_all);
     }
     index.external_symbols.iter_mut().for_each(name_all);
+}
+
+/// Whether a map uses another version of a package under names that it defines itself. That happens
+/// when a repository uses a published version of its own package, which ships its source.
+pub(crate) fn names_its_own_source(path: &Path, package: &str, version: &str) -> Result<bool> {
+    let index = load_index(path)?;
+    let (mut defined, mut published) = (BTreeSet::new(), BTreeSet::new());
+    for occurrence in index.documents.iter().flat_map(|d| &d.occurrences) {
+        let Some(symbol) = crate::model::parse_scip_symbol(&occurrence.symbol) else {
+            continue;
+        };
+        if symbol.manager != "npm" || symbol.package_name != package {
+            continue;
+        }
+        if symbol.version != version {
+            published.insert(symbol.descriptor);
+        } else if occurrence.symbol_roles & 1 == 1 {
+            defined.insert(symbol.descriptor);
+        }
+    }
+    Ok(!published.is_disjoint(&defined))
+}
+
+/// What the source of a TypeScript package defines. It leads from a name in the package's compiled
+/// files, which is what other repositories use, to the same name in the source.
+#[derive(Debug, Default)]
+pub(crate) struct SourceNames {
+    /// Each name with its file, or with nothing if several files define it.
+    names: BTreeMap<String, Option<String>>,
+}
+
+impl SourceNames {
+    /// The packages in a map.
+    pub(crate) fn read(path: &Path) -> Result<BTreeMap<String, Self>> {
+        let mut packages: BTreeMap<String, Self> = BTreeMap::new();
+        for doc in &load_index(path)?.documents {
+            for occurrence in doc.occurrences.iter().filter(|o| o.symbol_roles & 1 == 1) {
+                let Some((package, file, name)) = split_npm_symbol(&occurrence.symbol) else {
+                    continue;
+                };
+                // No package is built from its tests.
+                if is_test(file) {
+                    continue;
+                }
+                let names = &mut packages.entry(package.to_string()).or_default().names;
+                names
+                    .entry(name.to_string())
+                    .and_modify(|other| {
+                        if other.as_deref() != Some(file) {
+                            *other = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(file.to_string()));
+            }
+        }
+        Ok(packages)
+    }
+
+    /// The file that defines `name`. A compiler or bundler can put it in any file, so if several
+    /// define it, nobody can tell which one this is.
+    fn file_of(&self, name: &str) -> Option<&str> {
+        // The name of a file is the file, and a `:` stands for a number that compiling changes.
+        if name.is_empty() || name.contains(':') {
+            return None;
+        }
+        self.names.get(name)?.as_deref()
+    }
+}
+
+/// The package of a symbol, its file as it stands there, and the name in that file.
+fn split_npm_symbol(symbol: &str) -> Option<(&str, &str, &str)> {
+    let parts: Vec<&str> = symbol.splitn(5, ' ').collect();
+    let [_, "npm", package, _, path] = parts.as_slice() else {
+        return None;
+    };
+    let mut ends = path.match_indices("`/").map(|(at, _)| at + 2);
+    let end = ends.find(|end| is_ts_code(&path[..*end]))?;
+    let (file, name) = path.split_at(end);
+    Some((package, file, name))
+}
+
+/// Whether a file, as it stands in a symbol, holds TypeScript or JavaScript.
+pub(crate) fn is_ts_code(file: &str) -> bool {
+    let name = file.trim_end_matches("`/");
+    [".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+}
+
+fn is_test(file: &str) -> bool {
+    let folders = ["test", "tests", "__tests__", "spec", "e2e"];
+    file.contains(".test.")
+        || file.contains(".spec.")
+        || file.split('/').any(|part| folders.contains(&part))
+}
+
+/// Write a map again, with the source in place of the compiled files of these packages.
+pub(crate) fn link_to_sources(
+    from: &Path,
+    to: &Path,
+    packages: &BTreeMap<&str, &SourceNames>,
+) -> Result<()> {
+    let mut index = load_index(from)?;
+    rename_symbols(&mut index, |symbol| {
+        let linked = split_npm_symbol(symbol).and_then(|(package, file, name)| {
+            let source = packages.get(package)?.file_of(name)?;
+            let before = symbol.strip_suffix(name)?.strip_suffix(file)?;
+            Some(format!("{before}{source}{name}"))
+        });
+        if let Some(linked) = linked {
+            *symbol = linked;
+        }
+    });
+    let part = to.with_extension("part");
+    fs::write(&part, index.encode_to_vec())?;
+    fs::rename(&part, to)?;
+    Ok(())
 }
 
 /// Decode raw SCIP protobuf bytes once into both the evidence batch and sorted document list.

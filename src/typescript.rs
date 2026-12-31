@@ -9,6 +9,7 @@ use crate::load::{clear, Map, Source, Workshop};
 use crate::model::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -80,11 +81,23 @@ struct Plan {
     projects: Vec<String>,
     partial: Vec<String>,
     problem: Option<String>,
+    #[serde(default)]
+    packages: Packages,
 }
 
-/// What a map leaves out, kept next to it.
+/// The packages in a repository, by name.
+pub(crate) type Packages = BTreeMap<String, Package>;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct Package {
+    pub(crate) folder: String,
+    pub(crate) version: String,
+}
+
+/// What is known about a map, kept next to it.
 #[derive(Deserialize, Serialize)]
-struct Holes {
+struct About {
+    npm: Packages,
     partial_files: Vec<String>,
     problem: Option<String>,
 }
@@ -115,10 +128,10 @@ impl TypeScriptTools {
     ) -> Result<Map, String> {
         let key = digest(&json!([PLAN, source.name, commit, self.version]));
         let file = format!("maps/{key}.scip");
-        let holes = shop.work.join(format!("maps/{key}.holes.json"));
-        if let Ok(known) = fs::read(&holes) {
-            let holes: Holes = serde_json::from_slice(&known).map_err(|e| e.to_string())?;
-            return Ok(holes.of(file));
+        let about = shop.work.join(format!("maps/{key}.about.json"));
+        if let Ok(known) = fs::read(&about) {
+            let known: About = serde_json::from_slice(&known).map_err(|e| e.to_string())?;
+            return Ok(known.of(file));
         }
         let copy = shop.work.join("build").join(&key);
         clear(&copy)?;
@@ -134,14 +147,14 @@ impl TypeScriptTools {
         // Packages that couldn't be fetched may be there next time, so try again then.
         if installed {
             let json = serde_json::to_vec(&found).map_err(|e| e.to_string())?;
-            let part = holes.with_extension("part");
+            let part = about.with_extension("part");
             fs::write(&part, json).map_err(|e| e.to_string())?;
-            fs::rename(&part, &holes).map_err(|e| e.to_string())?;
+            fs::rename(&part, &about).map_err(|e| e.to_string())?;
         }
         Ok(found.of(file))
     }
 
-    /// Returns what the map leaves out, and whether all packages could be fetched.
+    /// Returns what is known about the map, and whether all packages could be fetched.
     fn map_copy(
         &self,
         shop: &Workshop<'_>,
@@ -149,7 +162,7 @@ impl TypeScriptTools {
         script: &Path,
         copy: &Path,
         map: &Path,
-    ) -> Result<(Holes, bool), String> {
+    ) -> Result<(About, bool), String> {
         let mut failed = None;
         for (folder, argv) in installs(copy)? {
             if let Err(why) = shop.run(argv, Some(&copy.join(&folder)), ENV) {
@@ -179,18 +192,20 @@ impl TypeScriptTools {
             Some(why) => format!("{missing}. {why}"),
             None => missing,
         });
-        let holes = Holes {
+        let about = About {
+            npm: plan.packages,
             partial_files: plan.partial,
             problem,
         };
-        Ok((holes, installed))
+        Ok((about, installed))
     }
 }
 
-impl Holes {
+impl About {
     fn of(self, file: String) -> Map {
         Map {
             file,
+            npm: self.npm,
             partial_files: self.partial_files,
             problem: self.problem,
             ..Map::default()

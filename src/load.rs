@@ -11,11 +11,14 @@ use crate::checks::{redact_text, run_isolated_command_raw};
 use crate::engine::scoped_view;
 use crate::ingestion::{ingest, read_go_module_path, skips_folder};
 use crate::model::{digest, relative, sha256_hex, LinchpinError, Result};
+use crate::npm_links::{self, Used};
 use crate::parallel::{cores, in_parallel};
 use crate::repos::{RepoName, LOCAL_HOST};
-use crate::scip::{correct_go_map, go_module_versions};
+use crate::scip::{
+    correct_go_map, link_to_sources, names_its_own_source, package_versions, SourceNames,
+};
 use crate::store::Store;
-use crate::typescript::{self, TypeScriptTools};
+use crate::typescript::{self, Packages, TypeScriptTools};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -204,7 +207,7 @@ fn address(place: &str) -> Result<(RepoName, String)> {
     ))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Language {
     Go,
     TypeScript,
@@ -229,6 +232,8 @@ pub(crate) struct Map {
     /// A file that says what the module is built from, relative to the work folder. None if Go
     /// couldn't tell.
     pub(crate) packages: Option<String>,
+    /// The npm packages it holds.
+    pub(crate) npm: Packages,
     /// Files that the map covers only in part, from the top of the repository.
     pub(crate) partial_files: Vec<String>,
     /// The first reason for that.
@@ -242,6 +247,16 @@ impl Module {
             (Language::Go, "") => "go".to_string(),
             (Language::Go, folder) => format!("go/{folder}"),
         }
+    }
+
+    /// Whether it is the Go module, or holds the npm package, with this name.
+    fn has(&self, language: Language, name: &str) -> bool {
+        self.language == language
+            && match (language, &self.map) {
+                (Language::TypeScript, Ok(map)) => map.npm.contains_key(name),
+                (Language::TypeScript, Err(_)) => true,
+                (Language::Go, _) => self.path == name,
+            }
     }
 
     fn indexer(&self) -> &'static str {
@@ -361,7 +376,7 @@ impl<'a> Workshop<'a> {
         }
     }
 
-    fn git(&self, repo: &Path, args: &[&str]) -> std::result::Result<String, String> {
+    pub(crate) fn git(&self, repo: &Path, args: &[&str]) -> std::result::Result<String, String> {
         let dir = format!("--git-dir={}", repo.display());
         let mut argv = vec!["git", "-c", "core.hooksPath=/dev/null", dir.as_str()];
         argv.extend(args);
@@ -373,7 +388,7 @@ impl<'a> Workshop<'a> {
         self.work.join("src").join(source.id()).join(commit)
     }
 
-    fn mirror(&self, source: &Source) -> PathBuf {
+    pub(crate) fn mirror(&self, source: &Source) -> PathBuf {
         self.work.join("git").join(source.id())
     }
 
@@ -425,7 +440,7 @@ impl<'a> Workshop<'a> {
         })
     }
 
-    fn commit(&self, mirror: &Path, name: &str) -> Option<String> {
+    pub(crate) fn commit(&self, mirror: &Path, name: &str) -> Option<String> {
         let name = format!("{name}^{{commit}}");
         let args = [
             "rev-parse",
@@ -617,6 +632,7 @@ impl<'a> Workshop<'a> {
             fs::remove_file(file).map_err(|e| e.to_string())?;
         }
         Ok(Map {
+            npm: Packages::new(),
             packages: self.list_packages(&file, dir, folder),
             file,
             partial_files,
@@ -1003,12 +1019,22 @@ struct Links {
     older: BTreeMap<(usize, String), Older>,
     /// Uses whose version leads to no commit.
     unknown: Vec<Value>,
+    npm: Vec<NpmLink>,
+}
+
+/// A map that names the compiled files of packages from other loaded repositories.
+struct NpmLink {
+    /// Its place in the targets.
+    target: usize,
+    map: String,
+    /// The repository and the commit that each package comes from.
+    from: BTreeMap<String, (usize, String)>,
 }
 
 /// An older commit of a loaded repository that another one uses.
 #[derive(Default)]
 struct Older {
-    modules: BTreeSet<String>,
+    modules: BTreeSet<(Language, String)>,
     version: String,
     used_by: BTreeSet<String>,
 }
@@ -1027,6 +1053,7 @@ impl Links {
             targets: Vec::new(),
             older: BTreeMap::new(),
             unknown: Vec::new(),
+            npm: Vec::new(),
         }
     }
 
@@ -1040,7 +1067,7 @@ impl Links {
         let source = &sources[snapshot.source];
         let mut row = row(&shop.work, source, snapshot, module)?;
         if let (Language::Go, Ok(map)) = (module.language, &module.map) {
-            let mut used = go_module_versions(&shop.work.join(&map.file))?;
+            let mut used = package_versions(&shop.work.join(&map.file), "gomod")?;
             let packages = map.packages.as_ref();
             let report = packages.map(|file| fs::read_to_string(shop.work.join(file)));
             let report = report.transpose()?;
@@ -1064,7 +1091,146 @@ impl Links {
                 row["between"] = json!(file);
             }
         }
+        if let (Language::TypeScript, Ok(map)) = (module.language, &module.map) {
+            let pins = self.npm_pins(shop, sources, snapshots, snapshot.source, map)?;
+            if !pins.is_empty() {
+                row["pins"] = json!(pins);
+            }
+        }
         self.targets.push(row);
+        Ok(())
+    }
+
+    fn npm_pins(
+        &mut self,
+        shop: &Workshop<'_>,
+        sources: &[Source],
+        snapshots: &[Snapshot],
+        user: usize,
+        map: &Map,
+    ) -> Result<BTreeMap<String, String>> {
+        let providers = npm_links::providers(snapshots);
+        let mut unknown = |uses: Value, version: &str, why: &str| {
+            self.unknown.push(json!({
+                "repo": sources[user].name, "uses": uses, "version": version, "reason": why,
+            }));
+        };
+        let used = package_versions(&shop.work.join(&map.file), "npm")?;
+        let mut pins = BTreeMap::new();
+        let mut from = BTreeMap::new();
+        let mut by_repo: BTreeMap<usize, Vec<(Used<'_>, String)>> = BTreeMap::new();
+        // A pin covers all packages of a repository, so one that leads nowhere rules it out.
+        let mut without_pin = BTreeSet::new();
+        for (name, versions) in &used {
+            let Some(found) = providers.get(name.as_str()) else {
+                continue;
+            };
+            let version = versions.iter().cloned().collect::<Vec<_>>().join(", ");
+            let commit = match found {
+                None => Err("two loaded repositories have this package"),
+                // Packages of one repository usually lead straight to each other's source.
+                Some((at, package)) if *at == user => {
+                    let mut published = versions.iter().filter(|v| **v != package.version);
+                    if published.next().is_none() {
+                        continue;
+                    }
+                    if names_its_own_source(&shop.work.join(&map.file), name, &package.version)? {
+                        // Without a pin, this would count as a use of the current code.
+                        let range = format!("range:{version}");
+                        pins.insert(sources[user].repo.with_host(), range);
+                    }
+                    Err("it uses a published version of its own package")
+                }
+                Some(_) if versions.len() > 1 => Err("it uses several versions of this package"),
+                Some((at, package)) => {
+                    let used = Used {
+                        name,
+                        folder: &package.folder,
+                        version: versions.first().map_or("", String::as_str),
+                    };
+                    used.release(shop, &sources[*at])
+                        .map(|commit| (*at, used, commit))
+                        .ok_or("no tag or commit in its repository matches this version")
+                }
+            };
+            match commit {
+                Ok((at, used, commit)) => by_repo.entry(at).or_default().push((used, commit)),
+                Err(why) => {
+                    without_pin.extend(found.as_ref().map(|(at, _)| *at));
+                    unknown(json!(name), &version, why);
+                }
+            }
+        }
+        by_repo.retain(|at, _| !without_pin.contains(at));
+        for (at, uses) in by_repo {
+            let names: Vec<&str> = uses.iter().map(|(used, _)| used.name).collect();
+            let version = uses[0].0.version;
+            let Some(commit) = npm_links::one_commit(shop, &sources[at], &uses) else {
+                let why = "it uses packages from different commits of one repository";
+                unknown(json!(names), version, why);
+                continue;
+            };
+            if commit != snapshots[at].commit {
+                let older = self.older.entry((at, commit.clone())).or_default();
+                let modules = names.iter().map(|n| (Language::TypeScript, n.to_string()));
+                older.modules.extend(modules);
+                older.version = version.to_string();
+                older.used_by.insert(sources[user].name.clone());
+            }
+            for name in names {
+                from.insert(name.to_string(), (at, commit.clone()));
+            }
+            pins.insert(sources[at].repo.with_host(), commit);
+        }
+        if !from.is_empty() {
+            self.npm.push(NpmLink {
+                target: self.targets.len(),
+                map: map.file.clone(),
+                from,
+            });
+        }
+        Ok(pins)
+    }
+
+    /// Lead from the compiled files of packages to their source, now that every commit in use has
+    /// a map.
+    fn link_to_sources(
+        &mut self,
+        shop: &Workshop<'_>,
+        snapshots: &[Snapshot],
+        older: &[Snapshot],
+    ) -> Result<()> {
+        let map_of = |at: usize, commit: &str| {
+            let mut all = snapshots.iter().chain(older);
+            let snapshot = all.find(|s| s.source == at && s.commit == commit)?;
+            let mut modules = snapshot.modules.iter();
+            let module = modules.find(|m| m.language == Language::TypeScript)?;
+            Some(&module.map.as_ref().ok()?.file)
+        };
+        let mut known: BTreeMap<&String, BTreeMap<String, SourceNames>> = BTreeMap::new();
+        for link in &self.npm {
+            let mut maps = BTreeMap::new();
+            for (name, (at, commit)) in &link.from {
+                if let Some(map) = map_of(*at, commit) {
+                    if !known.contains_key(map) {
+                        known.insert(map, SourceNames::read(&shop.work.join(map))?);
+                    }
+                    maps.insert(name.as_str(), map);
+                }
+            }
+            let file = format!("maps/{}.scip", digest(&json!([MAP_FORMAT, link.map, maps])));
+            let to = shop.work.join(&file);
+            if !to.exists() {
+                let names = maps.iter().filter_map(|(name, map)| {
+                    let source = known.get(map)?.get(*name)?;
+                    Some((*name, source))
+                });
+                link_to_sources(&shop.work.join(&link.map), &to, &names.collect())?;
+            }
+            let row = &mut self.targets[link.target];
+            row["sha256"] = json!(sha256_hex(&fs::read(&to)?));
+            row["scip"] = json!(file);
+        }
         Ok(())
     }
 
@@ -1137,7 +1303,8 @@ impl Links {
             };
             if commit != snapshots[at].commit {
                 let older = self.older.entry((at, commit.clone())).or_default();
-                older.modules.extend(uses.modules);
+                let modules = uses.modules.into_iter().map(|m| (Language::Go, m));
+                older.modules.extend(modules);
                 older.version = version;
                 older.used_by.insert(source.name.clone());
             } else if at == snapshot.source {
@@ -1210,7 +1377,9 @@ fn load_older(
     let mapped = in_parallel(&wanted, shop.opts.jobs, |((at, commit), older)| {
         eprintln!("mapping {} {}", sources[*at].name, older.version);
         shop.snapshot(*at, &sources[*at], commit, |language, path| {
-            language == Language::Go && older.modules.contains(path)
+            let mut modules = older.modules.iter();
+            // There is one map of all TypeScript code.
+            modules.any(|(l, name)| *l == language && (*l != Language::Go || name == path))
         })
     });
     let mut views: Vec<Vec<Value>> = Vec::new();
@@ -1230,8 +1399,8 @@ fn load_older(
                     views[*view].push(row(&shop.work, &sources[*at], &old, module)?);
                     problems.extend(module.map.as_ref().err().cloned());
                 }
-                for name in &older.modules {
-                    if !old.modules.iter().any(|m| m.path == *name) {
+                for (language, name) in &older.modules {
+                    if !old.modules.iter().any(|m| m.has(*language, name)) {
                         problems.push(format!("{name} isn't in that commit"));
                     }
                 }
@@ -1352,6 +1521,7 @@ pub fn load(store: &dyn Store, opts: &LoadOptions) -> Result<Value> {
         }
     }
     let (older_versions, older, mut unindexed) = load_older(store, &shop, &sources, &links.older)?;
+    links.link_to_sources(&shop, &snapshots, &older)?;
 
     // The name moves last, so it always leads to something whole.
     eprintln!("loading");
