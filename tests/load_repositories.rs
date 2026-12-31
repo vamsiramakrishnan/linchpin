@@ -741,3 +741,31 @@ fn it_finds_scip_go_where_go_installs_it() {
         assert_eq!(world.load(&["./a/lib"])["changed"], true);
     }
 }
+
+#[test]
+fn a_module_whose_version_leads_nowhere_does_not_borrow_the_commit_of_another() {
+    let world = World::new();
+    let module = |folder, name, defines| Module {
+        folder,
+        name,
+        defines,
+        ..EMPTY
+    };
+    let modules = [
+        module("one", "ex.org/one", &["One"]),
+        module("two", "ex.org/two", &["Two"]),
+    ];
+    let commit = world.commit("a/lib", &modules);
+    world.git("a/lib", &["tag", "one/v1.0.0"]);
+    let one = ("ex.org/one", "v1.0.0", "One");
+    world.commit("a/half", &[app(&[one, ("ex.org/two", "v9.0.0", "Two")])]);
+    world.commit("a/sure", &[app(&[one])]);
+    let report = world.load(&["./a/lib", "./a/half", "./a/sure"]);
+    let unknown = &report["unknown_versions"];
+    assert_eq!(unknown.as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(unknown[0]["uses"], "ex.org/two");
+    assert_eq!(world.pins("a/half", "go"), Value::Null);
+    assert_eq!(world.pins("a/sure", "go"), json!({"a/lib": commit}));
+    let answer = world.refs("a/lib", "two/a.go", "3");
+    assert_eq!(answer["coverage"], "partial", "{answer}");
+}

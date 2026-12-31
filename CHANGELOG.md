@@ -5,6 +5,8 @@ CLI exit codes (`0/1/2/3`), HTTP `409` strict-query semantics, and JSON wire/rec
 
 ## [Unreleased]
 
+- Fixed answers that were called complete although a version wasn't known. If a Go project uses two modules from one repository, and `load` finds the commit of only one of them, uses of the other were counted as uses of that same commit. Now the project gets no commit for that repository, and answers about it say `UNVERIFIED_BINDING`.
+
 ## [0.10.0] - 2026-12-31
 
 - **Breaking:** databases from 0.9.0 and earlier are refused. Move yours away and load your repositories again.
